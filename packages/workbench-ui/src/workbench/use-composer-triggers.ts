@@ -147,7 +147,7 @@ export interface TriggerCandidate {
   invokeText?: string;
   icon: IconName;
   /** Semantic tone class for the concentric icon tile & badge. */
-  tone: "command" | "control" | "skill" | "file" | "agent" | "worktree" | "git";
+  tone: "command" | "control" | "skill" | "file" | "agent" | "worktree";
   badge?: string;
   badgeTone?: "brand" | "muted" | "live" | "git-a" | "git-m" | "git-d";
   argumentHint?: string | null;
@@ -505,7 +505,7 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
           key: `sess:${sess.tabKey}`,
           label: sess.title,
           sub: sess.subtitle,
-          detail: `${sess.title} · ${sess.uri}`,
+          detail: sess.subtitle === sess.title ? sess.title : `${sess.title} · ${sess.subtitle}`,
           ref: sess.uri,
           token: sess.uri,
           icon: sess.icon,
@@ -735,7 +735,7 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
           ref: f.path,
           token: fileMentionToken(f.path),
           icon: "file",
-          tone: "git",
+          tone: "file",
           gitStatus: f.status,
           additions: f.additions,
           deletions: f.deletions,

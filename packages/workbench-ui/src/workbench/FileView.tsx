@@ -31,6 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { editCompanionDraft } from "../companion/companion-draft.ts";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -991,12 +992,8 @@ export function FileView({
     if (companionId) {
       if (!companionOwner || companionOwner.status === "archived") return;
       if (!api.ui.getState().companionPreviewAccepted) return api.requestCompanionPreview(() => giveToAgent());
-      const draftTarget = `companion-main:${companionId}`;
-      const prev = api.ui.getState().drafts[draftTarget] ?? host.getState().companionDrafts?.[companionId]?.text ?? "";
       const refText = `${fileMentionToken(path)} `;
-      const next = prev.trim() ? `${prev.trimEnd()}\n${refText}` : refText;
-      api.ui.getState().set((s) => ({ drafts: { ...s.drafts, [draftTarget]: next } }));
-      void host.saveCompanionDraft?.(companionId, { text: next, matterId: null, mode: "queue" });
+      void editCompanionDraft(api, companionId, (prev) => (prev.trim() ? `${prev.trimEnd()}\n${refText}` : refText));
       api.openTab(`companion-talk:${companionId}`, { dest: "companion" });
       return;
     }

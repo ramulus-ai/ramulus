@@ -50,6 +50,7 @@ import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { CompanionWorkspaceMemoryView } from "./CompanionWorkspaceMemoryView.tsx";
+import { editCompanionDraft } from "./companion-draft.ts";
 import { nextDefault } from "./companion-lifecycle.tsx";
 import { createTailMotion } from "./companion-tail-motion.ts";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
@@ -773,46 +774,146 @@ it("shares warm turn reads across Talk and Overview while retaining explicit ref
   await waitFor(() => expect(reads).toHaveBeenCalledTimes(3));
 });
 
-it("keeps capability selection local to the open Companion", async () => {
+it("shows only Library entries in both capability lists and rolls back a rejected switch", async () => {
+  const ctx = mountWithShell(
+    () => (
+      <>
+        <CompanionCapabilitiesView />
+        <CompanionPanel tab="capabilities" />
+      </>
+    ),
+    "en",
+    (fixture) => {
+      vi.spyOn(fixture.companion!, "capabilities");
+    },
+  );
+  const name = "release-checklist";
+  const switches = () => screen.getAllByRole("switch", { name });
+  const states = () => switches().map((s) => s.getAttribute("aria-checked"));
+  await waitFor(() => expect(states()).toEqual(["true", "true"]));
+  expect(ctx.fixture.companion!.capabilities).not.toHaveBeenCalled();
+  expect(screen.queryByText("Built-in Skills")).toBeNull();
+  expect(screen.queryByText("Default")).toBeNull();
+  const command = vi.spyOn(ctx.fixture, "command").mockRejectedValueOnce(new Error("Save rejected"));
+  fireEvent.click(switches()[1]!);
+  expect(states()).toEqual(["false", "false"]);
+  expect(switches().every((s) => s.hasAttribute("disabled"))).toBe(true);
+  await screen.findByRole("alert");
+  expect(states()).toEqual(["true", "true"]);
+  expect(command).toHaveBeenCalledOnce();
+  fireEvent.click(switches()[1]!);
+  await waitFor(() => expect(ctx.ui.getState().companionSkillEdits).toEqual({}));
+  expect(states()).toEqual(["false", "false"]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(switches()[0]!);
+  await waitFor(() => expect(ctx.ui.getState().companionSkillEdits).toEqual({}));
+  expect(states()).toEqual(["true", "true"]);
+  expect(ctx.openTab).not.toHaveBeenCalled();
+});
+
+it("restores inherited Companion settings from the switch without a separate reset button", async () => {
   const ctx = mountWithShell(() => <CompanionCapabilitiesView />);
-
-  await screen.findByRole("heading", { name: /的能力$/ });
-  const playwright = await screen.findByRole("switch", { name: "playwright" });
-  expect(playwright.getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(playwright);
-  await waitFor(() => {
-    expect(
-      ctx.host
-        .getState()
-        .companionConfigs?.["companion-ramulus"]?.libraryBindings.find(
-          (binding) => binding.entryId === "lib-mcp-playwright",
-        )?.mode,
-    ).toBe("disable");
+  const binding = () =>
+    ctx.host
+      .getState()
+      .companionConfigs?.["companion-ramulus"]?.libraryBindings.find((item) => item.entryId === "lib-mcp-playwright");
+  const control = await screen.findByRole("switch", { name: "playwright" });
+  expect(control.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(control);
+  await waitFor(() => expect(binding()?.mode).toBe("disable"));
+  expect(screen.queryByText("默认")).toBeNull();
+  fireEvent.click(control);
+  await waitFor(() => expect(binding()).toBeUndefined());
+  expect(control.getAttribute("aria-checked")).toBe("true");
+  expect(ctx.host.getState().companionConfigs?.["companion-ramulus"]?.libraryBindings).toContainEqual({
+    entryId: "lib-skill-1",
+    mode: "enable",
+    pinnedRevision: null,
   });
+});
 
-  fireEvent.click(screen.getByRole("switch", { name: "playwright" }));
-  await waitFor(() => {
-    expect(
-      ctx.host
-        .getState()
-        .companionConfigs?.["companion-ramulus"]?.libraryBindings.find(
-          (binding) => binding.entryId === "lib-mcp-playwright",
-        )?.mode,
-    ).toBe("enable");
+it("flushes the latest text on page hide or conversation switch and cancels pending saves on clear", async () => {
+  let stream!: ReturnType<typeof useCompanionStream>;
+  let select!: (id: string) => void;
+  function Reader() {
+    const [id, setId] = useState("companion-ramulus");
+    select = setId;
+    stream = useCompanionStream(id, null, { includeDraft: false });
+    return null;
+  }
+  const { host } = mountWithShell(() => <Reader />);
+  await waitFor(() => expect(host.getState().connection).toBe("live"));
+  const save = vi.spyOn(host, "saveCompanionDraft");
+  await act(async () => {
+    stream.setDraft("early");
+    stream.setDraft("latest");
+    window.dispatchEvent(new Event("pagehide"));
+    stream.flushDraft();
   });
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenCalledWith("companion-ramulus", expect.objectContaining({ text: "latest" }));
+  await act(async () => {
+    stream.setDraft("old owner");
+    select("companion-owl");
+  });
+  expect(save).toHaveBeenLastCalledWith("companion-ramulus", expect.objectContaining({ text: "old owner" }));
+  await act(async () => {
+    stream.setDraft("sent");
+    await stream.clearDraft();
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  expect(save).toHaveBeenCalledTimes(2);
+});
 
-  const row = screen.getByRole("switch", { name: "playwright" }).closest(".companion-capability-item");
-  expect(row).not.toBeNull();
-  fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "默认" }));
-  await waitFor(() => {
-    expect(
-      ctx.host
-        .getState()
-        .companionConfigs?.["companion-ramulus"]?.libraryBindings.some(
-          (binding) => binding.entryId === "lib-mcp-playwright",
-        ),
-    ).toBe(false);
+it("previews pinned and ordinary Desktop drafts only from the current window", async () => {
+  let web!: ShellApi;
+  let desktop!: ShellApi;
+  const ctx = mountWithShell(
+    ({ api }) => {
+      web = api;
+      desktop = {
+        ...api,
+        platform: { ...api.platform, desktop: { windows: { identity: { id: "second" } } } } as ShellApi["platform"],
+      };
+      return (
+        <ShellContext.Provider value={desktop}>
+          <CompanionList />
+        </ShellContext.Provider>
+      );
+    },
+    "en",
+    (fixture) => {
+      // An active task's status takes precedence over the pinned tile's subtitle.
+      const snapshot = fixture.snapshot;
+      fixture.snapshot = async (...args) => {
+        const snap = await snapshot(...args);
+        for (const c of snap.companions ?? []) {
+          c.blockingCount = 0;
+          c.activeWorkerCount = 0;
+          c.activeDelegationCount = 0;
+        }
+        return snap;
+      };
+    },
+  );
+  await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
+  await act(async () => {
+    await ctx.host.saveCompanionDraft?.("companion-ramulus", { text: "other window", mode: "queue", matterId: null });
   });
+  expect(screen.queryByText("other window")).toBeNull();
+  act(() =>
+    ctx.ui.setState({
+      drafts: { "companion-main:companion-ramulus": "pinned text", "companion-main:companion-owl": "ordinary text" },
+    }),
+  );
+  expect(await screen.findByText("pinned text")).toBeTruthy();
+  expect(screen.getByText("ordinary text")).toBeTruthy();
+  await act(async () => editCompanionDraft(desktop, "companion-ramulus", (text) => `${text} and a reference`));
+  expect(screen.getByText("pinned text and a reference")).toBeTruthy();
+  expect(ctx.host.getState().companionDrafts?.["companion-ramulus"]?.text).toBe("other window");
+  await act(async () => editCompanionDraft(web, "companion-ramulus", (text) => `${text} updated`));
+  expect(ctx.host.getState().companionDrafts?.["companion-ramulus"]?.text).toBe("other window updated");
+  expect(screen.getByText("pinned text and a reference")).toBeTruthy();
 });
 
 describe("Companion hidden subscriptions", () => {
@@ -1001,6 +1102,64 @@ describe("Companion matter handoff", () => {
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(command).not.toHaveBeenCalled();
+  });
+
+  it("keeps background turns visible without duplicating them and opens recent delegation results in Overview", async () => {
+    const state = createFixtureState();
+    const task = state.companionDelegations[companionId]!.find((d) => d.status === "completed")!;
+    const wake = state.companionTurns[companionId]![0]!;
+    const { setRtab, container } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        vi.spyOn(client, "workers").mockResolvedValue([]);
+        vi.spyOn(client, "matters").mockResolvedValue([]);
+        vi.spyOn(client, "permissions").mockResolvedValue([]);
+        vi.spyOn(client, "turns").mockResolvedValue([
+          { ...wake, sourceKind: "internal_wake", status: "running", endedAt: null },
+        ]);
+        vi.spyOn(client, "delegations")
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValue([
+            {
+              ...task,
+              delegationId: "other",
+              title: "Unrelated",
+              fromCompanion: { ...task.fromCompanion, hostId: "other" },
+            },
+            {
+              ...task,
+              delegationId: "failed",
+              title: "Broken link",
+              fromCompanion: task.toCompanion,
+              toCompanion: task.fromCompanion,
+              status: "failed",
+              resultSummary: "Connection lost",
+              resultArtifacts: [],
+            },
+            task,
+          ]);
+      },
+    );
+    const failure = await screen.findByRole("alert");
+    expect(screen.queryByText("All clear")).toBeNull();
+    fireEvent.click(within(failure).getByRole("button", { name: "Retry" }));
+    const recent = within(await screen.findByRole("region", { name: "Delegations" }));
+    expect(screen.queryByText("All clear")).toBeNull();
+    expect(recent.queryByText("Unrelated")).toBeNull();
+    expect(screen.getAllByText("Background update")).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "In progress" })).getByText("Background update")).toBeTruthy();
+    expect(recent.getByText("Outbound · Completed")).toBeTruthy();
+    fireEvent.click(recent.getByText("Inbound · Failed"));
+    expect(await screen.findByText("Connection lost")).toBeTruthy();
+    expect(container.querySelector(".companion-del-reply-form")).toBeNull();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    fireEvent.click(recent.getByText(task.title));
+    expect(await screen.findByRole("button", { name: "scroll-bench.json" })).toBeTruthy();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    fireEvent.click(recent.getByText("Work"));
+    expect(setRtab).toHaveBeenCalledWith("work");
   });
 
   it("shows a lone blocked matter on cold Overview and clears it only after a successful resolution", async () => {
@@ -2141,13 +2300,13 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       expect.objectContaining({ dest: "companion" }),
     );
 
-    // Capabilities tab: Computer is a default capability summary, without a separate control group.
+    // An older Host exposes Library switches without a separate Computer permission group.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "capabilities" } }));
     expect(screen.queryByRole("switch", { name: /电脑操控/ })).toBeNull();
     expect(document.querySelector(".companion-computer-pane")).toBeNull();
     expect(screen.queryByText(/次\/分/)).toBeNull();
 
-    // Capabilities stays a focused summary without exposing implementation-level workspace grant clutter.
+    await screen.findByRole("switch", { name: "playwright" });
     await screen.findByRole("button", { name: "能力" });
     expect(document.querySelector(".companion-capability-summary-hero")).toBeNull();
     expect(screen.queryByText("ramulus-companion-main")).toBeNull();
@@ -2613,6 +2772,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
   });
 
   it("hands off plain text immediately, protects the next draft and restores unsubmitted text on error", async () => {
+    const saved = vi.fn();
     let confirm!: () => void;
     const delayed = new Promise<void>((resolve) => {
       confirm = resolve;
@@ -2632,15 +2792,16 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
           matters={[]}
           activeMatter={null}
           draft={draft}
-          setDraft={(text, opts) =>
+          setDraft={(text, opts) => {
+            saved(text, opts);
             setDraftState({
               companionId: "companion-ramulus",
               text,
               matterId: opts?.matterId ?? null,
               mode: opts?.mode ?? "queue",
               updatedAt: Date.now(),
-            })
-          }
+            });
+          }}
           clearDraft={async () => setDraftState(null)}
           voice={voice}
           onClearMatter={() => {}}
@@ -2676,6 +2837,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     await waitFor(() => expect(editor.textContent).toBe(""));
     fail(new Error("Outbox unavailable"));
     await waitFor(() => expect(editor.textContent).toBe("下一条消息"));
+    expect(saved).toHaveBeenLastCalledWith("下一条消息", expect.objectContaining({ immediate: true }));
     expect(document.querySelector(".composer .blocked-note")).toBeTruthy();
 
     onSend.mockImplementationOnce(
@@ -2690,6 +2852,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     fail(new Error("Still unavailable"));
     await waitFor(() => expect(document.querySelector(".composer .send.morph .spin")).toBeNull());
     expect(editor.textContent).toBe("保留新草稿");
+    expect(saved.mock.calls.at(-1)?.[0]).toBe("保留新草稿");
   });
 
   it("keeps the phone empty state folded, then reveals Agent and model pickers after focus", async () => {
@@ -3246,6 +3409,13 @@ describe("Companion mode UX overhaul regressions", () => {
     await act(async () => releasePage());
     await waitFor(() => expect(screen.queryByRole("button", { name: "Load more trace entries" })).toBeNull());
 
+    const details = screen.getByRole("button", { name: "Technical details" });
+    expect(details.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(details);
+    expect(document.querySelector(".companion-turn-inline-meta")?.getAttribute("data-open")).toBe("true");
+    fireEvent.click(details);
+    expect(document.querySelector(".companion-turn-inline-meta")?.getAttribute("data-open")).toBe("false");
+
     // Raw JSON is off by default
     expect(screen.queryByRole("region", { name: "Raw JSON" })).toBeNull();
 
@@ -3256,6 +3426,8 @@ describe("Companion mode UX overhaul regressions", () => {
       expect(streamRegion.querySelector(".m.prose")).toBeNull();
       expect(streamRegion.querySelector(".tool-wrap, .act-line")).not.toBeNull();
     });
+
+    expect(screen.getByRole("button", { name: "Filter · Tools" })).toBeTruthy();
 
     // Toggling Raw JSON reveals raw events cleanly
     fireEvent.click(screen.getByRole("button", { name: /Raw JSON/ }));
@@ -3349,7 +3521,7 @@ describe("Companion mode UX overhaul regressions", () => {
           commandId: "cmd-pending-2",
           companionId: "companion-ramulus",
           commandType: "companion.send",
-          payload: { text: "still sending now", mode: "queue" },
+          payload: { text: "> [reply:m-companion-1|Ramulus] Quoted answer\n\nstill sending now", mode: "queue" },
           status: "sending",
           attemptCount: 1,
           errorCode: null,
@@ -3362,36 +3534,54 @@ describe("Companion mode UX overhaul regressions", () => {
         },
       ];
 
+      const echo: CompanionPublicMessage = {
+        ...messages[0]!,
+        messageId: "m-user-2",
+        seq: 3,
+        turnId: "t-2",
+        clientCommandId: "cmd-pending-2",
+        createdAt: Date.now(),
+        text: String(staleAcceptedOutbox[1]!.payload.text),
+      };
+      const confirmed = [...messages, echo];
       function Harness() {
+        const [received, setReceived] = useState(false);
         const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
         const stream = useCompanionStream("companion-ramulus");
         const voice = useCompanionVoice();
         if (!summary) return null;
         return (
-          <CompanionStream
-            hostId="local"
-            companion={summary}
-            messages={messages}
-            status="ready"
-            error={null}
-            hasOlder={false}
-            hasNewer={false}
-            loadingOlder={false}
-            loadingNewer={false}
-            loadOlder={stream.loadOlder}
-            loadNewer={stream.loadNewer}
-            reload={stream.reload}
-            scrollAnchorSeq={null}
-            setScrollAnchorSeq={stream.setScrollAnchorSeq}
-            outbox={staleAcceptedOutbox}
-            disconnectNoticeVisible={false}
-            voice={voice}
-            onAnswerChoice={stream.answerChoice}
-            onReconcileOutbox={stream.reconcileOutbox}
-            onRetryOutbox={stream.retryOutbox}
-            onDismissOutbox={stream.dismissOutbox}
-            onUsePrompt={() => {}}
-          />
+          <>
+            <button type="button" onClick={() => setReceived(true)}>
+              echo
+            </button>
+            <CompanionStream
+              hostId="local"
+              companion={summary}
+              messages={received ? confirmed : messages}
+              activity={received ? "thinking" : null}
+              replyTurnId={received ? "t-2" : null}
+              status="ready"
+              error={null}
+              hasOlder={false}
+              hasNewer={false}
+              loadingOlder={false}
+              loadingNewer={false}
+              loadOlder={stream.loadOlder}
+              loadNewer={stream.loadNewer}
+              reload={stream.reload}
+              scrollAnchorSeq={null}
+              setScrollAnchorSeq={stream.setScrollAnchorSeq}
+              outbox={staleAcceptedOutbox}
+              disconnectNoticeVisible={false}
+              voice={voice}
+              onAnswerChoice={stream.answerChoice}
+              onReconcileOutbox={stream.reconcileOutbox}
+              onRetryOutbox={stream.retryOutbox}
+              onDismissOutbox={stream.dismissOutbox}
+              onUsePrompt={() => {}}
+            />
+          </>
         );
       }
 
@@ -3407,7 +3597,18 @@ describe("Companion mode UX overhaul regressions", () => {
 
       // Active sending outbox renders as a unified right-aligned user bubble
       expect(screen.getByText("still sending now")).toBeTruthy();
-      expect(document.querySelector(".companion-msg.is-user.companion-outbox-entry")).not.toBeNull();
+      const pending = document.querySelector<HTMLElement>(".companion-msg.is-user.companion-outbox-entry")!;
+      expect(within(pending).getByRole("button", { name: /Ramulus.*Quoted answer/ })).toBeTruthy();
+      expect(within(pending).getByRole("status", { name: "Sending…" })).toBeTruthy();
+      expect(pending.textContent).not.toContain("[reply:");
+
+      // The message event can arrive before the receipt. The echo takes over in one commit.
+      fireEvent.click(screen.getByRole("button", { name: "echo" }));
+      expect(screen.getAllByText("still sending now")).toHaveLength(1);
+      expect(screen.getAllByText("Quoted answer")).toHaveLength(1);
+      expect(document.querySelector(".companion-outbox-entry")).toBeNull();
+      expect(document.querySelector(".companion-reply-status")).toBeNull();
+      await waitFor(() => expect(document.querySelector(".companion-reply-status")).toBeTruthy());
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);

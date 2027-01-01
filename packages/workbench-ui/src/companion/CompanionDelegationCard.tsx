@@ -5,7 +5,7 @@ import { companionFsWorkspaceId, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/c
 import { useLayoutEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { canAnimateStage } from "../shell/stage-motion.ts";
@@ -32,7 +32,9 @@ export interface CompanionDelegationCardProps {
   onOpenArtifact?: ((artifactId: string, name: string) => void) | undefined;
 }
 
-function delegationTone(status: CompanionDelegation["status"]): "attention" | "working" | "ok" | "error" | "muted" {
+export function delegationTone(
+  status: CompanionDelegation["status"],
+): "attention" | "working" | "ok" | "error" | "muted" {
   switch (status) {
     case "needs_input":
       return "attention";
@@ -233,7 +235,7 @@ export function CompanionDelegationCard({
         {delegation.brief && variant === "stream" ? <p className="companion-del-brief">{delegation.brief}</p> : null}
         {delegation.resultSummary ? (
           <div className="companion-del-result">
-            <Icon name="check" cls="xs" />
+            <Icon name={tone === "ok" ? "check" : "info"} cls="xs" />
             <span>{delegation.resultSummary}</span>
           </div>
         ) : null}
@@ -291,7 +293,7 @@ export function CompanionDelegationCard({
               className="companion-ref-pill"
               onClick={() => onOpenArtifact?.(art.immutableRelPath, art.name)}
             >
-              <Icon name="file" cls="xs" />
+              <InlineFileIcon path={art.name} />
               <span className="ell">{art.name}</span>
             </CompanionTabButton>
           ))}

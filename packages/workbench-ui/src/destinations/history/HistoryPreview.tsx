@@ -28,6 +28,7 @@ import {
   toWorkspaceCandidates,
 } from "../../workbench/model/file-navigation.ts";
 import { fileMentions } from "../../workbench/model/mentions.ts";
+import { ReferenceText } from "../../workbench/ReferenceText.tsx";
 import { copyRichMarkdown } from "../../workbench/rich-copy.ts";
 import { type ThreadActions, type ThreadMeta, ThreadSnapshotTurn } from "../../workbench/Thread.tsx";
 import { ThreadLoading } from "../../workbench/ThreadLoading.tsx";
@@ -633,7 +634,7 @@ export function HistoryPreview({
             ) : null}
           </span>
           <h2 className="hist-prev-title" title={session.title}>
-            {session.title}
+            <ReferenceText text={session.title} />
           </h2>
           <div className="hist-prev-head-acts">
             {primaryAction}

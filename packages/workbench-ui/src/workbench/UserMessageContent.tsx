@@ -37,15 +37,24 @@ import {
   sanitizeMarkdownHtml,
 } from "../markdown.tsx";
 import { createRamulusMarked, stripMarkdownLine } from "../markdown-extensions.ts";
-import { type RamulusEntityIndex, useScopedRamulusEntityIndex } from "../model/ramulus-entities.ts";
+import {
+  extractRamulusEntityCandidates,
+  type RamulusEntityIndex,
+  type ResolvedRamulusEntity,
+  renderEntityMarkHtml,
+  renderFileIconHtml,
+  resolveRamulusUriTarget,
+  useScopedRamulusEntityIndex,
+} from "../model/ramulus-entities.ts";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { WorkspaceFileLookupContext } from "../model/workspace-files.ts";
 import { ShellContext } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
 import { extractGoalCommand } from "./GoalDock.tsx";
-import { InlineTokenIcon, renderInlineTokenSvgHtml, tokenIconKind } from "./inline-token-icons.tsx";
+import { InlineTokenMark, renderInlineTokenSvgHtml, tokenIconKind } from "./inline-token-icons.tsx";
 import { fileMentionToken, unscopeHostId } from "./model/mentions.ts";
+import { ReferenceText } from "./ReferenceText.tsx";
 import { CodeBlock } from "./rich/CodeBlock.tsx";
 import { LruCache, textRenderCache } from "./rich/lru.ts";
 import { ProtocolEnvelopeBlock } from "./rich/ProtocolEnvelopeBlock.tsx";
@@ -175,6 +184,7 @@ interface MentionCandidate {
 export interface ProtectedMentionSlot {
   mention: Mention;
   rawToken: string;
+  agent?: ResolvedRamulusEntity;
 }
 
 function buildMentionCandidates(
@@ -326,6 +336,7 @@ export function protectMentionsOutsideCode(
   text: string,
   mentions: readonly Mention[],
   workspaces?: readonly WorkspacePathCandidate[] | null,
+  entityIndex?: RamulusEntityIndex,
 ): { text: string; slots: ProtectedMentionSlot[] } {
   if (!text || !mentions.length) return { text, slots: [] };
   const candidates = buildMentionCandidates(mentions, workspaces);
@@ -379,6 +390,13 @@ export function protectMentionsOutsideCode(
   }
 
   flushPlainBlock();
+  if (entityIndex) {
+    for (const slot of slots) {
+      if (slot.mention.kind === "agent") {
+        slot.agent = resolveRamulusUriTarget({ kind: "agent", agentId: slot.mention.ref }, entityIndex);
+      }
+    }
+  }
   return { text: outLines.join("\n"), slots };
 }
 
@@ -405,7 +423,10 @@ function buildMentionChipHtml(slot: ProtectedMentionSlot, slotIdx: number, leadi
     m.kind === "file" && m.gitStatus
       ? `<span class="im-git-dot" data-status="${escapeHtmlAttr(m.gitStatus)}"></span>`
       : "";
-  const iconHtml = `<span class="im-ico" aria-hidden="true">${renderInlineTokenSvgHtml(tokenIconKind(m.kind, m.ref))}${gitDotHtml}</span>`;
+  const fallback =
+    m.kind === "file" ? renderFileIconHtml(m.ref) : renderInlineTokenSvgHtml(tokenIconKind(m.kind, m.ref));
+  const mark = slot.agent ? renderEntityMarkHtml(slot.agent, fallback).html : fallback;
+  const iconHtml = `<span class="im-ico" aria-hidden="true">${mark}${gitDotHtml}</span>`;
   const cls = `inline-material is-${escapeHtmlAttr(m.kind)} has-ico${m.gitStatus ? " has-git" : ""}${leading ? " is-leading" : ""}`;
   const title = escapeHtmlAttr(m.kind === "file" ? m.ref : m.label);
   const rawTokenAttr = ` data-mention-token="${escapeHtmlAttr(slot.rawToken)}"`;
@@ -442,13 +463,18 @@ function renderMentionChipReact(
   const inner = (
     <>
       <span className="im-ico" aria-hidden="true">
-        <InlineTokenIcon kind={tokenIconKind(m.kind, m.ref)} />
+        <InlineTokenMark
+          icon={tokenIconKind(m.kind, m.ref)}
+          rawId={m.ref}
+          executor={slot.agent?.executor}
+          statusTone={slot.agent?.statusTone}
+        />
         {m.kind === "file" && m.gitStatus ? <span className="im-git-dot" data-status={m.gitStatus} /> : null}
       </span>
       <span className="im-lbl">{m.label}</span>
     </>
   );
-  if (clickable) {
+  if (clickable && (actions.onOpenFile || actions.onOpenAgent || actions.onOpenWorkspace)) {
     return (
       <button
         key={key}
@@ -466,7 +492,7 @@ function renderMentionChipReact(
     );
   }
   return (
-    <span key={key} className={cls} title={m.label}>
+    <span key={key} className={cls} title={m.label} data-mention-token={slot.rawToken}>
       {inner}
     </span>
   );
@@ -477,19 +503,21 @@ function RawMentionText({
   text,
   mentions,
   workspaces,
+  entityIndex,
   onOpenFile,
   onOpenAgent,
   onOpenWorkspace,
 }: {
   text: string;
   mentions: readonly Mention[];
+  entityIndex: RamulusEntityIndex;
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   onOpenFile?: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
   onOpenAgent?: ((agentId: string) => void) | undefined;
   onOpenWorkspace?: ((workspaceId: string) => void) | undefined;
 }) {
   const nodes = useMemo<ReactNode[]>(() => {
-    const { text: protectedText, slots } = protectMentionsOutsideCode(text, mentions, workspaces);
+    const { text: protectedText, slots } = protectMentionsOutsideCode(text, mentions, workspaces, entityIndex);
     if (!slots.length) return [text];
     const parts: ReactNode[] = [];
     let last = 0;
@@ -506,7 +534,7 @@ function RawMentionText({
     }
     if (last < protectedText.length) parts.push(protectedText.slice(last));
     return parts;
-  }, [mentions, onOpenAgent, onOpenFile, onOpenWorkspace, text, workspaces]);
+  }, [entityIndex, mentions, onOpenAgent, onOpenFile, onOpenWorkspace, text, workspaces]);
 
   return <div className="bubble-raw">{nodes}</div>;
 }
@@ -600,7 +628,12 @@ export const UserMessageContent = memo(function UserMessageContent({
 }: UserMessageContentProps) {
   const t = useT();
   const shell = useContext(ShellContext);
-  const entityIndex = useScopedRamulusEntityIndex(inert ? null : text);
+  // A mention can be written with its title while the scoped Agent ID lives only in metadata.
+  const candidates = useMemo(() => {
+    const agents = mentions.filter((m) => m.kind === "agent").map((m) => m.ref);
+    return agents.length ? [...extractRamulusEntityCandidates(text), ...agents] : text;
+  }, [text, mentions]);
+  const entityIndex = useScopedRamulusEntityIndex(inert ? null : candidates);
   const requestFiles = useContext(WorkspaceFileLookupContext);
   const knownFiles = explicitKnownFiles;
   const rootRef = useRef<HTMLDivElement>(null);
@@ -752,9 +785,9 @@ export const UserMessageContent = memo(function UserMessageContent({
   const strippedGoal = goalCmd && !goalCmd.isControl ? goalCmd : null;
   const body = strippedGoal ? strippedGoal.body : text;
   const { protectedText, slots } = useMemo(() => {
-    const res = protectMentionsOutsideCode(body, mentions, workspaces);
+    const res = protectMentionsOutsideCode(body, mentions, workspaces, entityIndex);
     return { protectedText: res.text, slots: res.slots };
-  }, [body, mentions, workspaces]);
+  }, [body, entityIndex, mentions, workspaces]);
 
   const envelopeSplit = useMemo(() => {
     if (
@@ -915,6 +948,7 @@ export const UserMessageContent = memo(function UserMessageContent({
               text={text}
               mentions={mentions}
               workspaces={workspaces}
+              entityIndex={entityIndex}
               onOpenFile={onOpenFile}
               onOpenAgent={onOpenAgent}
               onOpenWorkspace={onOpenWorkspace}
@@ -1106,7 +1140,7 @@ function renderCompactInlineNodes(input: string, keyPrefix = ""): ReactNode[] {
   let k = 0;
   for (const m of input.matchAll(tokenRe)) {
     const idx = m.index ?? 0;
-    if (idx > last) parts.push(<Fragment key={`${keyPrefix}t${k++}`}>{input.slice(last, idx)}</Fragment>);
+    if (idx > last) parts.push(<ReferenceText key={`${keyPrefix}t${k++}`} text={input.slice(last, idx)} />);
     if (m[1] !== undefined) {
       parts.push(<strong key={`${keyPrefix}b${k++}`}>{renderCompactInlineNodes(m[1], `${keyPrefix}b${k}:`)}</strong>);
     } else if (m[2] !== undefined) {
@@ -1118,16 +1152,18 @@ function renderCompactInlineNodes(input: string, keyPrefix = ""): ReactNode[] {
         </code>,
       );
     } else if (m[4] !== undefined) {
-      parts.push(<Fragment key={`${keyPrefix}l${k++}`}>{m[4]}</Fragment>);
+      parts.push(
+        <ReferenceText key={`${keyPrefix}l${k++}`} text={/\]\((?:ramulus:\/\/|artifact:)/i.test(m[0]) ? m[0] : m[4]} />,
+      );
     }
     last = idx + m[0].length;
   }
-  if (last < input.length) parts.push(<Fragment key={`${keyPrefix}t${k++}`}>{input.slice(last)}</Fragment>);
+  if (last < input.length) parts.push(<ReferenceText key={`${keyPrefix}t${k++}`} text={input.slice(last)} />);
   return parts;
 }
 
 /** Renders a single-line inline preview for compact surfaces (e.g. QueueDock) with subtle bold/code styling. */
-export function CompactInlineText({ text }: { text: string }) {
+export function CompactInlineText({ text, mentions }: { text: string; mentions?: readonly Mention[] }) {
   const preview = useMemo(() => {
     const firstLine = text
       .split("\n")
@@ -1141,7 +1177,21 @@ export function CompactInlineText({ text }: { text: string }) {
       .replace(/^(?:[-*+]|\d+[.)])[ \t]+/, "");
   }, [text]);
 
-  const nodes = useMemo<ReactNode[]>(() => renderCompactInlineNodes(preview), [preview]);
-
-  return <>{nodes}</>;
+  const agentIds = useMemo(() => mentions?.filter((m) => m.kind === "agent").map((m) => m.ref), [mentions]);
+  const index = useScopedRamulusEntityIndex(agentIds);
+  const nodes = useMemo(() => {
+    if (!mentions?.length) return renderCompactInlineNodes(preview);
+    const { text: protectedText, slots } = protectMentionsOutsideCode(preview, mentions, null, index);
+    const parts: ReactNode[] = [];
+    let last = 0;
+    for (const match of protectedText.matchAll(MENTION_SENTINEL_RE)) {
+      const slot = slots[Number(match[1])];
+      if (!slot) continue;
+      parts.push(...renderCompactInlineNodes(protectedText.slice(last, match.index), String(last)));
+      parts.push(renderMentionChipReact(slot, match.index, match.index === 0, {}));
+      last = match.index + match[0].length;
+    }
+    return [...parts, ...renderCompactInlineNodes(protectedText.slice(last), String(last))];
+  }, [preview, mentions, index]);
+  return <span onCopy={handleRenderedMarkdownCopy}>{nodes}</span>;
 }

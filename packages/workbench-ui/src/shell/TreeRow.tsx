@@ -15,6 +15,7 @@ import {
 } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { getActiveCssZoom, ShellContext } from "./context.ts";
 import { isTouchContextMenu, triggerHaptic } from "./environment.ts";
 import { type Rail, TREE_CAP } from "./rails.ts";
@@ -226,7 +227,9 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   ) : null;
   const label = (
     <span className="lbl">
-      <span className="t">{p.displayTitle ?? p.title}</span>
+      <span className="t">
+        <ReferenceText text={p.displayTitle ?? p.title} inert={p.node?.startsWith("team:")} />
+      </span>
       {count}
       {p.sub ? <span className="s">{p.sub}</span> : null}
     </span>

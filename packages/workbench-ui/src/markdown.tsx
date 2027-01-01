@@ -21,12 +21,14 @@ import {
   parseGenuiDirectiveLine,
   parseGenuiFenceHeader,
   parseRamulusUri,
-  unscopeIdentifier,
 } from "@ramulus/core";
+import { handleRenderedMarkdownCopy } from "./model/reference-clipboard.ts";
+
+export { extractCleanTextFromRange, handleRenderedMarkdownCopy } from "./model/reference-clipboard.ts";
+
 import DOMPurify from "dompurify";
 import type { Token, TokenizerExtension, Tokens, TokensList } from "marked";
 import {
-  type ClipboardEvent,
   lazy,
   type MouseEvent,
   memo,
@@ -40,6 +42,7 @@ import {
   useMemo,
   useRef,
 } from "react";
+import { fileIconId } from "./assets.ts";
 import { type T, useOptionalT } from "./i18n.tsx";
 import { createInlineMathExtension, createRamulusMarked, matchInlineMathAtStart } from "./markdown-extensions.ts";
 import { type MarkdownMedia, placeMarkdownMedia } from "./markdown-media.ts";
@@ -53,6 +56,7 @@ import {
   extractRamulusEntityCandidates,
   proseTokenMatches,
   type RamulusEntityIndex,
+  renderFileIconHtml,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
   trimEntityPunctuation,
@@ -1416,207 +1420,6 @@ export function openEntityChipContextMenu(
   return true;
 }
 
-const BLOCK_COPY_TAGS = new Set([
-  "p",
-  "div",
-  "li",
-  "pre",
-  "blockquote",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "tr",
-  "hr",
-]);
-
-function serializeFragmentToPlainText(root: Node): string {
-  const parts: string[] = [];
-  const walk = (node: Node) => {
-    if (node.nodeType === 3) {
-      parts.push(node.textContent ?? "");
-      return;
-    }
-    if (node.nodeType !== 1) return;
-    const el = node as HTMLElement;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "br") {
-      parts.push("\n");
-      return;
-    }
-    if (tag === "style" || tag === "script" || tag === "svg") return;
-    const isBlock = BLOCK_COPY_TAGS.has(tag);
-    if (isBlock && parts.length > 0 && !parts[parts.length - 1]?.endsWith("\n")) {
-      parts.push("\n");
-    }
-    for (let child = el.firstChild; child; child = child.nextSibling) {
-      walk(child);
-    }
-    if (isBlock && parts.length > 0 && !parts[parts.length - 1]?.endsWith("\n")) {
-      parts.push("\n");
-    }
-  };
-  walk(root);
-  return parts
-    .join("")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/^\n+|\n+$/g, "");
-}
-
-function normalizeChipForCopy(chip: Element): { plain: string; htmlReplacement: Node } {
-  const doc = chip.ownerDocument;
-  const mentionToken = chip.getAttribute("data-mention-token")?.trim();
-  if (mentionToken) {
-    return { plain: mentionToken, htmlReplacement: doc.createTextNode(mentionToken) };
-  }
-  const rawHref = chip.getAttribute("data-ramulus-href")?.trim() || "";
-  const kind = chip.getAttribute("data-ramulus-kind")?.trim() || "";
-  const rawIdAttr = chip.getAttribute("data-ramulus-id")?.trim() || "";
-  const lbl = chip.querySelector(".im-lbl")?.textContent?.trim() || "";
-  if (rawHref) {
-    const parsed = parseRamulusUri(rawHref);
-    // Share and invitation targets retain their original URI. Check the
-    // actual destination before including it in either clipboard format.
-    const url = parsed ? new URL(formatRamulusUri(parsed)) : null;
-    if (!url || url.protocol !== "ramulus:" || url.username || url.password || url.port) {
-      const plain = lbl || chip.textContent?.trim() || rawHref;
-      return { plain, htmlReplacement: doc.createTextNode(plain) };
-    }
-    // Escape HTML and Markdown delimiters left by URL serialization without
-    // double-encoding existing percent escapes or query separators.
-    const cleanHref = url.href.replace(/[<>"'()`\\]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-    const label = lbl || (kind !== "file" && kind !== "diff" ? unscopeIdentifier(rawIdAttr) : rawIdAttr) || cleanHref;
-    const a = doc.createElement("a");
-    a.setAttribute("href", cleanHref);
-    a.setAttribute("data-ramulus-href", cleanHref);
-    a.textContent = label;
-    const plain = label === cleanHref ? cleanHref : `[${label}](${cleanHref})`;
-    return { plain, htmlReplacement: a };
-  }
-  const fileHref = chip.getAttribute("data-file-href")?.trim() || "";
-  const filePath = chip.getAttribute("data-file-path")?.trim() || "";
-  if (fileHref || filePath) {
-    const label = lbl || chip.textContent?.trim() || fileHref || filePath;
-    const code = doc.createElement("code");
-    code.textContent = label;
-    return { plain: label, htmlReplacement: code };
-  }
-  const fallback = lbl || chip.textContent?.trim() || "";
-  return { plain: fallback, htmlReplacement: doc.createTextNode(fallback) };
-}
-
-const RENDERED_CHIP_SELECTOR =
-  "a[data-ramulus-href], [data-mention-token], a[data-file-path], a[data-file-href], .inline-material";
-
-/**
- * Extracts clean plain text from a DOM Range, normalizing rendered Ramulus entity/mention/file chips
- * and stripping decorative chip chrome (`.im-ico`, `.im-badge`, status dots) so selections across
- * inline chips never yield mashed badge text or broken links.
- */
-export function extractCleanTextFromRange(range: Range): string {
-  if (typeof document === "undefined") return range.toString();
-  const box = document.createElement("div");
-  box.appendChild(range.cloneContents());
-  const chips = Array.from(box.querySelectorAll(RENDERED_CHIP_SELECTOR));
-
-  if (chips.length === 0) {
-    const ancEl =
-      range.commonAncestorContainer.nodeType === 1
-        ? (range.commonAncestorContainer as Element)
-        : range.commonAncestorContainer.parentElement;
-    const singleChip = ancEl?.closest(RENDERED_CHIP_SELECTOR);
-    if (singleChip) {
-      const selectedText = range.toString().trim();
-      const chipLabel = singleChip.querySelector(".im-lbl")?.textContent?.trim() || "";
-      const chipFull = singleChip.textContent?.trim() || "";
-      if (selectedText && (selectedText === chipLabel || selectedText === chipFull)) {
-        return normalizeChipForCopy(singleChip).plain;
-      }
-    }
-    for (const noise of Array.from(box.querySelectorAll(".im-ico, .im-badge, .im-status-dot, .im-git-dot"))) {
-      noise.remove();
-    }
-    return serializeFragmentToPlainText(box) || range.toString();
-  }
-
-  for (const chip of chips) {
-    if (!chip.parentNode) continue;
-    const { plain } = normalizeChipForCopy(chip);
-    chip.parentNode.replaceChild(document.createTextNode(plain), chip);
-  }
-  for (const noise of Array.from(box.querySelectorAll(".im-ico, .im-badge, .im-status-dot, .im-git-dot"))) {
-    noise.remove();
-  }
-  return serializeFragmentToPlainText(box) || range.toString();
-}
-
-/**
- * Delegated `onCopy` handler for rendered `.md` / `.prose-u` containers.
- * Only intervenes when the active selection contains rendered Ramulus entity/mention/file chips,
- * replacing `href="#"`, local `file://` SVGs, and glued `.im-badge` labels with clean cross-device
- * plain text and semantic HTML.
- */
-export function handleRenderedMarkdownCopy(e: ClipboardEvent<HTMLElement>): void {
-  if (typeof window === "undefined" || !e.clipboardData) return;
-  const sel = window.getSelection();
-  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
-  const range = sel.getRangeAt(0);
-  const hostEl = e.currentTarget;
-  if (!hostEl.contains(range.commonAncestorContainer)) return;
-
-  const CHIP_SEL = RENDERED_CHIP_SELECTOR;
-  const htmlBox = document.createElement("div");
-  htmlBox.appendChild(range.cloneContents());
-  const chipsInSelection = htmlBox.querySelectorAll(CHIP_SEL);
-
-  if (chipsInSelection.length === 0) {
-    // Check whether the entire selection falls cleanly inside a single chip (e.g. double-clicking a pill).
-    const ancEl =
-      range.commonAncestorContainer.nodeType === 1
-        ? (range.commonAncestorContainer as Element)
-        : range.commonAncestorContainer.parentElement;
-    const singleChip = ancEl?.closest(CHIP_SEL);
-    if (!singleChip) return;
-    const selectedText = sel.toString().trim();
-    const chipLabel = singleChip.querySelector(".im-lbl")?.textContent?.trim() || "";
-    const chipFull = singleChip.textContent?.trim() || "";
-    if (!selectedText || (selectedText !== chipLabel && selectedText !== chipFull)) return;
-    const { plain, htmlReplacement } = normalizeChipForCopy(singleChip);
-    const wrap = document.createElement("div");
-    wrap.appendChild(htmlReplacement);
-    e.clipboardData.setData("text/plain", plain);
-    e.clipboardData.setData("text/html", wrap.innerHTML);
-    e.preventDefault();
-    return;
-  }
-
-  const plainBox = htmlBox.cloneNode(true) as HTMLDivElement;
-
-  const replaceChips = (root: Element, mode: "plain" | "html") => {
-    const matches = Array.from(root.querySelectorAll(CHIP_SEL));
-    for (const chip of matches) {
-      if (!chip.parentNode) continue;
-      const { plain, htmlReplacement } = normalizeChipForCopy(chip);
-      chip.parentNode.replaceChild(mode === "plain" ? root.ownerDocument.createTextNode(plain) : htmlReplacement, chip);
-    }
-    // Strip any leftover decorative chip icons/badges if a partial chip boundary was cloned.
-    for (const noise of Array.from(root.querySelectorAll(".im-ico, .im-badge, .im-status-dot, .im-git-dot"))) {
-      noise.remove();
-    }
-  };
-
-  replaceChips(plainBox, "plain");
-  replaceChips(htmlBox, "html");
-
-  const plain = serializeFragmentToPlainText(plainBox);
-  if (!plain) return;
-  e.clipboardData.setData("text/plain", plain);
-  e.clipboardData.setData("text/html", htmlBox.innerHTML);
-  e.preventDefault();
-}
-
 function isProseBoundaryBefore(full: string, offset: number): boolean {
   if (offset <= 0) return true;
   const ch = full[offset - 1];
@@ -1672,6 +1475,10 @@ function enhanceProseOutsideTags(html: string, entityIndex: RamulusEntityIndex):
   return out;
 }
 
+function fileLinkMark(path: string) {
+  return `<span class="im-ico md-file-ico" aria-hidden="true">${renderFileIconHtml(path)}</span>`;
+}
+
 /**
  * Linkify explicit `ramulus://` / `artifact:` links, Ramulus entity & Native Session IDs
  * (store-verified for zero false positives), and inline `path/to/file.ts:42` code references.
@@ -1686,6 +1493,23 @@ export function enhanceRenderedHtml(
   if (!html) return html;
   const idx = entityIndex ?? EMPTY_ENTITY_INDEX;
   let out = html;
+
+  // Only surviving local destinations get artwork. A relative URL can also be a route, so require a file hint.
+  if (out.includes("<a ")) {
+    out = out.replace(
+      /<a\b[^>]*\s(?:data-file-href|href)="(?!#)([^"]+)"[^>]*>(?!<span class="im-ico )/gi,
+      (open, encodedHref: string) => {
+        if (open.includes('class="md-file-ref')) return open;
+        const href = decodeBasicHtmlEntities(encodedHref);
+        if (href.endsWith("/")) return open;
+        const target = resolveWorkspaceHref(href);
+        if (target.kind === "none") return open;
+        if (!isSafeLocalFileHref(href) && !knownFiles?.has(target.path) && fileIconId(target.path) === "file")
+          return open;
+        return open + fileLinkMark(target.path);
+      },
+    );
+  }
 
   // 1. Upgrade explicit sanitized `[Label](ramulus://...)` / `[Report](artifact:...)` anchors into capsule chips.
   if (out.includes("data-ramulus-href=")) {
@@ -1752,7 +1576,7 @@ export function enhanceRenderedHtml(
           if (target.col !== undefined) attrs.push(`data-file-col="${target.col}"`);
           if (target.endLine !== undefined) attrs.push(`data-file-end-line="${target.endLine}"`);
           if (target.anchor) attrs.push(`data-file-anchor="${escapeHtmlAttr(target.anchor)}"`);
-          return `<a ${attrs.join(" ")}><code>${inner}</code></a>`;
+          return `<a ${attrs.join(" ")}><code>${fileLinkMark(abs)}${inner}</code></a>`;
         }
         if (target.kind !== "workspace" || !target.path || target.path.endsWith("/")) return full;
 
@@ -1788,7 +1612,7 @@ export function enhanceRenderedHtml(
         if (target.col !== undefined) attrs.push(`data-file-col="${target.col}"`);
         if (target.endLine !== undefined) attrs.push(`data-file-end-line="${target.endLine}"`);
         if (target.anchor) attrs.push(`data-file-anchor="${escapeHtmlAttr(target.anchor)}"`);
-        return `<a ${attrs.join(" ")}><code>${inner}</code></a>`;
+        return `<a ${attrs.join(" ")}><code>${fileLinkMark(target.path)}${inner}</code></a>`;
       },
     );
   }

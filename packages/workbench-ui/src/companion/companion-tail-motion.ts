@@ -70,22 +70,10 @@ export function createTailMotion() {
         const index = rows.indexOf(inserted);
         const previous = rows[index - 1];
         if (previous) {
-          let room =
+          const room =
             Number.parseFloat(getComputedStyle(previous).paddingBottom) +
             Number.parseFloat(getComputedStyle(inserted).paddingTop) -
             6;
-          // Narrow panes reserve a footer for hover controls. Count it only
-          // when hidden, below the bubble and outside the active hit area.
-          const footer = previous.querySelector<HTMLElement>(".companion-msg-side-tools, .companion-msg-side-meta");
-          if (footer && footer.offsetHeight && !previous.matches(":hover, :focus-within")) {
-            const style = getComputedStyle(footer);
-            if (
-              footer.parentElement &&
-              getComputedStyle(footer.parentElement).display === "contents" &&
-              style.opacity === "0"
-            )
-              room += footer.offsetHeight;
-          }
           if (room > 0) {
             gap = Math.min(room, excess);
             history = rows.slice(0, index);

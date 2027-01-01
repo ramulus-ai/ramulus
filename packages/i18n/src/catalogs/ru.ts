@@ -2590,8 +2590,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "sessions.renamePlaceholder": "например, Предпросмотр, Dev-сервер",
   "sessions.bindWorkspace": "Привязать к рабочей области",
   "sessions.unbindWorkspace": "Отвязать от рабочей области",
-  "sessions.copyUri": "Копировать URI ramulus://",
-  "sessions.uriCopied": "URI ramulus:// скопирован",
+  "sessions.copyUri": "Копировать ссылку",
+  "sessions.uriCopied": "Ссылка скопирована",
   "sessions.mentionAgent": "Упомянуть в Агенте",
   "sessions.ownerAgent": "Агент",
   "sessions.ownerSystem": "Инициализация",
@@ -11285,6 +11285,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "Нативная сессия сброшена — следующий шаг начнётся с чистого листа",
   "companion.session.resumable": "Возобновляемая",
   "companion.session.title": "Непрерывность сессии",
+  "companion.stream.selectText": "Выделить текст",
   "companion.stream.copySelection": "Копировать выделенное",
   "companion.stream.editInComposer": "Редактировать в поле ввода",
   "companion.stream.jumpNewCount":

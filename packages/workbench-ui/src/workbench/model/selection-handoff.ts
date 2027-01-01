@@ -12,6 +12,7 @@ import {
   parseSpecFsWorkspaceId,
 } from "@ramulus/core";
 import { useSyncExternalStore } from "react";
+import { editCompanionDraft } from "../../companion/companion-draft.ts";
 import { runCommand } from "../../host.tsx";
 import type { T } from "../../i18n.tsx";
 import { DRAFT_PREFIX, type ShellApi } from "../../shell/api.ts";
@@ -1045,23 +1046,14 @@ export async function quickAskWithSelection(
   if (target.kind === "companion") {
     const companionTargetKey = `companion-main:${target.companionId}`;
     api.ui.getState().set((s) => {
-      const prevText = s.drafts[companionTargetKey] ?? "";
-      const nextText = !trimmedQ ? prevText : prevText.trim() ? `${prevText.trimEnd()}\n\n${trimmedQ}` : trimmedQ;
       const prevMats = s.draftMaterials[companionTargetKey] ?? [];
       const dup = findDuplicateSnippet(prevMats, material);
-      return {
-        drafts: nextText !== prevText ? { ...s.drafts, [companionTargetKey]: nextText } : s.drafts,
-        ...(dup ? {} : { draftMaterials: { ...s.draftMaterials, [companionTargetKey]: [...prevMats, material] } }),
-      };
+      return dup ? {} : { draftMaterials: { ...s.draftMaterials, [companionTargetKey]: [...prevMats, material] } };
     });
     if (trimmedQ) {
-      const nextDraftText = api.ui.getState().drafts[companionTargetKey] ?? trimmedQ;
-      const existingDraft = api.host.getState().companionDrafts?.[target.companionId];
-      void api.host.saveCompanionDraft?.(target.companionId, {
-        text: nextDraftText,
-        matterId: existingDraft?.matterId ?? null,
-        mode: existingDraft?.mode ?? "queue",
-      });
+      void editCompanionDraft(api, target.companionId, (prev) =>
+        prev.trim() ? `${prev.trimEnd()}\n\n${trimmedQ}` : trimmedQ,
+      );
     }
     api.openTab(`companion-talk:${target.companionId}`, { dest: "companion" });
     if (selection.sourceWorkspaceId && selection.path && !parseCompanionFsWorkspaceId(selection.sourceWorkspaceId)) {

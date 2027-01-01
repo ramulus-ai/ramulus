@@ -10,7 +10,7 @@ import {
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
-import { ExecLogo, Icon } from "../../icons.tsx";
+import { ExecLogo, Icon, InlineFileIcon } from "../../icons.tsx";
 import { useWorkspaceFiles } from "../../model/workspace-files.ts";
 import { useFormTier, useShell } from "../../shell/context.ts";
 import { useUi } from "../../state/ui-store.ts";
@@ -1426,7 +1426,7 @@ export function AgentFilesSection({
                       }
                     >
                       <span className="library-tile">
-                        <Icon name="file" cls="sm" />
+                        <InlineFileIcon path={spec.path} />
                       </span>
                       <span className="library-entry-copy">
                         <strong className="mono lib-entry-title-wrap">

@@ -1,4 +1,9 @@
 export const libraryMessages = {
+  "library.market.sharedSkills": "New Skills are saved to the Library and enabled for all Companions by default.",
+  "library.market.offlineSkills": "Can’t reach skills.sh. Showing matching Skills from the offline collection.",
+  "library.market.nextError": "Couldn’t load more results.",
+  "library.market.end": "All results loaded",
+  "library.market.searchSkillsShort": "Search Skills or paste a repo or path",
   "library.organize.bySource": "By source",
   "library.organize.ascending": "A → Z",
   "library.organize.descending": "Z → A",

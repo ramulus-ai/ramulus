@@ -39,7 +39,7 @@ import {
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
-import { FileIcon, Icon } from "../icons.tsx";
+import { FileIcon, Icon, InlineFileIcon } from "../icons.tsx";
 import { useCompanionModelPreferences } from "../model/host-composer-memory.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
@@ -67,6 +67,7 @@ import { fuzzyScore } from "../workbench/model/mentions.ts";
 import { isDraftMaterialPulsed, useDraftMaterialPulseVersion } from "../workbench/model/selection-handoff.ts";
 import { modelPickerPreferences } from "../workbench/model-picker-preferences.ts";
 import { PERM_ICON } from "../workbench/PermPicker.tsx";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { dataUrlToFile } from "../workbench/rich/data-url.ts";
 import { useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
@@ -90,6 +91,7 @@ import type { TriggerCandidate, TriggerSection } from "../workbench/use-composer
 import { useEffortShortcut } from "../workbench/use-effort-shortcut.ts";
 import { useActiveExecutorCatalog } from "../workbench/use-executor-catalog.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../workbench/VoiceDictationBar.tsx";
+import { CompanionReferenceIcon } from "./CompanionReferenceIcon.tsx";
 import { useCompanionAccess } from "./companion-access.ts";
 import { useCompanionCapsuleMotion } from "./companion-capsule-motion.ts";
 import {
@@ -134,6 +136,7 @@ export interface CompanionComposerProps {
   draft?: CompanionLocalDraft | null | undefined;
   setDraft: (text: string, opts?: { matterId?: string | null; mode?: "queue" | "steer"; immediate?: boolean }) => void;
   clearDraft: () => Promise<void>;
+  flushDraft?: () => void;
   voice: ReturnType<typeof useCompanionVoice>;
   config?: CompanionInstanceConfig | null | undefined;
   hostDefaults?: HostCompanionDefaults | null | undefined;
@@ -205,6 +208,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   draft: draftProp,
   setDraft,
   clearDraft,
+  flushDraft,
   voice,
   disabled = false,
   replyQuote = null,
@@ -1043,7 +1047,11 @@ export const CompanionComposer = memo(function CompanionComposer({
       const version = ++submission.current;
       void pending.catch((err) => {
         if (!mountedRef.current || syncStateRef.current.companionId !== companion.companionId) return;
-        if (version === submission.current && !attachments.length && !snippets.length) setText(text);
+        if (version === submission.current && !attachments.length && !snippets.length) {
+          syncStateRef.current.lastDraftText = text;
+          setText(text);
+          setDraft(text, { matterId: activeMatter?.matterId ?? null, mode: "steer", immediate: true });
+        }
         setComposerError(formatUserError(err, t));
       });
       syncStateRef.current.lastDraftText = "";
@@ -1078,6 +1086,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     hostOnline,
     attachedRefs,
     clearDraft,
+    setDraft,
     onClearReplyQuote,
     onSend,
     companion.companionId,
@@ -1590,7 +1599,9 @@ export const CompanionComposer = memo(function CompanionComposer({
                 <Icon name="reply" cls="xs" />
                 <div className="companion-quote-bar-copy">
                   <b className="ell">{t("companion.stream.replyingTo", { author: replyQuote.author })}</b>
-                  <span className="ell">{replyQuote.excerpt}</span>
+                  <span className="ell">
+                    <ReferenceText text={replyQuote.excerpt} />
+                  </span>
                 </div>
                 {onClearReplyQuote ? (
                   <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClearReplyQuote}>
@@ -1741,6 +1752,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                 >
                   <Icon name="plus" cls="xs" />
                   <span className="companion-ctx-chip-tag">{t("companion.ws.contextLabel")}</span>
+                  <CompanionReferenceIcon reference={item.ref} fallback={item.icon} />
                   <span className="material-name">{item.label}</span>
                 </button>
               ))}
@@ -1748,7 +1760,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                 <div key={item.key} className="draft-material companion-attached-ref-chip" data-status="ready">
                   <span className="draft-material-open" title={item.sub ? `${item.label} · ${item.sub}` : item.label}>
                     <span className="material-symbol">
-                      <Icon name={item.icon} />
+                      <CompanionReferenceIcon reference={item.ref} fallback={item.icon} />
                     </span>
                     <span className="material-name">{item.label}</span>
                   </span>
@@ -1897,8 +1909,10 @@ export const CompanionComposer = memo(function CompanionComposer({
                     <span className="material-symbol">
                       {att.status === "uploading" ? (
                         <span className="spin" />
+                      ) : att.kind === "image" ? (
+                        <Icon name="camera" />
                       ) : (
-                        <Icon name={att.kind === "image" ? "camera" : "clip"} />
+                        <InlineFileIcon path={att.name} />
                       )}
                     </span>
                     <span className="material-name">{att.name}</span>
@@ -1980,6 +1994,7 @@ export const CompanionComposer = memo(function CompanionComposer({
               }
             }}
             onBlur={() => {
+              flushDraft?.();
               foldedCaretLock.disarm();
               if (mentionInteractingRef.current) return;
               if (blurTimerRef.current) clearTimeout(blurTimerRef.current);

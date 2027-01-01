@@ -887,6 +887,14 @@ export const MarketSkillItem = z.object({
 });
 export type MarketSkillItem = z.infer<typeof MarketSkillItem>;
 
+export const MarketSkillPage = z.object({
+  items: z.array(MarketSkillItem),
+  nextPage: z.number().int().nonnegative().nullable(),
+  /** The upstream directory was unreachable. The first page may still contain curated Skills. */
+  offline: z.boolean().optional(),
+});
+export type MarketSkillPage = z.infer<typeof MarketSkillPage>;
+
 export const MarketSkillPreview = z.object({
   name: z.string(),
   description: z.string(),

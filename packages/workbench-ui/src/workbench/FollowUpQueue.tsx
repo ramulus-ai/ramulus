@@ -7,7 +7,8 @@ import type { AttachmentRef, CommandOf, ItemOf } from "@ramulus/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { runCommand, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
+import { handleRenderedMarkdownCopy } from "../model/reference-clipboard.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
@@ -15,7 +16,7 @@ import { type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { formatCompactToast } from "./ContextRing.tsx";
 import { appendQueuedDraft, EditFollowUp } from "./EditFollowUp.tsx";
 import { offerWithdrawnMessage } from "./message-draft.ts";
-import { CompactInlineText } from "./UserMessageContent.tsx";
+import { CompactInlineText, compactUserPreviewText } from "./UserMessageContent.tsx";
 
 type Entry = ItemOf<"follow_up">;
 type Mutation = CommandOf<
@@ -46,6 +47,14 @@ export interface QueueOptimisticLaunch {
 
 const EXIT_ANIM_MS = 165;
 const RETURN_ANIM_MS = 320;
+
+function QueueAttachment({ name }: { name: string | undefined }) {
+  return name ? (
+    <>
+      <InlineFileIcon path={name} /> {name}
+    </>
+  ) : null;
+}
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -441,7 +450,7 @@ export function FollowUpQueue({
                           <span className="q-dot-quiet" />
                         )}
                       </span>
-                      <div className="q-main">
+                      <div className="q-main" onCopy={handleRenderedMarkdownCopy}>
                         {isCompact ? (
                           <>
                             <span className="q-compact-chip">
@@ -452,10 +461,10 @@ export function FollowUpQueue({
                               /* biome-ignore lint/a11y/noStaticElementInteractions: double-click shortcut; explicit edit button is adjacent */
                               <span
                                 className={`q-text q-compact-note${rowDisabled ? "" : " is-editable"}`}
-                                title={item.text}
+                                title={compactUserPreviewText(item.text)}
                                 onDoubleClick={() => edit(item)}
                               >
-                                {item.text}
+                                <CompactInlineText text={item.text} mentions={item.mentions} />
                               </span>
                             ) : null}
                           </>
@@ -464,13 +473,13 @@ export function FollowUpQueue({
                             {/* biome-ignore lint/a11y/noStaticElementInteractions: double-click shortcut; explicit edit button is adjacent */}
                             <span
                               className={`q-text${rowDisabled ? "" : " is-editable"}`}
-                              title={item.text}
+                              title={compactUserPreviewText(item.text)}
                               onDoubleClick={() => edit(item)}
                             >
                               {item.text ? (
-                                <CompactInlineText text={item.text} />
+                                <CompactInlineText text={item.text} mentions={item.mentions} />
                               ) : attCount > 0 ? (
-                                item.attachments?.[0]?.name
+                                <QueueAttachment name={item.attachments?.[0]?.name} />
                               ) : (
                                 ""
                               )}
@@ -542,12 +551,12 @@ export function FollowUpQueue({
                   <span className="q-lead" aria-hidden="true">
                     <span className="q-dot-quiet" />
                   </span>
-                  <div className="q-main">
-                    <span className="q-text ell" title={optimisticItem.text}>
+                  <div className="q-main" onCopy={handleRenderedMarkdownCopy}>
+                    <span className="q-text ell" title={compactUserPreviewText(optimisticItem.text)}>
                       {optimisticItem.text ? (
                         <CompactInlineText text={optimisticItem.text} />
                       ) : (
-                        (optimisticItem.attachments?.[0]?.name ?? "")
+                        <QueueAttachment name={optimisticItem.attachments?.[0]?.name} />
                       )}
                     </span>
                     {optimisticItem.attachments && optimisticItem.attachments.length > 0 ? (

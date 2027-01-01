@@ -577,7 +577,9 @@ it("saves only approved text with a live grant, optimistic concurrency and recov
   const saved = await writer.writeFile(w, "notes.md", bytes, { expectedVersion, commandId });
   expect(failed).toBe(true);
   expect((await reader.files(w, "notes.md")).text).toBe(bytes);
-  expect((await writer.snapshot(view.version)).workspaces[0]?.fileRevision).toBeTruthy();
+  const fileRevision = (await writer.snapshot(view.version)).workspaces[0]?.fileRevision;
+  expect(fileRevision).toBeTruthy();
+  expect(fileRevision).not.toBe(commandId);
   await expect(reader.fileReceipt(commandId)).rejects.toMatchObject({ status: 403 });
   await expect(writer.writeFile(w, "notes.md", bytes, { expectedVersion, commandId })).resolves.toEqual(saved);
   await expect(writer.writeFile(w, "notes.md", "different", { expectedVersion, commandId })).rejects.toMatchObject({
@@ -600,6 +602,7 @@ it("saves only approved text with a live grant, optimistic concurrency and recov
   );
   expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
   await a.grant(s.member.memberId, "none");
+  await expect(writer.fileReceipt(commandId)).rejects.toMatchObject({ status: 401 });
   await expect(writer.fileReceipt(commandId)).rejects.toMatchObject({ status: 403 });
 }, 20000);
 
@@ -644,6 +647,7 @@ it("keeps uploads private until sent, then serves signed attachment reads and qu
   expect(await (await reader.readAttachment(w, ref.id)).text()).toBe("shared content");
   await expect(reader.uploadAttachment(w, payload)).rejects.toMatchObject({ status: 403 });
   await a.grant(s.owner.memberId, "none");
+  await expect(reader.readAttachment(w, ref.id)).rejects.toMatchObject({ status: 401 });
   await expect(reader.readAttachment(w, ref.id)).rejects.toMatchObject({ status: 403 });
 }, 20000);
 

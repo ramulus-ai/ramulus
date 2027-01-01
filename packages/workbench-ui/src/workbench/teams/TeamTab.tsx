@@ -12,6 +12,7 @@ import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../../i18n.tsx";
 import { ExecMark, Icon } from "../../icons.tsx";
+import { PersonalEntityLookup } from "../../model/ramulus-entities.ts";
 import { useShell, useTabHidden } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { type DraftMaterial, revokeDraftMaterialUrls } from "../../state/draft-store.ts";
@@ -104,7 +105,7 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
   const view = session.view;
   const scopeKey = JSON.stringify([tabKey, view.authorityId, view.sharingRevision, view.level]);
   return (
-    <>
+    <PersonalEntityLookup value={false}>
       {source.offline && (
         <div className="notice att" role="status">
           {t("team.offline", { time: formatTime(view.expiresAt, locale) })}
@@ -140,7 +141,7 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
       ) : (
         <TeamSessionView key={scopeKey} paneId={paneId} tabKey={tabKey} session={session} offline={!!source.offline} />
       )}
-    </>
+    </PersonalEntityLookup>
   );
 }
 

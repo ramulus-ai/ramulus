@@ -1853,7 +1853,7 @@ const AgentStructure = memo(function AgentStructure({
               onClick={item.run}
             >
               <Icon name={item.icon ?? "copyId"} cls="xs" />
-              <code dir="ltr">{item.preview}</code>
+              {item.previewContent ?? <code dir="ltr">{item.preview}</code>}
               <Icon name="copy" cls="xs" />
             </button>
           ))}

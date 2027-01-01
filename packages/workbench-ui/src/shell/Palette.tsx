@@ -19,9 +19,10 @@ import { createPortal } from "react-dom";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { AgentMark, ExecMark, Icon, Kbd } from "../icons.tsx";
+import { AgentMark, ExecMark, Icon, InlineFileIcon, Kbd } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import {
+  type ResolvedRamulusEntity,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
   useOptionalRamulusEntityIndex,
@@ -58,6 +59,7 @@ import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import type { WindowList } from "../windows.ts";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "../workbench/AgentPicker.tsx";
+import { renderInlineTokenPreview } from "../workbench/inline-token-icons.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
 import { stateKey } from "../workbench/labels.ts";
 import { requestConversationJump, requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
@@ -67,6 +69,7 @@ import {
   preloadFileViewForPath,
 } from "../workbench/model/file-preload.ts";
 import { usePluginCommandWorkspace } from "../workbench/model/plugin-workspace.ts";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { useTeamFileSearch } from "../workbench/teams/files.ts";
 import { useTeamNavigation } from "../workbench/teams/navigation.ts";
 import { currentTeamGrant, teamTarget, useTeamSource } from "../workbench/teams/sessions.ts";
@@ -77,6 +80,9 @@ import { getInputModality, triggerHaptic, useDeviceEnvironment } from "./environ
 import type { PaletteItem } from "./types.ts";
 
 interface PaletteEntry extends PaletteItem {
+  shared?: boolean;
+  filePath?: string;
+  reference?: ResolvedRamulusEntity;
   badge?: string;
   snippet?: string;
 }
@@ -256,13 +262,14 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     if (mode === "file" || mode === "content") preloadFileViewForPath("");
   }, [mode]);
 
-  const fileItems = useMemo<PaletteItem[]>(
+  const fileItems = useMemo<PaletteEntry[]>(
     () =>
       (files ?? []).map((f) => ({
         group: "palette.groupFiles" as MessageKey,
         label: f.name,
         ...(f.path !== f.name ? { sub: f.path } : {}),
-        icon: "file" as const,
+        filePath: f.path,
+        shared: !ws,
         ...(ws ? { prefetch: () => prefetchWorkspaceFile(api.host, ws, f.path, { priority: "hover" }) } : {}),
         run: (force = false) => {
           if (!ws && (!source?.session || !currentTeamGrant(api, source.id, source.session))) return;
@@ -315,13 +322,14 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
             }),
         };
       });
-    const sharedItems: PaletteItem[] = [];
+    const sharedItems: PaletteEntry[] = [];
     for (const row of conversations) {
       if (mode === "content" && (row.source.id !== source?.id || row.workspace !== workspace)) continue;
       const sub = [row.source.team, row.source.host.name, row.workspaceName, row.author].join(" · ");
       sharedItems.push({
         group: "palette.groupAgents",
         label: row.title,
+        shared: true,
         sub,
         mark: <CreatorMark row={row} state={t(stateKey(row.state))} />,
         run: () => api.openTab(row.id, { dest: "workbench", ...(palettePaneId ? { paneId: palettePaneId } : {}) }),
@@ -961,6 +969,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
       rows.push({
         group: "palette.groupHistory",
         label: row.title,
+        shared: true,
         sub: [row.source.team, row.source.host.name, row.workspaceName].join(" · "),
         snippet: text.slice(offset, offset + 140),
         icon: "agent",
@@ -990,9 +999,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     return {
       group: "palette.groupGo",
       label: direct.label,
-      sub: direct.uri,
-      ...(direct.badge ? { badge: direct.badge } : {}),
-      ...(direct.executor ? { mark: <ExecMark executor={direct.executor} /> } : { icon: "link" as const }),
+      ...(direct.kind === "file" ? { sub: direct.tooltip } : {}),
+      reference: direct,
       run: () => {
         openRamulusUri(api, direct.target, { activeWorkspaceId: ws, beside: false });
       },
@@ -1125,14 +1133,20 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                     onPointerDown={() => x.prefetch?.()}
                     onClick={(e) => run(i, e.altKey)}
                   >
-                    {x.mark ?? (x.icon ? <Icon name={x.icon} cls="sm" /> : null)}
+                    {x.filePath ? (
+                      <InlineFileIcon path={x.filePath} />
+                    ) : (
+                      (x.mark ?? (x.icon ? <Icon name={x.icon} cls="sm" /> : null))
+                    )}
                     {x.snippet || x.badge ? (
                       <span
                         className="grow"
                         style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2, textAlign: "left" }}
                       >
                         <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <span className="ell">{x.label}</span>
+                          <span className="ell">
+                            <ReferenceText inert={x.shared} text={x.label} />
+                          </span>
                           {x.sub ? (
                             <span className="dim ell" style={{ fontSize: 12, flexShrink: 1 }}>
                               {x.sub}
@@ -1149,13 +1163,17 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                         </span>
                         {x.snippet ? (
                           <span className="dim ell" style={{ fontSize: 11.5, opacity: 0.82 }}>
-                            {x.snippet}
+                            <ReferenceText inert={x.shared} text={x.snippet} />
                           </span>
                         ) : null}
                       </span>
                     ) : (
                       <span className="grow ell">
-                        {x.label}
+                        {x.reference ? (
+                          renderInlineTokenPreview(x.reference, trimmedQ)
+                        ) : (
+                          <ReferenceText inert={x.shared} text={x.label} />
+                        )}
                         {x.sub ? (
                           <>
                             {" "}

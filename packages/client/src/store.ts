@@ -9370,22 +9370,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         mode: draft.mode ?? "queue",
         updatedAt: draft.updatedAt ?? Date.now(),
       };
-      await cache.putCompanionDraft?.(scope, normalized);
+      // Start writes in edit order. A slow cache must never echo an older
+      // draft over newer input or restore a message that was already sent.
+      const write = cache.putCompanionDraft?.(scope, normalized);
       set(
         { ...state, companionDrafts: { ...(state.companionDrafts ?? {}), [companionId]: normalized } },
         { companionIds: [companionId], treeChanged: false },
       );
+      await write;
       return normalized;
     },
     async clearCompanionDraft(companionId) {
       const pending = companionDetailReads.get(companionId);
       if (pending) pending.draftChanged = true;
       const scope = currentScope();
-      if (scope) await cache.deleteCompanionDraft?.(scope, companionId);
+      const removal = scope && cache.deleteCompanionDraft?.(scope, companionId);
       set(
         { ...state, companionDrafts: omitKey(state.companionDrafts, companionId) },
         { companionIds: [companionId], treeChanged: false },
       );
+      await removal;
     },
     setObservedAgents(agentIds) {
       const nextKey = canonicalFocusKey(agentIds);

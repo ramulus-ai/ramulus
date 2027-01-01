@@ -985,6 +985,47 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     );
   });
 
+  it("keeps the latest draft visible across delayed cache writes and clears", async () => {
+    const companionId = "companion-h";
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const store = createHostStore(createHostClient({ baseUrl: "https://host.local" }), {
+      cache,
+      cachedTree: makeSnapshot("h"),
+    });
+    try {
+      let finishSave!: () => void;
+      let finishClear!: () => void;
+      vi.spyOn(cache, "putCompanionDraft").mockImplementationOnce(
+        () =>
+          new Promise<void>((done) => {
+            finishSave = done;
+          }),
+      );
+      vi.spyOn(cache, "deleteCompanionDraft").mockImplementationOnce(
+        () =>
+          new Promise<void>((done) => {
+            finishClear = done;
+          }),
+      );
+      const draft = (text: string) => store.saveCompanionDraft!(companionId, { text, mode: "queue", matterId: null });
+      const visible = () => store.getState().companionDrafts?.[companionId]?.text;
+      const first = draft("sent");
+      expect(visible()).toBe("sent");
+      const clear = store.clearCompanionDraft!(companionId);
+      expect(visible()).toBeUndefined();
+      await draft("next");
+      finishSave();
+      await first;
+      expect(visible()).toBe("next");
+      finishClear();
+      await clear;
+      expect(visible()).toBe("next");
+    } finally {
+      store.stop();
+      cache.close();
+    }
+  });
+
   it.each(["restore", "edit", "clear", "purge"] as const)(
     "restores inbox drafts from the active cache only (%s)",
     async (action) => {

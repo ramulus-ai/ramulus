@@ -139,6 +139,7 @@ import {
   type HostClient,
   HostRequestError,
   newCommandId,
+  readSkillMarketPage,
   recoverAssetCreation,
   trackLibraryImport,
 } from "./host-client.ts";
@@ -7559,6 +7560,11 @@ export function createHostDirectoryStore(
       const target = activePrimaryEntry();
       if (!target?.store.client.librarySkillsMarket) return [];
       return target.store.client.librarySkillsMarket(query, signal, options);
+    },
+    async librarySkillsMarketPage(query, signal, options) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      return readSkillMarketPage(target.store.client, query, signal, options);
     },
     async librarySkillsMarketPreview(input, signal) {
       const target = activePrimaryEntry();

@@ -4,6 +4,7 @@ import { CommandOutcomeUnknownError, createHostStore } from "@ramulus/client";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentLogo, fileIcon } from "../assets.ts";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -74,13 +75,42 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
         paste("a-wiki");
         paste("ramulus://file/w-main/README.md#L2C3-L7");
         expect(editor.querySelectorAll(".inline-material")).toHaveLength(2);
+        expect(editor.querySelector(".is-agent .logo img")?.getAttribute("src")).toBe(agentLogo("codex")?.src);
+        expect(editor.querySelector(".is-agent .im-status-dot")?.getAttribute("data-tone")).toBe("att");
+        expect(editor.querySelector(".is-file .logo")).toBeNull();
+        expect(editor.querySelector(".is-file img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("README.md"));
+        expect(editor.querySelector('[title*="ramulus://"]')).toBeNull();
         const text = onChange.mock.lastCall?.[0] as string;
         expect(text.trim()).toBe("ramulus://agent/a-wiki ramulus://file/w-main/README.md#L2C3-L7");
         expect(onChange.mock.lastCall?.[1]).toContainEqual(expect.objectContaining({ kind: "agent", ref: "a-wiki" }));
         rerender(view("other"));
+        expect(editor.querySelector(".logo")).toBeNull();
         rerender(view(`${text}\n\`ramulus://agent/a-wiki\`\n~~~\nramulus://agent/a-wiki\n~~~`));
         expect(editor.querySelectorAll(".inline-material")).toHaveLength(2);
+        expect(editor.querySelector(".is-agent .logo img")?.getAttribute("src")).toBe(agentLogo("codex")?.src);
         expect(editor.textContent).toContain("README.md:2:3-7");
+        expect(editor.querySelector(".is-file img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("README.md"));
+
+        rerender(view(""));
+        fireEvent.focus(editor);
+        const mixed =
+          "ramulus://file/w-main/src/App.tsx#L2-L4，[审阅](ramulus://agent/a-wiki) 和 [配置](ramulus://file/w-other/app.toml)。";
+        paste(mixed);
+        expect(editor.querySelectorAll(".inline-material")).toHaveLength(3);
+        expect(editor.querySelector(".is-agent .im-lbl")?.textContent).toBe("审阅");
+        expect(editor.querySelectorAll(".is-file img.rm-ficon").item(0)?.getAttribute("src")).toBe(fileIcon("App.tsx"));
+        expect(editor.querySelector(".is-file:last-of-type .rm-ficon")?.getAttribute("src")).toBe(fileIcon("app.toml"));
+        expect(onChange.mock.lastCall?.[0]).toBe(mixed);
+        expect(onChange.mock.lastCall?.[1]).not.toContainEqual(expect.objectContaining({ ref: "app.toml" }));
+
+        rerender(view(mixed));
+        rerender(view(""));
+        const literal =
+          "示例 `ramulus://agent/a-wiki`\n~~~\nramulus://file/w-main/test.ts\n~~~\n[图表](artifact:plot.svg)";
+        paste(literal);
+        expect(onChange.mock.lastCall?.[0]).toBe(literal);
+        expect(editor.querySelectorAll(".inline-material")).toHaveLength(1);
+        expect(editor.querySelector(".is-artifact .rm-ficon")?.getAttribute("src")).toBe(fileIcon("plot.svg"));
       } finally {
         unmount();
         store.stop();
@@ -151,6 +181,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     const chip = container.querySelector('.inline-material.is-file[data-token-ref="src/app.ts"]');
     expect(chip).not.toBeNull();
     expect(chip?.textContent).toBe("app.ts");
+    expect(chip?.querySelector("img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("app.ts"));
     expect(ref.current?.getTokens()).toEqual([{ kind: "file", ref: "src/app.ts", label: "app.ts" }]);
     const lastCall = onChange.mock.calls.at(-1);
     expect(lastCall?.[0]).toContain("@src/app.ts");
@@ -682,6 +713,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     await waitFor(() => expect(composer!.querySelector(".mention-pop")).toBeNull());
     const chip = composer!.querySelector(".composer-editor .inline-material.is-agent");
     expect(chip).not.toBeNull();
+    expect(chip?.querySelector(".im-ico .logo")).not.toBeNull();
     expect(chip?.textContent).not.toContain("%5B%22");
 
     // Non-matching query filters out all candidates cleanly instead of keeping boosted non-matches.
@@ -752,7 +784,11 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     });
     expect(container.querySelector(".inline-material.is-skill")).not.toBeNull();
     expect(container.querySelector('.inline-material.is-file.has-git .im-git-dot[data-status="M"]')).not.toBeNull();
+    expect(container.querySelector(".inline-material.is-file.has-git img.rm-ficon")?.getAttribute("src")).toBe(
+      fileIcon("app.ts"),
+    );
     expect(container.querySelector(".inline-material.is-agent")).not.toBeNull();
+    expect(container.querySelector(".inline-material.is-agent .im-svg")).not.toBeNull();
     expect(container.querySelector(".inline-material.is-worktree")).not.toBeNull();
     // Once trailing args exist, Ghost Argument Hint disappears automatically.
     expect(container.querySelector(".composer-arg-ghost")).toBeNull();
@@ -831,11 +867,16 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       expect(document.body.textContent).toContain("已完成原生代码审查（/review base main）");
     });
 
-    // Typing `#` opens Git diff changes with status badge.
+    // File type, line counts and Git status all remain visible in the changes picker.
     fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "#" }));
     await waitFor(() => {
       const pop = composer.querySelector('.trigger-pop[data-trigger-kind="#"]');
-      expect(pop).not.toBeNull();
+      const row = Array.from(pop?.querySelectorAll(".mention-row") ?? []).find(
+        (item) => item.querySelector(".tp-name")?.textContent === "composer.tsx",
+      );
+      expect(row?.querySelector(".is-file img")?.getAttribute("src")).toBe(fileIcon("composer.tsx"));
+      expect(row?.querySelector(".tp-diff-add")?.textContent).toBe("+18");
+      expect(row?.querySelector(".tp-badge")?.textContent).toBe("M");
     });
 
     store.stop();
