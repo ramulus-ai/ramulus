@@ -312,6 +312,7 @@ describe("stageManagedRuntimes", () => {
 
     writeFileSync(join(resDir, "host", "main.mjs"), "export {};\n");
     writeFileSync(join(resDir, "host", "supervisor.mjs"), "export {};\n");
+    writeFileSync(join(resDir, "host", "conversation-page-worker.mjs"), "export {};\n");
     writeFileSync(join(resDir, "host", "wal-checkpoint-worker.mjs"), "export {};\n");
     writeFileSync(join(resDir, "host", "pty-holder.mjs"), "export {};\n");
     writeFileSync(join(resDir, "host", "agent-holder.mjs"), "export {};\n");
@@ -680,6 +681,10 @@ describe("verifyPackagedResources self-contained JS bundles", () => {
     mkdirSync(join(resDir, "cli", "chunks"), { recursive: true });
     mkdirSync(join(resDir, "builtins", "skills", "ramulus-core"), { recursive: true });
     writeFileSync(join(resDir, "host", "main.mjs"), 'import Database from "better-sqlite3";\nvoid Database;\n');
+    writeFileSync(
+      join(resDir, "host", "conversation-page-worker.mjs"),
+      'import Database from "better-sqlite3";\nvoid Database;\n',
+    );
     writeFileSync(join(resDir, "host", "package.json"), '{"type":"module"}\n');
     writeFileSync(join(resDir, "host", "build-manifest.json"), '{"schemaVersion":1}\n');
     writeFileSync(join(resDir, "host", "node_modules", "better-sqlite3", "package.json"), "{}\n");

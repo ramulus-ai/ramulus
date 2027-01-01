@@ -23,6 +23,7 @@
       "entry": [
         "src/agents/agent-holder-daemon.ts",
         "src/application/library/mcp-code-worker.ts",
+        "src/conversation-page-worker.ts",
         "src/desktop-plugins.ts",
         "src/standalone-plugins.ts",
         "src/storage/wal-checkpoint-worker.ts",

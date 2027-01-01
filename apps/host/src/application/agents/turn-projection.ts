@@ -1,7 +1,12 @@
 import type { Turn } from "@ramulus/core";
 
-/** The runtime persists identity comparisons for restart-safe retry suppression.
- * Public history needs only the opaque member references and their revisions. */
+/** Keep identity material out of both the live and replayed Agent views. */
+export function turnWithoutAccounts(turn: Turn): Turn {
+  const { accountAttempts: _attempts, poolRecovery: _recovery, ...publicTurn } = turn;
+  return publicTurn;
+}
+
+/** Preserve only opaque account references in operator-facing conversation history. */
 export function projectAccountTurn(turn: Turn): Turn {
   const recovery = turn.poolRecovery;
   if (!recovery || typeof recovery !== "object" || !("triedIdentities" in recovery)) return turn;

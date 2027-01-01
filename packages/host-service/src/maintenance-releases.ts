@@ -77,6 +77,7 @@ interface BuildManifest {
   schemaVersion: number;
   hostEntry: string;
   supervisor: string;
+  conversationPageWorker?: string;
   ptyHolder?: string | null;
   agentHolder?: string | null;
   releaseVersion?: string;
@@ -181,6 +182,8 @@ function inspectBuild(config: ServiceConfig, entry: string, version: string) {
         manifest.distribution !== (bundled ? "desktop" : "npm"))) ||
     manifest.hostEntry !== fileRevision(entry) ||
     manifest.supervisor !== supervisorRevision ||
+    (manifest.conversationPageWorker !== undefined &&
+      manifest.conversationPageWorker !== fileRevision(join(root, "host/conversation-page-worker.mjs"))) ||
     (typeof manifest.ptyHolder === "string" &&
       manifest.ptyHolder !== fileRevision(join(root, "host/pty-holder.mjs"))) ||
     (typeof manifest.agentHolder === "string" &&

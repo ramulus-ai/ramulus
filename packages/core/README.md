@@ -344,6 +344,8 @@ The Host may set `quotaObservation: true` on `executors.updated` and `profiles.u
 
 [Browser streaming](src/browser-stream.ts) uses an eight-byte big-endian header followed by a JPEG. The header carries a 32-bit payload length and two 16-bit viewport dimensions in CSS pixels. Zero length signals a heartbeat. `BrowserFrameReader` accepts fragmented or consecutive packets and rejects payloads above 8 MiB before allocation. [Image probes](src/image-dimensions.ts) read the encoded size separately.
 
+Import from `@ramulus/core/diff-compact` for conversation item previews and file diff line counts. The Host reader uses this entry point to avoid loading unrelated protocol definitions at worker startup.
+
 The [viewer clock](src/viewer-timing.ts) keeps frame deadlines on the same cadence through small timing variations. It starts a fresh schedule after a stall or rate change. A complete single-frame WebSocket message can supply its payload directly to `BrowserFrameReader.pushMessage`. An immutable Desktop bridge read passed to `pushOwnedJpeg` keeps its header for forwarding. A split packet is assembled once. Callers must keep the backing buffer intact until all consumers finish.
 
 Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An optional capture timestamp lets the pump follow the source cadence through variable encoding delays. Local time bounds bursts and releases the trailing frame. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.

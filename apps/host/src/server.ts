@@ -330,7 +330,8 @@ import {
   visibleSpec,
   visibleWorkspace,
 } from "./connections/scope.ts";
-import { compactConversationPage } from "./conversation-page.ts";
+import { compactConversationPage, compactConversationPageInWorker } from "./conversation-page.ts";
+import { conversationPageAnchor, serializeCompactConversationBody } from "./conversation-page-core.ts";
 import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extensions/policy-guard.ts";
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
@@ -7052,14 +7053,8 @@ export function createApp(
     return c.json({ servers: await host.browser.discoverDevServers(ws.id, actor) });
   });
 
-  app.get("/api/agents/:id/conversation", (c) => {
+  app.get("/api/agents/:id/conversation", async (c) => {
     const id = c.req.param("id");
-    const storedAgent = repo.agent(id);
-    if (!storedAgent || !allowedWorkspace(c, host, storedAgent.workspaceId))
-      return fail(c, 404, "not_found", "Agent not found");
-    if (!relay && grantOf(c)) c.header("x-ramulus-instance-id", host.identity.identity.instanceId);
-    const scopedAgent = !!(agentPrincipalOf(c) || companionPrincipalOf(c));
-    const agent = scopedAgent ? agentWithoutAccounts(storedAgent) : storedAgent;
     const aroundRaw = c.req.query("aroundTurn");
     const afterRaw = c.req.query("afterTurn");
     const beforeRaw = c.req.query("beforeTurn");
@@ -7069,7 +7064,6 @@ export function createApp(
     const includeAgentParam = c.req.query("includeAgent");
     const compactParam = c.req.query("compact");
     const incrementalParam = c.req.query("incremental");
-    const includeAgent = includeAgentParam === "1" || includeAgentParam === "true" || agent.archived;
     const compact = compactParam === "1" || compactParam === "true";
     const incremental = incrementalParam === "1" || incrementalParam === "true";
     const aroundTurn = aroundRaw !== undefined ? Number.parseInt(aroundRaw, 10) : undefined;
@@ -7077,42 +7071,54 @@ export function createApp(
     const beforeTurn = beforeRaw !== undefined ? Number.parseInt(beforeRaw, 10) : undefined;
     const limit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : undefined;
     const maxBytes = maxBytesRaw === undefined ? undefined : Number(maxBytesRaw);
-    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024)) {
-      return fail(c, 400, "bad_request", "Invalid conversation byte budget");
-    }
     const sinceSeq = sinceSeqRaw !== undefined ? Number.parseInt(sinceSeqRaw, 10) : undefined;
-    const isCacheableConvRead =
-      sinceSeq === undefined && (!host.runtime.hasLiveConversationState(id) || beforeTurn !== undefined);
     let convEtag: string | null = null;
-    if (isCacheableConvRead) {
-      const currentSeqEarly = repo.lastSeq();
-      const agentSeq = repo.agentLastSeq(id);
-      const etagBasis = [
-        id,
-        agentSeq,
-        includeAgent ? agent.updatedAt : 0,
-        scopedAgent ? "scoped" : "full",
-        compact ? 1 : 0,
-        includeAgent ? 1 : 0,
-        aroundTurn ?? "",
-        afterTurn ?? "",
-        beforeTurn ?? "",
-        limit ?? "",
-        maxBytes ?? "",
-      ].join("|");
-      convEtag = `W/"conv-${createHash("sha256").update(etagBasis).digest("base64url").slice(0, 16)}"`;
-      if (etagMatches(c.req.header("if-none-match"), convEtag)) {
-        return c.body(null, 304, {
-          etag: convEtag,
-          "x-ramulus-seq": String(currentSeqEarly),
-          "cache-control": "private, no-cache",
-          vary: "Accept-Encoding",
-        });
+    const readConversation = repo.db.transaction((useWorker: boolean) => {
+      const storedAgent = repo.agent(id);
+      if (!storedAgent || !allowedWorkspace(c, host, storedAgent.workspaceId))
+        return { response: fail(c, 404, "not_found", "Agent not found") };
+      if (!relay && grantOf(c)) c.header("x-ramulus-instance-id", host.identity.identity.instanceId);
+      const scopedAgent = !!(agentPrincipalOf(c) || companionPrincipalOf(c));
+      const agent = scopedAgent ? agentWithoutAccounts(storedAgent) : storedAgent;
+      if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024)) {
+        return { response: fail(c, 400, "bad_request", "Invalid conversation byte budget") };
       }
-    }
 
-    const readConversation = repo.db.transaction(() => {
+      const includeAgent = includeAgentParam === "1" || includeAgentParam === "true" || agent.archived;
+      // Agent metadata changes do not advance the conversation cursor. Validate the exact
+      // public envelope, including changes that preserve updatedAt.
+      const agentJson = includeAgent ? JSON.stringify(agent) : null;
       const currentSeq = repo.lastSeq();
+      const agentSeq = repo.agentLastSeq(id);
+      convEtag = null;
+      const isCacheableConvRead =
+        sinceSeq === undefined && (!host.runtime.hasLiveConversationState(id) || beforeTurn !== undefined);
+      if (isCacheableConvRead) {
+        const etagBasis = [
+          id,
+          agentSeq,
+          agentJson ?? 0,
+          scopedAgent ? "scoped" : "full",
+          compact ? 1 : 0,
+          includeAgent ? 1 : 0,
+          aroundTurn ?? "",
+          afterTurn ?? "",
+          beforeTurn ?? "",
+          limit ?? "",
+          maxBytes ?? "",
+        ].join("|");
+        convEtag = `W/"conv-${createHash("sha256").update(etagBasis).digest("base64url").slice(0, 16)}"`;
+        if (etagMatches(c.req.header("if-none-match"), convEtag)) {
+          return {
+            response: c.body(null, 304, {
+              etag: convEtag,
+              "x-ramulus-seq": String(currentSeq),
+              "cache-control": "private, no-cache",
+              vary: "Accept-Encoding",
+            }),
+          };
+        }
+      }
       if (
         aroundTurn === undefined &&
         afterTurn === undefined &&
@@ -7121,7 +7127,7 @@ export function createApp(
         Number.isSafeInteger(sinceSeq) &&
         sinceSeq >= 0 &&
         sinceSeq <= currentSeq &&
-        repo.agentLastSeq(id) <= sinceSeq &&
+        agentSeq <= sinceSeq &&
         !host.runtime.hasLiveConversationState(id)
       ) {
         return {
@@ -7182,11 +7188,38 @@ export function createApp(
         (beforeTurn !== undefined && Number.isFinite(beforeTurn)) ||
         (limit !== undefined && Number.isFinite(limit)) ||
         maxBytes !== undefined;
-      if (!hasPagination) {
+      const window = hasPagination
+        ? {
+            ...(aroundTurn !== undefined && Number.isFinite(aroundTurn) ? { aroundTurn } : {}),
+            ...(afterTurn !== undefined && Number.isFinite(afterTurn) ? { afterTurn } : {}),
+            ...(beforeTurn !== undefined && Number.isFinite(beforeTurn) ? { beforeTurn } : {}),
+            ...(limit !== undefined && Number.isFinite(limit) && limit > 0
+              ? { limit }
+              : maxBytes !== undefined
+                ? { limit: 40 }
+                : {}),
+          }
+        : null;
+      if (useWorker) {
+        return {
+          compactWorkerPlan: {
+            agentId: id,
+            scopedAgent,
+            agentJson,
+            agentSeq,
+            currentSeq,
+            window,
+            maxBytes,
+          },
+          seq: currentSeq,
+        };
+      }
+      if (!window) {
         const turns = repo.turns(id);
+        const projectedTurns = turns.map(scopedAgent ? turnWithoutAccounts : projectAccountTurn);
         return {
           agentId: id,
-          turns: turns.map(scopedAgent ? turnWithoutAccounts : projectAccountTurn),
+          turns: projectedTurns,
           items: projectReadItems(host.runtimeItems(id), { compact }),
           ...(includeAgent ? { agent } : {}),
           hasMore: false,
@@ -7196,39 +7229,17 @@ export function createApp(
           seq: currentSeq,
         };
       }
-      let page = repo.turnsWindow(id, {
-        ...(aroundTurn !== undefined && Number.isFinite(aroundTurn) ? { aroundTurn } : {}),
-        ...(afterTurn !== undefined && Number.isFinite(afterTurn) ? { afterTurn } : {}),
-        ...(beforeTurn !== undefined && Number.isFinite(beforeTurn) ? { beforeTurn } : {}),
-        ...(limit !== undefined && Number.isFinite(limit) && limit > 0
-          ? { limit }
-          : maxBytes !== undefined
-            ? { limit: 40 }
-            : {}),
-      });
-      const anchor =
-        aroundTurn !== undefined && Number.isFinite(aroundTurn)
-          ? Math.max(
-              0,
-              page.turns.findLastIndex((turn) => turn.index <= aroundTurn),
-            )
-          : afterTurn !== undefined && Number.isFinite(afterTurn)
-            ? 0
-            : Math.max(0, page.turns.length - 1);
+      let page = repo.turnsWindow(id, window);
+      const anchor = conversationPageAnchor(page.turns, window);
       if (!compact && maxBytes !== undefined && page.turns.length > 1) {
         page = repo.fitConversationWindow(id, page, maxBytes, anchor);
       }
       page = { ...page, turns: page.turns.map(scopedAgent ? turnWithoutAccounts : projectAccountTurn) };
       const includePendingFollowUps = beforeTurn === undefined && !page.hasNewer;
-      if (compact && maxBytes !== undefined && page.turns.length > 1) {
+      if (compact && maxBytes !== undefined) {
         const slice = compactConversationPage(host, id, page, anchor, maxBytes, includePendingFollowUps);
-        const preSerializedBody =
-          `{"agentId":${JSON.stringify(id)},"turns":[${slice.turnJson.join(",")}],"items":[${slice.itemJson.join(",")}]` +
-          (includeAgent ? `,"agent":${JSON.stringify(agent)}` : "") +
-          `,"hasMore":${slice.hasMore},"oldestTurnIndex":${JSON.stringify(slice.oldestTurnIndex)}` +
-          `,"hasNewer":${slice.hasNewer},"newestTurnIndex":${JSON.stringify(slice.newestTurnIndex)}` +
-          `,"seq":${currentSeq}}`;
-        return { preSerializedBody, seq: currentSeq };
+        const preSerializedBody = serializeCompactConversationBody(id, slice, agentJson, currentSeq);
+        return { preSerializedBody: preSerializedBody as string | Uint8Array<ArrayBuffer>, seq: currentSeq };
       }
       const items = projectReadItems(
         host.runtimeItemsForTurns(
@@ -7240,12 +7251,40 @@ export function createApp(
       );
       return { agentId: id, ...page, items, ...(includeAgent ? { agent } : {}), seq: currentSeq };
     });
-    const payload = options.hangWatchdog
-      ? options.hangWatchdog.withBlockingCall(
-          compact && maxBytes !== undefined ? "host.conversation.compactPage" : "host.conversation.read",
-          () => readConversation(),
-        )
-      : readConversation();
+    const read = (useWorker: boolean) =>
+      options.hangWatchdog
+        ? options.hangWatchdog.withBlockingCall(
+            compact && maxBytes !== undefined ? "host.conversation.compactPage" : "host.conversation.read",
+            () => readConversation(useWorker),
+          )
+        : readConversation(useWorker);
+    let payload = read(compact);
+    let retried = false;
+    while ("compactWorkerPlan" in payload) {
+      const plan = payload.compactWorkerPlan;
+      const result = await compactConversationPageInWorker(host, plan).catch(() => null);
+      if (!result) {
+        // Older packages and in-memory databases can still serve the original read path.
+        payload = read(false);
+        continue;
+      }
+      const current = repo.agent(id);
+      if (!current || !allowedWorkspace(c, host, current.workspaceId))
+        return fail(c, 404, "not_found", "Agent not found");
+      const sameAgent =
+        plan.agentJson === null
+          ? !current.archived
+          : JSON.stringify(plan.scopedAgent ? agentWithoutAccounts(current) : current) === plan.agentJson;
+      if (!result.stale && sameAgent && repo.agentLastSeq(id) === plan.agentSeq) {
+        payload = { preSerializedBody: result.body, seq: plan.currentSeq };
+        break;
+      }
+      // A writer raced the handoff. Rebuild access, Agent, page, ETag and cursor in one
+      // transaction. Limit retries so a busy Agent cannot starve the read.
+      payload = read(!retried);
+      retried = true;
+    }
+    if ("response" in payload) return payload.response;
     if (convEtag) {
       c.header("etag", convEtag);
       c.header("x-ramulus-seq", String(payload.seq));

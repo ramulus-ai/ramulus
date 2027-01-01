@@ -41,13 +41,15 @@ import {
   type Snapshot,
   type StreamDelta,
   type TerminalInfo,
-  type Turn,
   type Workspace,
 } from "@ramulus/core";
 import { CommandError } from "../command-error.ts";
 import { restoresGlobalTarget } from "../library/target-policy.ts";
 import type { CommandStore } from "../ports.ts";
 import { computeWorktreeDepth } from "./env-context.ts";
+import { turnWithoutAccounts } from "./turn-projection.ts";
+
+export { turnWithoutAccounts };
 
 const DEFAULT_SESSION_TTL_MS = 4 * 60 * 60_000; // 4 hours sliding window
 
@@ -167,11 +169,6 @@ export function agentWithoutAccounts(agent: Agent): Agent {
   } else if (pendingExecutorSwitch === null) result.pendingExecutorSwitch = null;
   if (nativeSessions) result.nativeSessions = nativeSessions.map(({ authTargetKey: _key, ...s }) => s);
   return result;
-}
-
-export function turnWithoutAccounts(turn: Turn): Turn {
-  const { accountAttempts: _attempts, poolRecovery: _recovery, ...publicTurn } = turn;
-  return publicTurn;
 }
 
 /** Preserve discovery and readiness without publishing the native account roster or launch environment. */
