@@ -3,10 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireServiceLease } from "@ramulus/host-service/runtime";
 import type Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { compactHostDatabase, compactLegacyToolItemsBatch, compactStoredToolCallJson } from "./compaction.ts";
 import { openDb, resolveSqliteMmapBytes } from "./db.ts";
 import { pruneAgedPreMigrationBackups } from "./migrations.ts";
+import { Repo } from "./repo.ts";
 
 const tempDirs: string[] = [];
 
@@ -121,6 +122,49 @@ describe("Host SQLite storage compaction, dynamic mmap, and backup retention", (
     expect(all.removed).toEqual([]);
   });
 
+  it("prunes by UTF-8 byte size while retaining the minimum number of recent events", () => {
+    const db = openDb(join(makeTempDir("ramulus-event-limit-"), "host.db"), { skipBackup: true });
+    try {
+      const repo = new Repo(db, () => ({ unavailable: null, branch: null, primary: true, worktree: false, git: null }));
+      const append = db.prepare("INSERT INTO events(data) VALUES (?)");
+      const read = () => db.prepare("SELECT data FROM events ORDER BY seq").pluck().all();
+      for (const text of ["a", "🌲", "树", "b"]) append.run(JSON.stringify(text));
+      repo.pruneEvents(100, 8, 1);
+      expect(read()).toEqual(['"树"', '"b"']);
+      repo.pruneEvents(100, 1, 2);
+      expect(read()).toEqual(['"树"', '"b"']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("stops stepping SQLite rows at the soft deadline and resumes from the committed row", () => {
+    const db = openDb(join(makeTempDir("ramulus-batch-limit-"), "host.db"), { skipBackup: true });
+    try {
+      seedOversizedToolItems(db, 3);
+      let clock = 0;
+      const length = vi.fn((value: string) => {
+        clock += 45;
+        return Buffer.byteLength(value);
+      });
+      db.function("octet_length", length);
+      const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+      try {
+        const first = compactLegacyToolItemsBatch(db);
+        expect(first).toMatchObject({ scanned: 1, compacted: 1, done: false });
+        expect(length).toHaveBeenCalledOnce();
+        const next = compactLegacyToolItemsBatch(db, { timeBudgetMs: 1_000 });
+        expect(next).toMatchObject({ scanned: 3, compacted: 2, done: true });
+        expect(next.lastRowid).toBeGreaterThan(first.lastRowid);
+        expect(length).toHaveBeenCalledTimes(3);
+      } finally {
+        now.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
   it("compacts legacy diffs, redundant edit input, and oversized inline output in bounded batches", () => {
     const dir = makeTempDir("ramulus-batch-compact-");
     const dbPath = join(dir, "host.db");
@@ -158,11 +202,32 @@ describe("Host SQLite storage compaction, dynamic mmap, and backup retention", (
       expect(parsed.diffs[0]?.patch).toContain('+export const row_900 = "CHANGED";');
       expect(parsed.outputTruncated).toBe(true);
       expect(parsed.outputTotalBytes).toBe(60_000);
+      expect(parsed.output.startsWith("L".repeat(16 * 1024))).toBe(true);
+      expect(parsed.output.endsWith("L".repeat(24 * 1024))).toBe(true);
+      expect(compactStoredToolCallJson(row.data)).toBeNull();
 
       // Running item stays untouched.
       const runningRow = db.prepare("SELECT data FROM items WHERE id = 'tc-running'").get() as { data: string };
       expect(JSON.parse(runningRow.data).output.length).toBe(50_000);
       expect(compactStoredToolCallJson(runningRow.data)).toBeNull();
+
+      // Rows written before the 8 KiB spill threshold may still contain a complete
+      // 8–40 KiB inline output. Legacy compaction must preserve that text because
+      // no external spill file is guaranteed for those rows.
+      const legacyInline = JSON.stringify({
+        kind: "tool_call",
+        status: "completed",
+        output: "legacy-inline-output-".padEnd(16 * 1024, "x"),
+      });
+      expect(compactStoredToolCallJson(legacyInline)).toBeNull();
+      const oldPreview = `${"H".repeat(16 * 1024)}…[omitted]…${"T".repeat(24 * 1024)}`;
+      const marked = JSON.stringify({
+        kind: "tool_call",
+        status: "completed",
+        output: oldPreview,
+        outputTruncated: true,
+      });
+      expect(compactStoredToolCallJson(marked)).toBeNull();
     } finally {
       db.close();
     }

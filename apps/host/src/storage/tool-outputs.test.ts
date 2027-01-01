@@ -3,16 +3,49 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ToolOutputChunk } from "@ramulus/core";
 import { beforeEach, expect, it } from "vitest";
-import { readInlineToolOutput, ToolOutputStore } from "./tool-outputs.ts";
+import {
+  INLINE_TOOL_OUTPUT_MAX_BYTES,
+  readInlineToolOutput,
+  ToolOutputStore,
+  truncateToolOutput,
+} from "./tool-outputs.ts";
 
 let store: ToolOutputStore;
+let dir: string;
 beforeEach(async () => {
-  const dir = await mkdtemp(join(tmpdir(), "tool-output-pages-"));
+  dir = await mkdtemp(join(tmpdir(), "tool-output-pages-"));
   store = new ToolOutputStore(dir);
   return async () => {
     await store.flushAll();
     await rm(dir, { recursive: true, force: true });
   };
+});
+
+it("keeps 8192 bytes inline and reopens an 8193-byte UTF-8 spill with the same preview", async () => {
+  const prefix = "x".repeat(4095);
+  const inline = `${prefix}${"🌲".repeat(1024)}y`;
+  expect(INLINE_TOOL_OUTPUT_MAX_BYTES).toBe(8192);
+  expect(truncateToolOutput(inline)).toEqual({ preview: inline, truncated: false, totalBytes: 8192 });
+  const full = `${inline}z`;
+  const result = truncateToolOutput(full);
+  expect(result.truncated).toBe(true);
+  expect(result.totalBytes).toBe(8193);
+  expect(Buffer.byteLength(result.preview)).toBeLessThanOrEqual(INLINE_TOOL_OUTPUT_MAX_BYTES);
+  expect(result.preview.startsWith(prefix)).toBe(true);
+  expect(result.preview).not.toContain("\uFFFD");
+  expect(result.preview).toContain("84 bytes omitted");
+  expect(result.preview.endsWith("🌲yz")).toBe(true);
+
+  const spill = await store.openSpill("agent", "at-limit", inline);
+  await spill.append("z");
+  expect(spill.preview()).toBe(result.preview);
+  await spill.finish();
+  const reopened = new ToolOutputStore(dir);
+  const first = await reopened.readPageAsync("agent", "at-limit", 0, 4096);
+  const second = await reopened.readPageAsync("agent", "at-limit", first.nextOffset!, 8192);
+  expect(first.nextOffset).toBe(4095);
+  expect(second.hasMore).toBe(false);
+  expect(first.text + second.text).toBe(full);
 });
 
 it.each(["x", "é", "中", "😀"])("round-trips %s at every split of a 64 KiB page", async (character) => {
