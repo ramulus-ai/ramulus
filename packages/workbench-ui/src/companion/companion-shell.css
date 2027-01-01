@@ -2820,10 +2820,10 @@
   align-items: center;
   gap: 8px;
   min-height: 44px;
+  padding: 4px 8px;
 }
 
 .companion-capability-list .companion-capability-item {
-  padding: 4px 8px;
   border-radius: var(--radius-control);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
@@ -2839,8 +2839,10 @@
 }
 
 /* Let the original brand or glyph sit directly on the list surface in either theme. */
-:root .companion-cfg-section .companion-capability-item > .svc-brand-tile,
-:root .companion-capability-list .companion-capability-item > .lib-item-icon.svc-brand-tile {
+:root
+  :is(.companion-capabilities-page, .companion-capability-summary)
+  .companion-capability-item
+  > .svc-brand-tile:is(.lib-item-icon, .is-brand) {
   background: transparent;
   border: 0;
   box-shadow: none;
