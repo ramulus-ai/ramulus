@@ -34,6 +34,7 @@ import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { KeepAlivePanels, usePanelVisible, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
 import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
+import { ServiceBrandSvg } from "../ui/ServiceBrandIcon.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
@@ -1719,20 +1720,21 @@ function CompanionCapabilityPane({ companion }: { companion: CompanionSummary })
   const { status: composio, reason } = useCompanionComposio(companion, selected);
   const title = t("companion.view.capabilities");
   const enabled = current ? t("companion.panel.bentoEnabled", { n: model.enabledCount }) : undefined;
-  const connectorStatus = reason
-    ? t(reason)
-    : composio?.connected
-      ? t("companion.cfg.composioConnectedApps", {
-          count: composio.toolkits.filter((toolkit) => toolkit.status === "connected").length,
-        })
-      : t("library.connectors.connectCta");
+  const connectorStatus = composio?.connected
+    ? t("companion.cfg.composioConnectedApps", {
+        count: composio.toolkits.filter((toolkit) => toolkit.status === "connected").length,
+      })
+    : t("companion.cfg.composioDisconnected");
   const tabKey = companionTabKeyForView(companion.companionId, "capabilities");
   const open = () => openCompanionViewTab(api, "capabilities", { companionId: companion.companionId });
   const connector = (
     <>
-      <Icon name="link" />
-      <span>
-        <b>{t("library.connectors.composioTitle")}</b>
+      <ServiceBrandSvg slug="composio" className="companion-composio-mark" />
+      <span className="companion-composio-copy">
+        <strong>
+          {t("library.connectors.composioTitle")}
+          {reason ? <span>{t(reason)}</span> : null}
+        </strong>
         <span>{connectorStatus}</span>
       </span>
     </>

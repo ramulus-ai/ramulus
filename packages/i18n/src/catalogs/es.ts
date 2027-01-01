@@ -11840,7 +11840,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "companion.cfg.manageConnectors": "Gestionar conectores",
   "companion.cfg.composioConnectedApps":
     "{count, plural, one {# app vinculada} other {# apps vinculadas}} mediante Composio",
-  "companion.cfg.composioDisconnected": "Conecta aplicaciones como el correo y el calendario.",
+  "companion.cfg.composioDisconnected": "Conecta con más de 100 servicios MCP",
   "companion.access.change": "Cambiar acceso",
   "companion.cfg.addCapabilities": "Añadir funciones",
   "companion.cfg.browseSkills": "Explorar habilidades",

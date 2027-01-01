@@ -11597,7 +11597,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.cfg.capabilities": "接続済みアプリと機能",
   "companion.cfg.manageConnectors": "コネクタを管理",
   "companion.cfg.composioConnectedApps": "Composio 経由で {count} 個のアプリを連携中",
-  "companion.cfg.composioDisconnected": "メールやカレンダーなどのアプリを接続できます。",
+  "companion.cfg.composioDisconnected": "100 以上の MCP サービスに接続",
   "companion.access.change": "権限を変更",
   "companion.cfg.addCapabilities": "機能を追加",
   "companion.cfg.browseSkills": "スキルを探す",

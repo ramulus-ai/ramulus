@@ -60,6 +60,7 @@ function config(owner: HostSourceSummary, id = "same-id") {
 const first = config(local);
 const other = config(local, "other");
 const remote = config(paired);
+const connectorDescription = "Connect to 100+ MCP services";
 const connected = ComposioStatus.parse({
   connected: true,
   entryId: "connector",
@@ -171,7 +172,10 @@ it("offers apps in place without signing in or redirecting to the Companion dire
   const refresh = vi
     .spyOn(client, "libraryComposioAppRefresh")
     .mockResolvedValue({ ...connected, toolkits: [{ ...connected.toolkits[0]!, name: "Updated mail" }] });
-  fireEvent.click((await screen.findAllByRole("button", { name: "Open Connectors" }))[0]!);
+  const openButtons = await screen.findAllByRole("button", { name: "Open Connectors" });
+  expect(screen.getByText("1 app linked via Composio")).toBeTruthy();
+  expect(screen.queryByText(connectorDescription)).toBeNull();
+  fireEvent.click(openButtons[0]!);
   expect(screen.getByText("Private Mail")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Back to capabilities" }));
   fireEvent.click(screen.getAllByRole("button", { name: "Open Connectors" })[0]!);
@@ -184,6 +188,16 @@ it("offers apps in place without signing in or redirecting to the Companion dire
   fireEvent.click(screen.getByRole("button", { name: "Back to capabilities" }));
   expect(screen.getByText("Updated mail")).toBeTruthy();
 });
+
+it("shows the Composio mark and MCP service description in both capability views before connecting", async () => {
+  mount(vi.fn().mockResolvedValue({ ...connected, connected: false, toolkits: [] }));
+  const shortcut = await screen.findByRole("button", { name: "Open Connectors" });
+  expect(shortcut.getAttribute("aria-description")).toBe(connectorDescription);
+  expect(screen.getAllByText(connectorDescription)).toHaveLength(2);
+  expect(screen.getAllByText("Composio Connectors")).toHaveLength(2);
+  expect(document.querySelectorAll("svg.companion-composio-mark[aria-hidden=true]")).toHaveLength(2);
+});
+
 it("continues to apps from the successful first login", async () => {
   const { dialog, close } = mount(vi.fn().mockResolvedValue({ ...connected, connected: false, toolkits: [] }));
   fireEvent.click(await screen.findByRole("button", { name: "Choose Apps to Connect" }));
@@ -234,6 +248,7 @@ it("shows an unavailable state when the client has no operator status API", () =
   mount();
   expectNoAccount();
   expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+  expect(screen.getAllByText(connectorDescription)).toHaveLength(2);
 });
 
 it("discards late status and never falls back to the primary for a missing or stale selection", async () => {
