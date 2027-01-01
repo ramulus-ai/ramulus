@@ -31,7 +31,8 @@ import {
 } from "react";
 import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
 import { companionIdOfTabKey, openCompanionViewTab } from "../companion/keys.ts";
-import { useCompanionSummary } from "../companion/use-companion.ts";
+import { prepareCompanionInbox, useCompanionSummary } from "../companion/use-companion.ts";
+import { CompanionTalkView, preloadCompanionDestination } from "../destinations/companion.tsx";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { ConnectionTag, openConnectionPopover } from "../host/ConnectionControls.tsx";
 import { useHostLabels } from "../host/display-names.ts";
@@ -125,6 +126,7 @@ import { NewAgentDraft } from "../workbench/lazy-surfaces.ts";
 import { sidebarAgentWorktrees, summarizeOwnedSessions } from "../workbench/model/agent-ownership.ts";
 import { localizePermissionOption, pendingApprovalText } from "../workbench/model/approval-guidance.ts";
 import { sameCrumbName } from "../workbench/model/crumb.ts";
+import { isDataSaverEnabled } from "../workbench/model/file-preload.ts";
 import {
   collectAllRuntimeSessions,
   collectWorkspaceRuntimeSessions,
@@ -705,17 +707,36 @@ const EmptyCompanionInbox = deferredSurface(() =>
   import("../companion/CompanionCreateWizard.tsx").then((m) => ({ default: m.CompanionEmptySanctuary })),
 );
 
+function preloadPhoneCompanion() {
+  void InboxCompanions.preload();
+  void preloadCompanionDestination();
+  void CompanionTalkView.preload();
+}
+
 /** Keep the scroll container and its filter intact while reading a conversation or previewing Back. */
 function CompanionInbox({ visible, peeking }: { visible: boolean; peeking: boolean }) {
   const t = useT();
-  const { dests } = useShell();
+  const { host, ui } = useShell();
   const count = useHostTree((s) => (s.allCompanions ?? s.companions ?? []).length);
   const conn = useConnectionOverview();
-  // Warm the lazy UI while the user chooses a portrait. Thread data stays
-  // unopened until they pick one.
+  const canPrepare = visible && count > 0;
+  const allowNetwork = conn.lowBandwidthMode !== "on" && !isDataSaverEnabled();
   useEffect(() => {
-    if (visible && count && conn.phase !== "no_host") dests.companion.preload?.();
-  }, [count, conn.phase, dests, visible]);
+    if (!canPrepare || conn.phase === "no_host") return;
+    if (allowNetwork) preloadPhoneCompanion();
+    const state = ui.getState();
+    if (!state.companionPreviewAccepted || document.hidden) return;
+    let cancelled = false;
+    void prepareCompanionInbox(
+      host,
+      state.selectedCompanionRef,
+      () =>
+        allowNetwork && !cancelled && !document.hidden && ui.getState().mobileView === "hub" && !isDataSaverEnabled(),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [allowNetwork, canPrepare, conn.phase, host, ui]);
   const lastFocused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     if (!visible || !lastFocused.current?.isConnected) return;
@@ -4075,6 +4096,12 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
   }, [agents, workspaces]);
 
   const companionPose = companionSummary.pose;
+  const warmCompanion = () => {
+    if (selectedTab === "companion" || !companionSummary.allCompanions.length) return;
+    const state = api.ui.getState();
+    if (state.prefs.lowBandwidthMode !== "on" && !isDataSaverEnabled()) preloadPhoneCompanion();
+    if (state.companionPreviewAccepted) void prepareCompanionInbox(api.host, state.selectedCompanionRef);
+  };
   const companionDotTone = companionSummary.allCompanions.some((item) => item.blockingCount > 0)
     ? "att"
     : companionSummary.allCompanions.some((item) => item.unreadCount > 0)
@@ -4128,6 +4155,11 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
         aria-label={t("mobile.tab.companion")}
         ref={selection.setItemRef("companion")}
         aria-current={selectedTab === "companion" ? "page" : undefined}
+        onPointerEnter={(event) => {
+          if (event.pointerType === "mouse") warmCompanion();
+        }}
+        onPointerDown={warmCompanion}
+        onFocus={warmCompanion}
         onClick={() => api.requestCompanionPreview(() => selectTab("companion"))}
       >
         <span className="mob-btab-ic mob-btab-companion">
@@ -4232,7 +4264,9 @@ export function MobileInspectorSheet({
     api.setRight(false);
   };
 
-  const header = (
+  // Keep the closed sheet available for its first entrance animation, but
+  // don't render its tab icons and live badges on every conversation switch.
+  const header = hasOpened ? (
     <div className="mob-insp-head" style={{ flex: 1, minWidth: 0, padding: 0, borderBottom: 0 }}>
       {right.tabs.length <= 1 ? (
         <InspectorTitle tab={right.tabs[0]} />
@@ -4259,7 +4293,7 @@ export function MobileInspectorSheet({
         <Icon name="x" cls="sm" />
       </button>
     </div>
-  );
+  ) : null;
 
   return (
     <BottomSheet

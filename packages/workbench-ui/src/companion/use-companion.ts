@@ -159,6 +159,7 @@ function isUsableExecutor(info: ExecutorInfo): boolean {
   return info.readiness.status === "ready" || info.readiness.status === "partial";
 }
 
+import { loadCompanionSavedScrollAnchor } from "./companion-backdrop.ts";
 import { companionActionError } from "./companion-failure.ts";
 import {
   computeCompanionPose,
@@ -596,6 +597,65 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
   };
 }
 
+/** Prepare one likely phone conversation without mounting a reader or changing the selection. */
+export async function prepareCompanionInbox(
+  host: HostStore,
+  selected: CompanionRef | null,
+  shouldFetch?: () => boolean,
+) {
+  const state = host.getState();
+  const list = state.allCompanions ?? state.companions ?? EMPTY_COMPANIONS;
+  const candidate =
+    (selected && list.find((item) => sameCompanionRef(item, selected))) ??
+    (list.length === 1 ? list[0] : list.find((item) => item.isPrimary && item.pinned));
+  if (!candidate || candidate.status === "archived") return;
+  const { companionId, hostId } = candidate;
+  // Never replace a live, filtered, paged or recovering window on speculation.
+  const hasWindow = () =>
+    host.getCompanionConversation?.(companionId) ?? host.getState().companionConversations?.[companionId];
+  if (hasWindow()) return;
+  const scope = host.scopeForResource?.(companionId);
+  // Speculation can wait for IndexedDB even on a busy phone. An actual tap
+  // can still join this read with the SDK's shorter foreground deadline.
+  await host.loadCompanionMessages?.(companionId, { cacheOnly: true });
+  if (!shouldFetch?.() || hasWindow() || globalThis.navigator?.onLine === false) return;
+  const current = host.getState();
+  const active = host.scopeForResource?.(companionId);
+  if ((scope && cacheScopeKey(scope)) !== (active && cacheScopeKey(active))) return;
+  const source = current.hostSources?.find((s) => (s.host?.id ?? s.key) === hostId);
+  if (
+    (current.hostSources?.length && !source?.enabled) ||
+    (source?.connection ?? current.connection) !== "live" ||
+    !(current.allCompanions ?? current.companions)?.some(
+      (item) => item.status !== "archived" && sameCompanionRef(item, candidate),
+    ) ||
+    loadCompanionSavedScrollAnchor(companionId)?.atBottom === false
+  )
+    return;
+  await openCompanionMessages(host, companionId, null);
+}
+
+/** Navigation and the mounted reader share the same freshness check and SDK read. */
+export function openCompanionMessages(host: HostStore, companionId: string, matterId?: string | null) {
+  const current = host.getCompanionConversation?.(companionId) ?? host.getState().companionConversations?.[companionId];
+  const fresh = current?.status === "ready" && !current.cached && (current.matterId ?? null) === (matterId ?? null);
+  return runDedupedLoad(
+    host,
+    `messages:${companionId}:${matterId ?? ""}`,
+    COMPANION_MESSAGES_TTL_MS,
+    async () => {
+      const saved = loadCompanionSavedScrollAnchor(companionId);
+      await host.loadCompanionMessages?.(companionId, {
+        ...(matterId !== undefined ? { matterId } : {}),
+        ...(saved && !saved.atBottom && saved.seq !== null ? { limit: 50 } : {}),
+      });
+    },
+    // A → B → A may still have a cancelled A promise. Only the store can
+    // determine whether an in-flight read still owns this window.
+    !fresh,
+  );
+}
+
 /** Granular Companion stream hook: virtualized public messages, phase bar, Outbox, local draft, and silent reconnect state. */
 export function useCompanionStream(
   companionId: string | null | undefined,
@@ -665,23 +725,7 @@ export function useCompanionStream(
 
   useEffect(() => {
     if (!companionId || hidden) return;
-    const convNow =
-      hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId];
-    const hasFreshMessages = Boolean(
-      convNow?.status === "ready" && !convNow.cached && (convNow.matterId ?? null) === (matterId ?? null),
-    );
-    void runDedupedLoad(
-      hostStore,
-      `messages:${companionId}:${matterId ?? ""}`,
-      COMPANION_MESSAGES_TTL_MS,
-      async () =>
-        hostStore.loadCompanionMessages?.(companionId, {
-          ...(matterId !== undefined ? { matterId } : {}),
-        }),
-      // A → B → A can still have the first A promise in this hook's cache.
-      // Let the store share only reads that still own the selected window.
-      !hasFreshMessages,
-    );
+    void openCompanionMessages(hostStore, companionId, matterId);
   }, [hidden, hostStore, matterId, companionId]);
 
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1640,7 +1684,9 @@ export function useCompanionPermissions(companionId: string | null | undefined) 
 
   useEffect(() => {
     if (!companionId || tabHidden) return;
-    void refresh();
+    // The reconnect snapshot also supplies pending permissions. Keep the
+    // current projection when opening a cached conversation offline.
+    void refresh().catch(() => {});
   }, [companionId, refresh, tabHidden]);
 
   const answerPermission = useCallback(
@@ -1770,7 +1816,11 @@ export function useCompanionTurnMessages(companionId: string, turnId: string, tu
   );
   const replies = useMemo(() => selectReplies(messages), [messages, selectReplies]);
   const hasTail =
-    conversation?.status === "ready" && !conversation.cached && !conversation.hasNewer && !conversation.matterId;
+    conversation?.status === "ready" &&
+    !conversation.cached &&
+    !conversation.hasNewer &&
+    !conversation.matterId &&
+    (!conversation.hasMore || messages.length >= 50);
   const needsPage =
     !hidden && !hasTail && !replies.length && turn?.publicDelivery !== "silenced" && turn?.publicDelivery !== "missing";
   const client = host.client.companion;

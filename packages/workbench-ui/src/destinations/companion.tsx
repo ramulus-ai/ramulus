@@ -54,6 +54,11 @@ const CompanionCrumb = companionViews.pick("CompanionCrumb", null);
 const CompanionActivityLabel = companionViews.pick("CompanionActivityLabel", null);
 const CompanionTopActions = companionViews.pick("CompanionTopActions", null);
 const CompanionPanel = companionViews.pick("CompanionPanel", null);
+// The phone inbox can start Talk alongside the destination module. Share
+// the resolved lazy component so opening it also skips a Suspense frame.
+export const CompanionTalkView = deferredSurface(() =>
+  import("../companion/CompanionTalkView.tsx").then((m) => ({ default: m.CompanionTalkView })),
+);
 const LazyCompanionAvatar = deferredSurface(
   () => import("../companion/CompanionAvatar.tsx").then((m) => ({ default: m.CompanionAvatar })),
   null,

@@ -14,8 +14,8 @@ export { useKeyboardInset };
 
 export const ShellContext = createContext<ShellApi | null>(null);
 export const TabVisibilityContext = createContext(false);
-/** Single-pane phone conversations have their own back button in the floating header. */
-export const MobileCompanionBack = createContext<(() => void) | null>(null);
+/** The single phone Talk pane keeps its floating header while the inbox covers it. */
+export const MobileCompanionTalkKey = createContext<string | null>(null);
 
 /** True when the enclosing tab, Stage scope or keep-alive panel is hidden. */
 export function useTabHidden(): boolean {

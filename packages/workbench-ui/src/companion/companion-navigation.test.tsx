@@ -12,7 +12,13 @@ import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
-import { type FormTier, ShellContext, TabVisibilityContext, useSyncShellFormTier } from "../shell/context.ts";
+import {
+  type FormTier,
+  MobileCompanionTalkKey,
+  ShellContext,
+  TabVisibilityContext,
+  useSyncShellFormTier,
+} from "../shell/context.ts";
 import { Stage } from "../shell/Stage.tsx";
 import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
@@ -22,6 +28,7 @@ import { normalizeDeepLink } from "../Workbench.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionTalkView } from "./CompanionTalkView.tsx";
+import { saveCompanionScrollAnchor } from "./companion-backdrop.ts";
 import { toCompanionRef } from "./companion-ref.ts";
 import {
   companionMatterDropKey,
@@ -31,7 +38,13 @@ import {
   openCompanionViewTab,
 } from "./keys.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
-import { useCompanionDelegations, useCompanionMatters, useCompanionVoice } from "./use-companion.ts";
+import {
+  openCompanionMessages,
+  prepareCompanionInbox,
+  useCompanionDelegations,
+  useCompanionMatters,
+  useCompanionVoice,
+} from "./use-companion.ts";
 
 const owner = "companion-ramulus";
 const other = "companion-owl";
@@ -286,6 +299,153 @@ function mockTranscriptSize() {
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120);
 }
+
+it("prepares only the last selected thread and shares the read with both a quick tap and a warm open", async () => {
+  const { host, client } = await setup("mobile");
+  const selected = toCompanionRef(host.getState().companions.find((item) => item.companionId === other)!);
+  const reads = vi.spyOn(client, "messages");
+  const turns = vi.spyOn(client, "turns");
+  const permissions = vi.spyOn(client, "permissions");
+  const prepare = prepareCompanionInbox(host, selected, () => true);
+  await Promise.all([prepare, openCompanionMessages(host, other, null)]);
+  await openCompanionMessages(host, other, null);
+  expect(reads.mock.calls.map(([id]) => id)).toEqual([other]);
+  expect(host.getCompanionConversation!(other)?.status).toBe("ready");
+  expect(host.getCompanionConversation!(owner)).toBeUndefined();
+  expect(turns).not.toHaveBeenCalled();
+  expect(permissions).not.toHaveBeenCalled();
+});
+
+it("prepares text rows without activating the hidden Talk and reuses them when opened", async () => {
+  const { ui, host, client, companion, mount } = await setup("mobile");
+  mockTranscriptSize();
+  const key = companionTalkKey(owner);
+  ui.getState().set(() => ({
+    mobileTab: "companion",
+    mobileView: "hub",
+    groups: { [`companion@${owner}`]: createGroup([key]) },
+  }));
+  const message = CompanionPublicMessage.parse({
+    messageId: "prepared",
+    seq: 1,
+    companionId: owner,
+    hostId: companion.hostId,
+    turnId: null,
+    role: "companion",
+    intent: "answer",
+    text: "Prepared **reply**",
+    sourceKind: "chat",
+    sourceLabel: null,
+    matterId: null,
+    createdAt: Date.now(),
+  });
+  const messages = vi.spyOn(client, "messages").mockResolvedValue({
+    messages: [message],
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: 1,
+    newestSeq: 1,
+  });
+  const permissions = vi.spyOn(client, "permissions");
+  const commands = vi.spyOn(host, "command");
+  const tab = (hidden: boolean) => (
+    <MobileCompanionTalkKey.Provider value={key}>
+      <TabVisibilityContext.Provider value={hidden}>
+        <CompanionTabRender tabKey={key} paneId="p1" hidden={hidden} />
+      </TabVisibilityContext.Provider>
+    </MobileCompanionTalkKey.Provider>
+  );
+  const view = mount(tab(true));
+  await act(async () => {
+    await prepareCompanionInbox(host, toCompanionRef(companion), () => true);
+  });
+  const row = () => view.container.querySelector('[data-companion-msg-id="prepared"]');
+  await waitFor(() => expect(row()).toBeTruthy());
+  const cached = row();
+  expect(view.container.querySelector<HTMLElement>(".companion-talk-stage")?.style.display).toBe("none");
+  expect(permissions).not.toHaveBeenCalled();
+  expect(commands).not.toHaveBeenCalled();
+  view.rerender(tab(false));
+  await waitFor(() => expect(permissions).toHaveBeenCalledOnce());
+  expect(row()).toBe(cached);
+  expect(messages).toHaveBeenCalledOnce();
+  const header = view.container.querySelector(".companion-mobile-header");
+  expect(header).toBeTruthy();
+  view.rerender(tab(true));
+  expect(header?.closest('[aria-hidden="true"]')).toBeTruthy();
+  view.rerender(tab(false));
+  expect(view.container.querySelector(".companion-mobile-header")).toBe(header);
+  expect(row()).toBe(cached);
+});
+
+it("discards an inbox prediction when the reader leaves while storage is pending", async () => {
+  const { host, client, companion } = await setup("mobile");
+  const reads = vi.spyOn(client, "messages");
+  let visible = true;
+  const preparing = prepareCompanionInbox(host, toCompanionRef(companion), () => visible);
+  visible = false;
+  await preparing;
+  expect(reads).not.toHaveBeenCalled();
+  expect(host.getCompanionConversation!(owner)).toBeUndefined();
+});
+
+it("limits speculative reads to local storage and leaves saved and filtered windows alone", async () => {
+  const { host, client, companion } = await setup("mobile");
+  const selected = toCompanionRef(companion);
+  const load = vi.spyOn(host, "loadCompanionMessages");
+  const reads = vi.spyOn(client, "messages");
+  await prepareCompanionInbox(host, selected);
+  saveCompanionScrollAnchor(owner, { atBottom: false, seq: 1, updatedAt: Date.now() });
+  await prepareCompanionInbox(host, selected, () => true);
+  expect(load.mock.calls).toEqual([
+    [owner, { cacheOnly: true }],
+    [owner, { cacheOnly: true }],
+  ]);
+  expect(reads).not.toHaveBeenCalled();
+  expect(host.getCompanionConversation!(owner)).toBeUndefined();
+  await openCompanionMessages(host, owner, "release-readiness");
+  expect(reads.mock.calls[0]?.[1]).toMatchObject({ limit: 50, matterId: "release-readiness" });
+  const filtered = host.getCompanionConversation!(owner);
+  load.mockClear();
+  await prepareCompanionInbox(host, selected, () => true);
+  expect(load).not.toHaveBeenCalled();
+  expect(host.getCompanionConversation!(owner)).toBe(filtered);
+});
+
+it.each([
+  [".companion-pin-tile", owner],
+  [".companion-row[aria-label^='Owl']", other],
+])("starts one message read on a confirmed phone open of %s", async (selector, id) => {
+  const { client, mount, host } = await setup("mobile");
+  mockTranscriptSize();
+  const load = vi.spyOn(host, "loadCompanionMessages");
+  const messages = client.messages.bind(client);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const reads = vi.spyOn(client, "messages").mockImplementation(async (...args) => {
+    await pending;
+    return messages(...args);
+  });
+  const { container, rerender } = mount(<CompanionList inbox />);
+  const row = container.querySelector(selector)!;
+  fireEvent.pointerDown(row, { button: 0, isPrimary: true });
+  fireEvent.pointerCancel(row);
+  await act(async () => {});
+  expect(load).toHaveBeenCalledWith(id, { cacheOnly: true });
+  expect(reads).not.toHaveBeenCalled();
+  expect(host.getCompanionConversation!(id)).toBeUndefined();
+  fireEvent.click(row);
+  await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+  const companion = host.getState().companions.find((c) => c.companionId === id)!;
+  rerender(<CompanionTalkView companionRef={toCompanionRef(companion)} />);
+  expect(container.querySelector(".companion-stream-scroll .surface-pending")).toBeTruthy();
+  release();
+  await waitFor(() => expect(host.getCompanionConversation!(id)?.status).toBe("ready"));
+  expect(container.querySelector(".companion-stream-scroll .surface-pending")).toBeNull();
+  expect(reads).toHaveBeenCalledTimes(1);
+});
 
 it("opens a sidebar tab over a Companion file editor without inserting its plain-text fallback", async () => {
   const { ui, mount } = await setup();

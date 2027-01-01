@@ -446,6 +446,7 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     await cache.putCompanionMessages!(scopeEpoch2Grant1, {
       companionId: "companion-1",
       messages: [makeCompanionMessage("companion-1", "h-iso", 1, { text: "secret-ep2-g1" })],
+      hostSeq: 319,
       hasMore: false,
       oldestSeq: 1,
       newestSeq: 1,
@@ -463,6 +464,7 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     );
 
     // Memory-tier peeks MUST NOT leak across dataEpoch or grantId
+    expect(cache.peekCompanionMessages!(scopeEpoch2Grant1, "companion-1")?.hostSeq).toBe(319);
     expect(cache.peekCompanionMessages!(scopeEpoch2Grant1, "companion-1")?.messages[0]?.text).toBe("secret-ep2-g1");
     expect(cache.peekCompanionMessages!(scopeEpoch1Grant2, "companion-1")).toBeNull();
     expect(cache.peekCompanionMessages!(scopeEpoch1Local, "companion-1")).toBeNull();
@@ -475,9 +477,10 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
 
     // Cold IDB reload MUST NOT leak across dataEpoch or grantId
     const cold = createClientCacheStorage();
-    expect((await cold.getCompanionMessages!(scopeEpoch1Grant1, "companion-1"))?.messages[0]?.text).toBe(
-      "secret-ep1-g1",
-    );
+    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.hostSeq).toBe(319);
+    const legacy = await cold.getCompanionMessages!(scopeEpoch1Grant1, "companion-1");
+    expect(legacy?.hostSeq).toBeUndefined();
+    expect(legacy?.messages[0]?.text).toBe("secret-ep1-g1");
     expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe(
       "secret-ep2-g1",
     );

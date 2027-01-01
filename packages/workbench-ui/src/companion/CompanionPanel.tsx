@@ -681,7 +681,7 @@ function CompanionHeroCard({
   const t = useT();
   const status = useCompanionStatus(companion);
   const summary = useCompanionSummary(toCompanionRef(companion));
-  const { setView, openStudio, pauseCompanion, resumeCompanion } = useCompanionActions();
+  const { setView, openStudio, deleteCompanion } = useCompanionActions();
   const { patted, patTier, squished, bubble, pat, pressHandlers } = usePatReaction(
     summary.species.id,
     summary.locale,
@@ -692,7 +692,6 @@ function CompanionHeroCard({
     needsAttention && status.pose !== "sleeping" && status.pose !== "failed" ? "waiting" : status.pose,
     turns,
   );
-  const isPaused = companion.status === "paused";
   const metaParts = [runtimeLabel, showHost ? hostName : ""].filter(Boolean);
 
   return (
@@ -761,27 +760,15 @@ function CompanionHeroCard({
           >
             <Icon name="sliders" cls="xs" />
           </CompanionTabButton>
-          {isPaused ? (
-            <button
-              type="button"
-              className="ibtn sm is-accent"
-              aria-label={t("companion.enableNow")}
-              data-tip={t("companion.enableNow")}
-              onClick={() => void resumeCompanion(companion.companionId)}
-            >
-              <Icon name="play" cls="xs" />
-            </button>
-          ) : companion.status !== "archived" ? (
-            <button
-              type="button"
-              className="ibtn sm"
-              aria-label={t("companion.cfg.pauseAction")}
-              data-tip={t("companion.cfg.pauseAction")}
-              onClick={() => void pauseCompanion(companion.companionId)}
-            >
-              <Icon name="pause" cls="xs" />
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="ibtn sm"
+            aria-label={t("common.delete")}
+            data-tip={t("common.delete")}
+            onClick={() => void deleteCompanion(companion.companionId)}
+          >
+            <Icon name="trash" cls="xs" />
+          </button>
         </div>
       </div>
 

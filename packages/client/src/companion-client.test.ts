@@ -38,6 +38,7 @@ import {
 } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
 import {
+  type CachedCompanionSummariesRecord,
   type CompanionCacheBroadcastEvent,
   type CompanionOutboxItem,
   cacheScopeKey,
@@ -1631,6 +1632,13 @@ it("keeps the retried Companion config when the cancelled read finishes late", a
 
 describe("Companion message window ownership", () => {
   const id = "companion-h";
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
   const page = (matterId: string | null, first: number, count = 2): CompanionMessagesPage => ({
     messages: Array.from({ length: count }, (_, n) => makeCompanionMessage(id, "h", first + n, { matterId })),
     oldestSeq: first,
@@ -1638,6 +1646,244 @@ describe("Companion message window ownership", () => {
     hasMore: first > 1,
     hasNewer: false,
     seq: 20,
+  });
+
+  it("restores the scoped inbox while the snapshot is pending and drops it on purge", async () => {
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "paired" };
+    const { host, executors, agents, projects, workspaces } = makeSnapshot("h");
+    await cache.putTree("binding", {
+      tree: { host, executors, agents, projects, workspaces },
+      grantId: scope.grantId,
+      observedAt: Date.now(),
+    });
+    await cache.putCompanionSummaries!(scope, {
+      companions: [makeCompanionSummary("h", id)],
+      primaryCompanionId: id,
+      companionDefaults: null,
+    });
+    const snapshot = deferred<Snapshot>();
+    const store = createHostStore(
+      { ...client, snapshot: () => snapshot.promise },
+      { cache, treeCacheKey: "binding", grantId: scope.grantId, initialScope: scope },
+    );
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().primaryCompanionId).toBe(id));
+      expect(store.getState().companions.map((item) => item.companionId)).toEqual([id]);
+      await cache.purgeScope(scope);
+      expect(store.getState().companions).toEqual([]);
+      expect(store.getState().primaryCompanionId).toBeNull();
+    } finally {
+      store.dispose?.();
+      snapshot.resolve(makeSnapshot("h"));
+      cache.close();
+    }
+  });
+
+  it("ignores a late inbox when the observed grant changes on the same Host", async () => {
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const { host, executors, agents, projects, workspaces } = makeSnapshot("h");
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "first" };
+    const snapshot = deferred<Snapshot>();
+    const saved = deferred<CachedCompanionSummariesRecord>();
+    const read = vi.spyOn(cache, "getCompanionSummaries").mockReturnValue(saved.promise);
+    let grantId = scope.grantId;
+    const store = createHostStore(
+      { ...client, observedIdentity: () => ({ ...scope, grantId }), snapshot: () => snapshot.promise },
+      { cache, cachedTree: { host, executors, agents, projects, workspaces } },
+    );
+    try {
+      store.start();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(scope));
+      grantId = "second";
+      saved.resolve({
+        scope: cacheScopeKey(scope),
+        companions: [makeCompanionSummary("h", id)],
+        primaryCompanionId: id,
+        companionDefaults: null,
+        cachedAt: Date.now(),
+      });
+      await saved.promise;
+      expect(store.getState().companions).toEqual([]);
+    } finally {
+      store.dispose?.();
+      snapshot.resolve(makeSnapshot("h"));
+      cache.close();
+    }
+  });
+
+  it("ignores a late cached inbox after the Host returns an empty directory", async () => {
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const { host, executors, agents, projects, workspaces } = makeSnapshot("h");
+    const saved = deferred<CachedCompanionSummariesRecord>();
+    const read = vi.spyOn(cache, "getCompanionSummaries").mockReturnValue(saved.promise);
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => makeSnapshot("h", { companions: [] }),
+        async *observe(_since, signal, open) {
+          open?.();
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache, cachedTree: { host, executors, agents, projects, workspaces } },
+    );
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      expect(read).toHaveBeenCalledOnce();
+      saved.resolve({
+        scope: cacheScopeKey({ hostId: "h", dataEpoch: "ep-1", grantId: null }),
+        companions: [makeCompanionSummary("h", id)],
+        primaryCompanionId: id,
+        companionDefaults: null,
+        cachedAt: Date.now(),
+      });
+      await saved.promise;
+      expect(store.getState().companions).toEqual([]);
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
+  it.each([
+    ["local", "http://127.0.0.1", 50],
+    ["local", "", 20],
+    ["lan", "https://host.example", 20],
+    ["constrained", "https://host.example", 12],
+  ] as const)("budgets only the cold %s tail on %s and keeps history contiguous", async (profile, baseUrl, limit) => {
+    const client = createHostClient({ baseUrl });
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce(page(null, 51, limit))
+      .mockResolvedValueOnce(page(null, 1, 50))
+      .mockResolvedValueOnce({ ...page(null, 1, 0), oldestSeq: null, newestSeq: null, unchanged: true })
+      .mockResolvedValueOnce(page(null, 1, 50))
+      .mockResolvedValueOnce(page("A", 1, 4));
+    const store = createHostStore(client, { getProfile: () => profile });
+    try {
+      const first = store.loadCompanionMessages!(id, { silent: true });
+      expect(store.loadCompanionMessages!(id, { matterId: null })).toBe(first);
+      await first;
+      expect(reads.mock.calls[0]?.[1]?.limit).toBe(limit);
+      await store.loadOlderCompanionMessages!(id);
+      expect(reads.mock.calls[1]?.[1]).toMatchObject({ beforeSeq: 51, limit: 50 });
+      expect(store.getCompanionConversation!(id)).toMatchObject(page(null, 1, 50 + limit));
+      await store.loadCompanionMessages!(id);
+      expect(reads.mock.calls[2]?.[1]).toMatchObject({ sinceSeq: 20, incremental: true, limit: 50 });
+      await store.loadCompanionMessages!(id, { forceTail: true });
+      expect(reads.mock.calls[3]?.[1]?.limit).toBe(50);
+      expect(reads.mock.calls[3]?.[1]?.sinceSeq).toBeUndefined();
+      await store.loadCompanionMessages!(id, { matterId: "A", limit: 4 });
+      expect(reads.mock.calls[4]?.[1]).toMatchObject({ matterId: "A", limit: 4 });
+    } finally {
+      store.dispose?.();
+    }
+  });
+
+  it("can still page back after a delta removes the entire cached tail and edits an older row", async () => {
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: null };
+    const tail = page(null, 51, 12);
+    await cache.putCompanionMessages!(scope, { companionId: id, ...tail, hostSeq: 10 });
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce({
+        ...page(null, 2, 1),
+        incremental: true,
+        removedMessageIds: tail.messages.map((message) => message.messageId),
+      })
+      .mockResolvedValueOnce({ ...page(null, 1, 0), unchanged: true, oldestSeq: null, newestSeq: null })
+      .mockResolvedValueOnce(page(null, 1, 50));
+    const options = { cache, initialScope: scope };
+    let store = createHostStore(client, options);
+    try {
+      await store.loadCompanionMessages!(id);
+      expect(reads.mock.calls[0]?.[1]).toMatchObject({ sinceSeq: 10, incremental: true });
+      expect(store.getCompanionConversation!(id)).toMatchObject({ messages: [], hasMore: true, oldestSeq: 51 });
+      store.dispose?.();
+      store = createHostStore(client, options);
+      await store.loadCompanionMessages!(id);
+      expect(reads.mock.calls[1]?.[1]).toMatchObject({ sinceSeq: 20, incremental: true });
+      await store.loadOlderCompanionMessages!(id);
+      expect(reads.mock.calls[2]?.[1]).toMatchObject({ beforeSeq: 51, limit: 50 });
+      expect(store.getCompanionConversation!(id)).toMatchObject(page(null, 1, 50));
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
+  it("warms only local storage on press and reuses a miss on the confirmed open", async () => {
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const reads = vi.spyOn(client.companion!, "messages").mockResolvedValue(page(null, 1));
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const disk = vi.spyOn(cache, "getCompanionMessages");
+    const store = createHostStore(client, { cache, cachedTree: makeSnapshot("h") });
+    try {
+      await store.loadCompanionMessages!(id, { cacheOnly: true });
+      expect(store.getCompanionConversation!(id)).toBeUndefined();
+      expect(reads).not.toHaveBeenCalled();
+      expect(disk).toHaveBeenCalledTimes(1);
+      await store.loadCompanionMessages!(id);
+      expect(disk).toHaveBeenCalledTimes(1);
+      expect(reads).toHaveBeenCalledTimes(1);
+      const original = store.getCompanionConversation!(id);
+      await store.loadCompanionMessages!(id, { cacheOnly: true });
+      expect(store.getCompanionConversation!(id)).toBe(original);
+      expect(disk).toHaveBeenCalledTimes(1);
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
+  it("retains the saved Host cursor until the missing interval and live echoes converge", async () => {
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: null };
+    await cache.putCompanionMessages!(scope, { companionId: id, ...page(null, 1), hostSeq: 8 });
+    const events = deferred<void>();
+    const response = deferred<CompanionMessagesPage>();
+    const reads = vi.spyOn(client.companion!, "messages").mockReturnValueOnce(response.promise);
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => makeSnapshot("h"),
+        async *observe(_since, signal, open) {
+          open?.();
+          await events.promise;
+          yield { type: "companion.message.upserted", seq: 11, message: makeCompanionMessage(id, "h", 4) };
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache },
+    );
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      const reading = store.loadCompanionMessages!(id);
+      expect(store.getCompanionConversation!(id)).toMatchObject({ cached: true, seq: 8 });
+      events.resolve();
+      await vi.waitFor(() =>
+        expect(store.getCompanionConversation!(id)).toMatchObject({ cached: true, seq: 8, newestSeq: 4 }),
+      );
+      expect(reads.mock.calls[0]?.[1]).toMatchObject({ sinceSeq: 8, incremental: true });
+      response.resolve({ ...page(null, 3, 1), seq: 10, incremental: true });
+      await reading;
+      expect(store.getCompanionConversation!(id)).toMatchObject({ cached: false, seq: 11, newestSeq: 4 });
+      expect(store.getCompanionConversation!(id)?.messages.map((message) => message.seq)).toEqual([1, 2, 3, 4]);
+      expect(cache.peekCompanionMessages!(scope, id)?.hostSeq).toBe(11);
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
   });
 
   it.each([
@@ -1771,13 +2017,6 @@ describe("Companion message window ownership", () => {
 
   it("keeps removals and matter moves when older and newer pages both arrive late", async () => {
     const client = createHostClient({ baseUrl: "http://127.0.0.1" });
-    function deferred<T>() {
-      let resolve!: (value: T) => void;
-      const promise = new Promise<T>((done) => {
-        resolve = done;
-      });
-      return { promise, resolve };
-    }
     const events = deferred<void>();
     const older = deferred<CompanionMessagesPage>();
     const newer = deferred<CompanionMessagesPage>();

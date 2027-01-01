@@ -243,8 +243,8 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
       expect(rule, selector).toContain("max-width: var(--companion-bubble-width)");
     }
     expect(css).toContain("--companion-measure: 816px");
-    expect(css).toContain("--companion-bubble-width: min(74%, 604px)");
-    expect(css).toContain("--companion-bubble-width: min(76%, 760px)");
+    expect(css).toContain("--companion-bubble-width: min(80%, 656px)");
+    expect(css).toContain("--companion-bubble-width: min(82%, 760px)");
   });
 
   it("keeps the Companion file sub-tabs balanced when only Files and Artifacts are present", () => {

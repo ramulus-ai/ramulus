@@ -126,7 +126,7 @@ export interface CompanionDraftRestore {
 
 export interface CompanionComposerProps {
   restoreRef?: Ref<CompanionDraftRestore>;
-  companion: CompanionSummary;
+  companion: Pick<CompanionSummary, "companionId" | "hostId" | "name">;
   companions: readonly CompanionSummary[];
   matters: readonly CompanionMatter[];
   activeMatter: CompanionMatter | null;
