@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -61,9 +61,10 @@ async function startPoolFixture(
   } = {},
 ) {
   const executor = opts.executor ?? "codex";
-  const home = opts.home ?? mkdtempSync(join(tmpdir(), "ramulus-pools-"));
+  // A paired device can only operate on a registered, canonical workspace path.
+  const home = realpathSync(opts.home ?? mkdtempSync(join(tmpdir(), "ramulus-pools-")));
   if (!opts.home) {
-    cleanup.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }));
+    cleanup.push(() => rm(home, { recursive: true, force: true, maxRetries: 1 }));
   }
   const adapter = opts.adapter ?? createControlledAdapter(executor);
   const host = createHost(
@@ -4708,6 +4709,7 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
       "content-type": "application/json",
     };
     const poolsResp = await fetch(h.origin + AccountVaultRoutes.pools, { headers: agentHeaders });
+    await poolsResp.body?.cancel();
     expect(poolsResp.status).toBe(403);
 
     const switchResp = await fetch(h.origin + Routes.commands, {
@@ -4721,6 +4723,7 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
         memberId: pool.members[0]?.id,
       }),
     });
+    await switchResp.body?.cancel();
     expect(switchResp.status).toBe(403);
 
     const snapResp = await fetch(h.origin + Routes.snapshot, { headers: agentHeaders });
@@ -4745,9 +4748,10 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
     }
     const before = h.host.repo.lastSeq();
     await h.client.command("agent.rename", { agentId, title: "replayed rename" });
+    const stream = new AbortController();
     const events = await fetch(`${h.origin}${Routes.events}?since=${before}`, {
       headers: agentHeaders,
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.any([stream.signal, AbortSignal.timeout(5000)]),
     });
     expect(events.status).toBe(200);
     const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
@@ -4766,6 +4770,7 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
       }
     } finally {
       await reader.cancel();
+      stream.abort();
     }
     expect((await h.client.snapshot()).agents.find((a) => a.id === agentId)?.poolLease?.poolId).toBe(pool.id);
   });
