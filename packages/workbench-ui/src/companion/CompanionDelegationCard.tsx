@@ -5,7 +5,7 @@ import { companionFsWorkspaceId, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/c
 import { useLayoutEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { canAnimateStage } from "../shell/stage-motion.ts";
@@ -293,7 +293,7 @@ export function CompanionDelegationCard({
               className="companion-ref-pill"
               onClick={() => onOpenArtifact?.(art.immutableRelPath, art.name)}
             >
-              <Icon name="file" cls="xs" />
+              <InlineFileIcon path={art.name} />
               <span className="ell">{art.name}</span>
             </CompanionTabButton>
           ))}

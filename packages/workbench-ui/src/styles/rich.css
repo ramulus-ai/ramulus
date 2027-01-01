@@ -1237,23 +1237,14 @@
     box-shadow var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard);
 }
-.md .md-file-ref code::before,
-.prose-u a.md-file-ref > code::before {
-  content: "";
+.md-file-ico {
   display: inline-block;
-  width: 0.78em;
-  height: 0.78em;
-  flex: none;
-  margin-inline-end: 0.16em;
-  opacity: 0.72;
-  vertical-align: -0.08em;
-  background-color: currentColor;
-  -webkit-mask:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z'/%3E%3Cpath d='M9 2.5v3h3'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-  mask:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z'/%3E%3Cpath d='M9 2.5v3h3'/%3E%3C/svg%3E")
-    center / contain no-repeat;
+  width: 1.12em;
+  height: 1.12em;
+  margin-inline-end: 0.17em;
+  vertical-align: -0.2em;
+  line-height: 0;
+  overflow: hidden;
 }
 :root[data-appearance="dark"] .md .md-file-ref code {
   background: color-mix(in oklab, var(--link) 13.5%, var(--stage-inset));
@@ -1290,23 +1281,6 @@
     background var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard);
 }
-.md a[data-file-href]:not(.md-file-ref):not(.inline-material)::before {
-  content: "";
-  display: inline-block;
-  width: 0.82em;
-  height: 0.82em;
-  flex: none;
-  margin-inline-end: 0.14em;
-  opacity: 0.72;
-  vertical-align: -0.08em;
-  background-color: currentColor;
-  -webkit-mask:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z'/%3E%3Cpath d='M9 2.5v3h3'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-  mask:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z'/%3E%3Cpath d='M9 2.5v3h3'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-}
 :root[data-appearance="dark"] .md a[data-file-href]:not(.md-file-ref):not(.inline-material) {
   background: color-mix(in oklab, var(--link) 14%, transparent);
 }
@@ -1315,9 +1289,6 @@
     background: color-mix(in oklab, var(--link) 15%, var(--stage-inset));
     box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--link) 30%, transparent);
   }
-  .md .md-file-ref:hover code::before {
-    opacity: 0.96;
-  }
   .md .md-file-ref.is-cross-ws:hover code {
     background: color-mix(in oklab, var(--brand-accent) 16%, var(--stage-inset));
     box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 32%, transparent);
@@ -1325,9 +1296,6 @@
   .md a[data-file-href]:not(.md-file-ref):not(.inline-material):hover {
     background: color-mix(in oklab, var(--link) 16%, transparent);
     text-decoration: none;
-  }
-  .md a[data-file-href]:not(.md-file-ref):not(.inline-material):hover::before {
-    opacity: 0.96;
   }
 }
 

@@ -52,8 +52,10 @@ export interface MenuItem {
   kbd?: string | undefined;
   /** Right-aligned hint (e.g. a count). */
   r?: string;
-  /** Full, wrapping value shown alongside an action without changing its accessible name. */
+  /** Preview text doubles as the action's accessible description. */
   preview?: string;
+  /** Optional non-interactive visual in place of the plain code value. */
+  previewContent?: ReactNode;
   run?: () => void;
   /** true, or the reason it is unavailable (shown as the item's subline). */
   disabled?: boolean | string;
@@ -992,9 +994,11 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
             {it.preview ? (
               <span className="mi-value">
                 <span>{it.label}</span>
-                <code dir="ltr" aria-hidden="true">
-                  {it.preview}
-                </code>
+                {it.previewContent ?? (
+                  <code dir="ltr" aria-hidden="true">
+                    {it.preview}
+                  </code>
+                )}
               </span>
             ) : (
               <span className={sub ? "ot" : "grow ell"}>

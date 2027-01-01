@@ -13,7 +13,7 @@ import {
 import { type KeyboardEvent, type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { runCommand, useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
-import { ExecLogo, Glyph, Icon } from "../../icons.tsx";
+import { ExecLogo, Glyph, Icon, InlineFileIcon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { LoadMoreButton } from "../../ui/LoadMoreButton.tsx";
@@ -23,6 +23,7 @@ import { WizardFooter, WizardHead, WizardStep } from "../../ui/Wizard.tsx";
 import { copyAgentContext, forkAgentWithFeedback, handOffAgentContext } from "../../workbench/actions.tsx";
 import { agentKey } from "../../workbench/keys.ts";
 import { requestConversationJump, requestHistoryFocus } from "../../workbench/model/conversation-jump.ts";
+import { ReferenceText } from "../../workbench/ReferenceText.tsx";
 import { HighlightText } from "./HistoryList.tsx";
 import {
   fileBasename,
@@ -751,7 +752,12 @@ export function WorkspaceHistoryDialog({
                           ) : null}
                           <span className="hist-field-pill">{t(HISTORY_FIELD_LABELS[firstBodySnip.field])}</span>
                           {firstBodySnip.contextLabel ? (
-                            <span className="hist-ctx-lbl mono ell">{fileBasename(firstBodySnip.contextLabel)}</span>
+                            <span className="hist-ctx-lbl mono ell">
+                              {firstBodySnip.field === "file" || firstBodySnip.field === "diff" ? (
+                                <InlineFileIcon path={firstBodySnip.contextLabel} />
+                              ) : null}{" "}
+                              {fileBasename(firstBodySnip.contextLabel)}
+                            </span>
                           ) : null}
                         </span>
                         <span className="hist-snippet-text">
@@ -759,7 +765,9 @@ export function WorkspaceHistoryDialog({
                         </span>
                       </button>
                     ) : session.preview ? (
-                      <p className="whist-preview clamp2">{session.preview}</p>
+                      <p className="whist-preview clamp2">
+                        <ReferenceText text={session.preview} />
+                      </p>
                     ) : null}
                   </li>
                 );

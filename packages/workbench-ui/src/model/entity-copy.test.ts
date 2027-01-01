@@ -4,7 +4,7 @@ import { parseRamulusUri, scopeIdentifier } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { describe, expect, it, vi } from "vitest";
 import type { ShellApi } from "../shell/api.ts";
-import { agentCopyItems, entityCopyItems, fileCopyItems, historyCopyItems } from "./entity-copy.ts";
+import { agentCopyItems, copyUriItem, entityCopyItems, fileCopyItems, historyCopyItems } from "./entity-copy.ts";
 import { buildRamulusEntityIndex, resolveInlineRamulusIdentifier } from "./ramulus-entities.ts";
 import { openRamulusUri } from "./ramulus-navigation.ts";
 import { draftReferences, pastedReference } from "./reference-paste.ts";
@@ -44,12 +44,13 @@ describe("identity actions", () => {
     const path = "docs/设计 (1) #2.md";
     const items = fileCopyItems(api, { kind: "file", workspaceId, path, line: 18, col: 7, endLine: 26 }, "/repo/");
     const uri = "ramulus://file/w-demo/docs/%E8%AE%BE%E8%AE%A1%20%281%29%20%232.md?host=second#L18C7-L26";
-    expect(items.map((item) => item.preview)).toEqual([path, `/repo/${path}`, `${path}:18:7-26`, uri]);
+    const values = [path, `/repo/${path}`, `${path}:18:7-26`, uri];
+    expect(items.map((item) => item.preview)).toEqual([...values.slice(0, 3), "设计 (1) #2.md:18:7-26"]);
     for (const [i, row] of items.entries()) {
       row.run?.();
       await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(i + 1));
-      expect(write).toHaveBeenLastCalledWith(row.preview);
-      const reference = pastedReference(api.host, "companionfs_demo", row.preview!);
+      expect(write).toHaveBeenLastCalledWith(values[i]);
+      const reference = pastedReference(api.host, "companionfs_demo", write.mock.lastCall![0]);
       expect(reference?.token).toContain(i < 2 ? uri.split("#")[0] : uri);
       expect(reference?.token).not.toContain("private-grant");
     }
@@ -57,7 +58,9 @@ describe("identity actions", () => {
     expect(openTab).toHaveBeenCalledWith(`file:${workspaceId}:${path}`, expect.anything());
     const diff = fileCopyItems(api, { kind: "diff", workspaceId, path: "a/b.ts", area: "staged" }, "C:\\repo\\");
     expect(diff[1]?.preview).toBe("C:\\repo\\a\\b.ts");
-    openRamulusUri(api, diff[2]!.preview!);
+    expect(diff[2]?.preview).toBe("b.ts");
+    diff[2]!.run?.();
+    openRamulusUri(api, write.mock.lastCall![0]);
     expect(openTab).toHaveBeenCalledWith(`diff:${workspaceId}:staged:a/b.ts`, expect.anything());
   });
 
@@ -96,6 +99,7 @@ describe("identity actions", () => {
     const nativeId = "thread~abc/def:ghi%00";
     const agent = { ...api.host.getState().agents[1], nativeSubagent: { nativeId } } as Agent;
     const items = agentCopyItems(api, agent);
+    expect(items[1]?.preview).toBe("second");
     for (const item of items) item.run?.();
     const uri = "ramulus://agent/second/a-demo";
     expect(write.mock.calls).toEqual([["a-demo"], [uri], [nativeId]]);
@@ -132,23 +136,22 @@ describe("identity actions", () => {
     for (const [target, id] of targets) {
       const rows = entityCopyItems(api, target);
       expect(rows).toHaveLength(2);
-      for (const row of rows) {
-        expect(row.submenu).toBeUndefined();
-        row.run?.();
-        expect(write).toHaveBeenLastCalledWith(row.preview);
-      }
+      expect(rows.every((row) => !row.submenu)).toBe(true);
       expect(rows[0]?.preview).toBe(id);
-      const uri = rows[1]!.preview!;
+      rows[0]!.run?.();
+      expect(write).toHaveBeenLastCalledWith(id);
+      expect(rows[1]?.preview).not.toMatch(/ramulus:|epoch|private-grant/);
+      rows[1]!.run?.();
+      const uri = write.mock.lastCall![0];
       expect(uri).not.toMatch(/~|epoch|private-grant/);
       expect(parseRamulusUri(uri)).toMatchObject({ kind: target.kind, hostId: "second" });
       if (target.kind === "terminal") openRamulusUri(api, uri);
     }
     expect(openTab).toHaveBeenCalledWith(`term:${scoped("term-1")}`, expect.anything());
     expect(entityCopyItems(api, { kind: "plan" })).toEqual([]);
-    expect(entityCopyItems(api, { kind: "spec", specId: "spc-1" }).map((i) => i.preview)).toEqual([
-      "spc-1",
-      "ramulus://spec/spc-1",
-    ]);
+    const spec = entityCopyItems(api, { kind: "spec", specId: "spc-1" });
+    spec[1]!.run?.();
+    expect(write).toHaveBeenLastCalledWith("ramulus://spec/spc-1");
   });
 
   it("keeps the executor and Host when a native-only history ID is pasted into Companion", async () => {
@@ -156,13 +159,16 @@ describe("identity actions", () => {
     const entry = {
       hostId: "second",
       agentId: null,
+      title: "Review history",
       nativeRef: { executor: scoped("custom:review"), nativeId: "foo~/file:bar" },
     } as HistorySessionSummary;
     const [id, uri] = historyCopyItems(api, entry);
     id!.run?.();
     await vi.waitFor(() => expect(toast).toHaveBeenCalledOnce());
-    expect(pastedReference(api.host, "companionfs_demo", id!.preview!)?.token).toBe(uri!.preview);
+    expect(uri?.preview).toBe("Review history");
+    const token = pastedReference(api.host, "companionfs_demo", id!.preview!)?.token;
     uri!.run?.();
+    expect(write).toHaveBeenLastCalledWith(token);
     expect(write.mock.calls).toEqual([
       ["foo~/file:bar"],
       ["ramulus://session/native/custom%3Areview/foo~%2Ffile%3Abar?host=second"],
@@ -170,15 +176,27 @@ describe("identity actions", () => {
     expect(historyCopyItems(api, { ...entry, nativeRef: null })).toEqual([]);
   });
 
+  it.each(["ramulus://pair#secret", "ramulus://invite#secret", "ramulus://share#secret", "ramulus://unknown/secret"])(
+    "keeps sensitive and unknown destinations out of preview metadata (%s)",
+    (uri) => {
+      const { api, write } = fixture();
+      const item = copyUriItem(api, uri);
+      expect(item.preview).toBeUndefined();
+      expect(item.previewContent).toBeUndefined();
+      item.run?.();
+      expect(write).toHaveBeenLastCalledWith(uri);
+    },
+  );
+
   it("reports rejection and retries the same value even after the menu closes", async () => {
     const { api, toast, write } = fixture();
     write.mockRejectedValueOnce(new Error("denied"));
-    const [action] = entityCopyItems(api, { kind: "agent", agentId: "a-example" });
+    const [, action] = entityCopyItems(api, { kind: "agent", agentId: scoped("a-demo") });
     action!.run?.();
     await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
     expect(toast).toHaveBeenCalledWith(api.t("common.copyFailed"), expect.objectContaining({ kind: "err" }));
     toast.mock.calls[0]![1].action.run();
-    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(api.t("agent.copiedAgentId"), { kind: "ok" }));
-    expect(write.mock.calls).toEqual([["a-example"], ["a-example"]]);
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(api.t("sessions.uriCopied"), { kind: "ok" }));
+    expect(write.mock.calls).toEqual([["ramulus://agent/second/a-demo"], ["ramulus://agent/second/a-demo"]]);
   });
 });

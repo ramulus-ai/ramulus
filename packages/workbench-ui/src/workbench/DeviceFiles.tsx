@@ -8,7 +8,7 @@ import {
 } from "@ramulus/core";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { waitNative } from "../native-operation.ts";
 import { saveClientFileDetailed } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
@@ -268,7 +268,7 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
               <div className="device-entry" key={file.name}>
                 <div className="device-choice">
                   <span className="device-snapshot-icon">
-                    <Icon name="file" />
+                    <InlineFileIcon path={file.name} />
                   </span>
                   <span>
                     <b className="ell" dir="auto" data-tip={file.name}>

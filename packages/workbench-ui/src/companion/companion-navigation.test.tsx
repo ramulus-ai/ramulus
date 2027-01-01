@@ -227,7 +227,7 @@ it.each(["wide", "medium-dock", "mobile"] as const)("keeps one primary Memory de
   expect(items.every((item) => !item.preview)).toBe(true);
   const copies = submenu(items.find((item) => item.label === "复制信息")!);
   expect(copies.some((item) => item.preview === companion.workspacePath)).toBe(true);
-  expect(copies.some((item) => item.preview?.startsWith("ramulus://"))).toBe(true);
+  expect(copies.find((item) => item.label === "复制链接")?.preview).toBe(companion.name);
   act(() => items[2]!.run?.());
   expect(api.activeKey()).toBe(`companion-memory:${owner}`);
   if (!phone) {

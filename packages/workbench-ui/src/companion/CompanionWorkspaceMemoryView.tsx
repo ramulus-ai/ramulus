@@ -14,7 +14,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { useShell, useTabHidden } from "../shell/context.ts";
 import { newId } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -768,7 +768,7 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
                 className="btn xs ghost"
                 onClick={() => openFile("MEMORY.md", { companionId: companion.companionId })}
               >
-                <Icon name="file" cls="xs" />
+                <InlineFileIcon path="MEMORY.md" />
                 <span>MEMORY.md</span>
               </button>
               <button
@@ -776,7 +776,7 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
                 className="btn xs ghost"
                 onClick={() => openFile("SOUL.md", { companionId: companion.companionId })}
               >
-                <Icon name="file" cls="xs" />
+                <InlineFileIcon path="SOUL.md" />
                 <span>SOUL.md</span>
               </button>
               <button
@@ -784,7 +784,7 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
                 className="btn xs ghost"
                 onClick={() => openFile("AGENTS.md", { companionId: companion.companionId })}
               >
-                <Icon name="file" cls="xs" />
+                <InlineFileIcon path="AGENTS.md" />
                 <span>AGENTS.md</span>
               </button>
               <button

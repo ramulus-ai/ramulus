@@ -11,7 +11,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } fro
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree, useStreamingItem } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { FileIcon, Icon } from "../icons.tsx";
+import { FileIcon, Icon, InlineFileIcon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { HoverCardCopyBtn, type HoverCardRenderContext, HoverCardSection, HoverCardShell } from "../ui/HoverCard.tsx";
@@ -411,7 +411,8 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
                     }
                   }}
                 >
-                  <Icon name={target?.crossWorkspace && target.isSiblingWorktree ? "branch" : "file"} />
+                  {target?.crossWorkspace && target.isSiblingWorktree ? <Icon name="branch" /> : null}
+                  <InlineFileIcon path={target?.path ?? loc.path} />
                   <span className="mono">
                     {display}
                     {loc.line != null ? `:${loc.line}` : ""}
