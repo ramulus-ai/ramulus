@@ -87,6 +87,8 @@ async function setup(readBranches?: () => Promise<GitBranchListResult>) {
         plans: dest("plans"),
         spec: dest("spec"),
         library: dest("library"),
+        magpie: dest("magpie"),
+        plugins: dest("plugins"),
       },
     });
     return (

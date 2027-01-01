@@ -439,7 +439,9 @@ function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: st
       if (guides.length) lines.push(`Load ${guides.join(" and ")} directly.`);
       if (hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
         lines.push(
-          "Read `ramulus-worktree` for parallel writes or missing inputs. Use `worktree ensure --file` or `--package` in place. For pnpm use `worktree deps prepare`.",
+          usesSpecSkill
+            ? "Parallel edits → `ramulus-worktree`."
+            : "`ramulus-worktree` → `worktree ensure --file` or `--package`, pnpm → `worktree deps prepare`.",
         );
       }
       if (usesSpecSkill && hasBuiltin("ramulus-spec") && !readOnly)
@@ -568,7 +570,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     if (options.isReadOnly)
       return "- Inspect with `ramulus-worktree` (sparse inspect, deps check, diff, check-conflicts).";
     if (!options.envContext.isWorktree)
-      return "- Parallel or large repo? Read `ramulus-worktree` for selective `worktree create --from-default`. Missing file/package → `worktree ensure`. Move chat → `worktree transfer`.";
+      return "- `ramulus-worktree` → `worktree create`, missing input → `worktree ensure`, chat → `worktree transfer`.";
     // A linked checkout can be sparse. A raw restore can undo a local deletion,
     // and writing a blob outside the cone leaves the checkout inconsistent.
     return compact
@@ -692,15 +694,11 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const verbose = [envLine, scenarioLine, orchFastPathLine, fullAutomationLine, preferredGenui];
   const role = [readOnlyLine, profileLine, rosterLine];
   const conciseVisualCue =
-    visualCue && options.scenario === "orchestration"
+    visualCue && (options.scenario === "orchestration" || (options.scenario === "default" && worktreeHint))
       ? "- Use `ramulus-genui` for visual evidence in complex reports. Bare refs, no fence."
       : visualCue;
   const compactRoutes = [conciseOrchFastPathLine, conciseAutomationLine, conciseVisualCue];
   const compact = [scenarioLine, ...compactRoutes];
-  const compactGuidance =
-    options.scenario === "default" && hasAnyGeneralBuiltin
-      ? '- Use native tools first. Skills `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` or `load_skill`.'
-      : guidance;
   const compactEnv = formatEnvContextLine(
     {
       workspaceName: options.envContext?.workspaceName,
@@ -724,26 +722,12 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const compactVariants = [
     [envLine, ...compact, refsLine, ...role, conciseDelegationLine],
     [envLine, ...compact, readOnlyLine, profileLine, conciseDelegationLine],
-    // Shorten the Skill lookup instructions before dropping live Host, Spec
-    // and Plan context from a Git session.
-    [
-      envLine,
-      worktreeHint,
-      compactGuidance,
-      sessionHint,
-      studioHint,
-      ...compactRoutes,
-      readOnlyLine,
-      profileLine,
-      conciseDelegationLine,
-    ],
-    [envLine, worktreeHint, compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [envLine, worktreeHint, guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [compactEnv, ...compact, readOnlyLine, conciseDelegationLine],
     [compactEnv, worktreeHint, guidance, studioHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
-    [compactEnv, worktreeHint, compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
-    [compactEnv, worktreeGuidance(true), compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeHint, guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeGuidance(true), guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [...compact, readOnlyLine, conciseDelegationLine],
-    [worktreeGuidance(true), guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
   ];
   const conciseCli = discovery
     ? '- CLI `"$RAMULUS_CLI_BIN"`. Exit 6 → `receipt get <command-id> --json` before retry.'

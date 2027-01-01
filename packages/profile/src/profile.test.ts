@@ -490,7 +490,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(res.adoption.l0Bootstrap).not.toContain("peer host");
     expect(res.adoption.l0Bootstrap).toContain("ramulus-env");
     expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"');
-    expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"');
+    expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/ramulus-spec/SKILL.md"');
     expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_CLI_BIN"');
     expect(res.adoption.l0Bootstrap).toContain("receipt get <command-id> --json");
     expect(res.adoption.l0Bootstrap).not.toContain("Read-only role");
