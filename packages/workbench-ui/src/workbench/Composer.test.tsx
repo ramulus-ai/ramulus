@@ -523,7 +523,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(onChange).toHaveBeenLastCalledWith(rawCode, []);
   });
 
-  it("renders compact headerless QueueDock with [↑][✎][×] icons, optimistic immediate send, inline edit & ContextRing popover", async () => {
+  it("renders compact headerless QueueDock with [↑][✎][×] icons, optimistic immediate send, rich edit & ContextRing popover", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
@@ -559,13 +559,13 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(sendBtn.classList.contains("ibtn")).toBe(true);
     expect(sendBtn.textContent?.trim()).toBe("");
 
-    // Entering inline edit hides row actions (no duplicate Withdraw X next to Cancel X) and preserves edit focus
-    const editBtn = actButtons[1]!;
-    fireEvent.click(editBtn);
-    await waitFor(() => expect(document.querySelector(".queue-dock .q-inline-input")).not.toBeNull());
-    expect(document.querySelector(".queue-dock .q-acts")).toBeNull();
-    fireEvent.click(document.querySelector(".queue-dock .q-inline-cancel")!);
-    await waitFor(() => expect(document.querySelector(".queue-dock .q-inline-input")).toBeNull());
+    // A short message opens the same editor as a multi-line one.
+    fireEvent.click(actButtons[1]!);
+    await waitFor(() =>
+      expect(document.querySelector(".queue-editor .composer-editor")?.textContent).toContain("先检查上下文压缩入口"),
+    );
+    fireEvent.click(document.querySelector(".queue-edit-footer .ghost")!);
+    await waitFor(() => expect(document.querySelector(".queue-editor")).toBeNull());
     expect(document.querySelector(".queue-dock .q-acts")).not.toBeNull();
 
     // Click per-row ↑ send button -> immediately shows optimistic user bubble and removes item from queue

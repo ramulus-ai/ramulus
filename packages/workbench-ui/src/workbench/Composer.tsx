@@ -37,7 +37,6 @@ import {
   unscopeIdentifier,
 } from "@ramulus/core";
 import {
-  type ChangeEvent,
   type ComponentPropsWithRef,
   type DragEvent,
   memo,
@@ -83,7 +82,6 @@ import {
   resolvePreferredModelConfig,
 } from "../state/composer-memory.ts";
 import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../state/draft-store.ts";
-import { panes } from "../state/layout.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
 import { resolveShortcutEvent } from "../state/shortcuts.ts";
@@ -128,7 +126,7 @@ import {
   useGoalActions,
 } from "./GoalDock.tsx";
 import { SnippetHoverPeek } from "./HoverPeeks.tsx";
-import { agentKey, contextKey, keyType, wsAndRest } from "./keys.ts";
+import { agentKey, contextKey } from "./keys.ts";
 import {
   LazyComposerEditor as ComposerEditor,
   type ComposerEditorHandle,
@@ -149,7 +147,7 @@ import {
 import { formatSnippetForPrompt, type LongPasteClassification } from "./model/composer-snippet.ts";
 import { copyDraftAttachments, needsAttachmentCopy } from "./model/draft-attachments.ts";
 import { openWorkspaceFile } from "./model/file-navigation.ts";
-import { fileMentions } from "./model/mentions.ts";
+import { fileMentions, sameMentionTokens } from "./model/mentions.ts";
 import { isDraftMaterialPulsed, useDraftMaterialPulseVersion } from "./model/selection-handoff.ts";
 import {
   matchEffortArg,
@@ -162,29 +160,19 @@ import {
 import { modelPickerPreferences } from "./model-picker-preferences.ts";
 import { PermChip } from "./PermPicker.tsx";
 import { PlanDock } from "./PlanDock.tsx";
-import { attachmentTransfers, reserveImageProcessing } from "./rich/attachment-queue.ts";
-import { dataUrlToFile } from "./rich/data-url.ts";
 import { useImageLightbox } from "./rich/ImageLightbox.tsx";
-import {
-  isLocalMediaHost,
-  isSaveDataEnabled,
-  shouldLoadFullInlineAttachment,
-  shouldMobileOptimizeUpload,
-  shouldSkipClientThumbnail,
-} from "./rich/image-policy.ts";
-import { MOBILE_COMPRESS_THRESHOLD, processImageAttachment } from "./rich/image-processor.ts";
-import {
-  finalizeFileInputSelection,
-  isHeicImageFile,
-  normalizePickedImageFile,
-  triggerPwaFilePicker,
-} from "./rich/pwa-file-picker.ts";
-import { useMediaPicker } from "./rich/use-media-picker.ts";
+import { isLocalMediaHost, isSaveDataEnabled, shouldLoadFullInlineAttachment } from "./rich/image-policy.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 import { useComposerDictation } from "./use-composer-dictation.ts";
-import { type LinkedControlState, type TriggerCandidate, useComposerTriggers } from "./use-composer-triggers.ts";
+import {
+  type LinkedControlState,
+  type TriggerCandidate,
+  useComposerTriggers,
+  useOpenFilePaths,
+} from "./use-composer-triggers.ts";
+import { useComposerUploads } from "./use-composer-uploads.tsx";
 import { type SubmitMeta, useDraftSubmission } from "./use-draft-submission.ts";
 import { useEffortShortcut } from "./use-effort-shortcut.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
@@ -421,21 +409,6 @@ const EMPTY_CHANGES: ChangedFile[] = [];
 const EMPTY_AGENTS: readonly Agent[] = [];
 const EMPTY_WORKSPACES: readonly Workspace[] = [];
 
-function sameMentionTokens(a: readonly Mention[], b: readonly Mention[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (!x || !y) return false;
-    if (x.kind !== y.kind || x.ref !== y.ref || x.label !== y.label || x.invokeText !== y.invokeText) return false;
-  }
-  return true;
-}
-const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
-const MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024;
-const MAX_FILE_UPLOAD_BYTES = 50 * 1024 * 1024;
-
 function AutoResumeBar({
   bar,
   live,
@@ -573,8 +546,6 @@ function AutoResumeBar({
   );
 }
 
-import { windowStorageKey } from "../windows.ts";
-
 // Plain edits still reach draft persistence and the editor synchronously. Only
 // invalidate the toolbar when a control, command or visible preview needs it.
 function draftControls(text: string, preview: boolean) {
@@ -616,8 +587,6 @@ function DraftEditor({
 
 export const Composer = memo(function Composer(p: ComposerProps) {
   const api = useShell();
-  const windowId = api.platform.desktop?.windows?.identity.id;
-  const blobPrefix = windowId ? `${windowStorageKey(windowId)}:` : "";
   const tier = useFormTier();
   const env = useDeviceEnvironment();
   const hidden = useTabHidden();
@@ -630,7 +599,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     (env.runtime === "browser" || env.runtime === "pwa-standalone") &&
     (env.formFactor === "tablet" || env.os === "ipados");
   const expandKbd = useShortcutChord("expand-composer");
-  const isTouchOrMobile = env.formFactor !== "desktop" || env.input.primaryPointer === "coarse";
+
   const draftTokens = useUi((s) => s.draftTokens[p.target] ?? EMPTY_TOKENS);
   const materials = useUi((s) => s.draftMaterials[p.target] ?? EMPTY_MATERIALS);
   useDraftMaterialPulseVersion();
@@ -644,34 +613,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   // visible and actively completing `@` mentions — zero group scans during tab switches or background ticks.
   const [trigger, setTrigger] = useState<(ComposerTrigger & { sel: number }) | null>(null);
   const trackOpenFiles = !hidden && trigger?.kind === "@";
-  const selectOpenFilePaths = useMemo(() => {
-    let previousGroups: UiState["groups"] | undefined;
-    let previousKey = "";
-    return (s: UiState) => {
-      if (!trackOpenFiles) return "";
-      if (s.groups === previousGroups) return previousKey;
-      const paths: string[] = [];
-      const seen = new Set<string>();
-      for (const g of Object.values(s.groups)) {
-        for (const pane of panes(g.root)) {
-          for (const k of pane.tabs) {
-            if (keyType(k) === "file") {
-              const { ws, rest } = wsAndRest(k);
-              if (ws === p.workspaceId && rest && !seen.has(rest)) {
-                seen.add(rest);
-                paths.push(rest);
-              }
-            }
-          }
-        }
-      }
-      paths.sort();
-      previousGroups = s.groups;
-      previousKey = paths.join("\0");
-      return previousKey;
-    };
-  }, [p.workspaceId, trackOpenFiles]);
-  const openFilePathsKey = useUi(selectOpenFilePaths);
+  const openFilePaths = useOpenFilePaths(p.workspaceId, trackOpenFiles);
   const executors = useVisibleHostTree((s) => api.host.executorsForWorkspace?.(p.workspaceId) ?? s.executors);
   const execId = p.fixedExecutor ?? p.current?.executor ?? prefs.executor;
   const selected = useUi((s) => !p.paneId || api.group?.(s)?.focus === p.paneId);
@@ -771,9 +713,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const execChipRef = useRef<HTMLButtonElement>(null);
   const modelChipRef = useRef<ModelChipHandle>(null);
   const permBtnRef = useRef<HTMLButtonElement>(null);
-  const cameraInputRef = useRef<HTMLInputElement>(null);
-  const imgInputRef = useRef<HTMLInputElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Reset transient editor/target state whenever target switches without unmount or draft clears.
   useEffect(() => {
@@ -789,6 +728,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     switchingExecutorRef.current = false;
     setDragOverKind(null);
     dragDepthRef.current = 0;
+    return () => preparingTarget.current?.abort();
   }, [p.target, ui]);
 
   useEffect(() => {
@@ -866,12 +806,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     exec?.readiness.status === "ready",
   );
   useEnsureDeferredSnapshot(!hidden && (trigger?.kind === "/" || /^\s*\//.test(detail)), "library");
-
-  // Boost open file tabs and Git changed files in @ completion.
-  const openFilePaths = useMemo(
-    () => (openFilePathsKey ? new Set(openFilePathsKey.split("\0")) : EMPTY_STRING_SET),
-    [openFilePathsKey],
-  );
 
   const setPrefs = (patch: Partial<ComposerPrefs>) =>
     ui.getState().set((s) => ({ comp: { ...s.comp, [p.target]: { ...composerOf(s, p.target), ...patch } } }));
@@ -1070,348 +1004,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         !p.blocked &&
         sendReady));
 
-  // ── Attachment ingestion: images (with hash dedupe + LQIP + high-DPI thumb) & files ──
-  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const autoRetriedRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    const controllers = uploadControllersRef.current;
-    const retried = autoRetriedRef.current;
-    return () => {
-      preparingTarget.current?.abort();
-      retried.clear();
-      if (controllers.size === 0) return;
-      for (const ctrl of controllers.values()) ctrl.abort();
-      // A closed conversation can reopen without reloading from disk. Persist
-      // the same interruption marker that a reload uses, scoped to this target.
-      if (ui.getState().draftMaterials[p.target]?.some((m) => controllers.has(m.id))) {
-        updateMaterials((list) =>
-          list.map((m) =>
-            controllers.has(m.id) && (m.kind === "file" || m.kind === "image") && m.blobKey && !m.ref
-              ? { ...m, status: "error", error: "Interrupted" }
-              : m,
-          ),
-        );
-      }
-      controllers.clear();
-    };
-  }, [p.target, ui, updateMaterials]);
-
-  type UploadMaterial = Extract<DraftMaterial, { kind: "image" | "file" | "capture" }>;
-  const uploadMaterial = useCallback(
-    async (mat: UploadMaterial, picked?: File) => {
-      const matId = mat.id;
-      const current = () =>
-        ui
-          .getState()
-          .draftMaterials[p.target]?.some(
-            (m) => m.id === matId && (m.kind === "capture" || m.kind === "image" || m.kind === "file") && !m.ref,
-          );
-      const connected = () =>
-        (api.host.connectionForWorkspace?.(p.workspaceId) ?? api.host.getState().connection) === "live";
-      if (!submission.live || !connected() || !current() || uploadControllersRef.current.has(matId)) return;
-      const controller = new AbortController();
-      uploadControllersRef.current.set(matId, controller);
-      const { signal } = controller;
-      const active = () => !signal.aborted && current();
-      const blobKey = mat.kind === "capture" ? null : (mat.blobKey ?? `${blobPrefix}${p.target}:${matId}`);
-      let releaseTransfer: (() => void) | undefined;
-      let missing = false;
-      try {
-        if (mat.error) {
-          updateMaterials((list) =>
-            list.map((m) => {
-              if (m.id !== matId || (m.kind !== "file" && m.kind !== "image" && m.kind !== "capture")) return m;
-              const { error: _error, ...item } = m;
-              return item.kind === "capture" ? item : { ...item, status: "uploading" };
-            }),
-          );
-        }
-        // Wait for a transfer slot before loading a persisted batch into memory,
-        // converting a data URL, probing a hash or decoding an image.
-        releaseTransfer = await attachmentTransfers.acquire(signal);
-        if (!active()) return;
-        let file = picked;
-        if (!file && mat.kind !== "capture" && mat.blobKey) {
-          const stored = await draftBlobStore.get(mat.blobKey);
-          if (!active()) return;
-          if (stored) file = new File([stored], mat.name, { type: mat.mime });
-        }
-        if (!file && mat.kind !== "file" && mat.localUrl?.startsWith("data:image/")) {
-          file =
-            mat.kind === "capture"
-              ? dataUrlToFile(mat.localUrl, `${mat.name.replace(/[^a-zA-Z0-9._-]/g, "_") || "capture"}.png`)
-              : dataUrlToFile(mat.localUrl, mat.name || "screenshot.png", mat.mime || "image/png");
-        }
-        if (!file) {
-          missing = true;
-          throw new Error(t("composer.attach.missing"));
-        }
-
-        if (mat.kind === "file") {
-          if (file.size > MAX_FILE_UPLOAD_BYTES) throw new Error(t("composer.attach.tooLarge"));
-          if (!connected()) return;
-          const ref = await api.host.client.uploadAttachment?.(
-            p.workspaceId,
-            {
-              data: file,
-              name: file.name || "file",
-              mime: file.type || "application/octet-stream",
-              kind: "file",
-            },
-            signal,
-          );
-          if (!active()) return;
-          if (!ref) throw new Error(t("media.loadFailed"));
-          autoRetriedRef.current.delete(matId);
-          updateMaterials((list) =>
-            list.map((m) =>
-              m.id === matId && m.kind === "file" ? { ...m, status: "ready", ref, refWorkspaceId: p.workspaceId } : m,
-            ),
-          );
-          return;
-        }
-
-        const isLocal = isLocalMediaHost(api.host, p.workspaceId);
-        const releaseProcessing = await reserveImageProcessing(
-          file,
-          tier === "mobile" || api.platform.kind === "mobile",
-          signal,
-        );
-        let processed: Awaited<ReturnType<typeof processImageAttachment>>;
-        try {
-          if (!active()) return;
-          const normalizedFile = await normalizePickedImageFile(file);
-          if (!active()) return;
-          processed = await processImageAttachment(normalizedFile, {
-            skipThumbnail: shouldSkipClientThumbnail({ isLocalHost: isLocal, fileSize: normalizedFile.size }),
-            mobileOptimize:
-              mat.kind !== "capture" &&
-              shouldMobileOptimizeUpload({
-                fileSize: normalizedFile.size,
-                thresholdBytes: MOBILE_COMPRESS_THRESHOLD,
-                platformKind: api.platform.kind,
-                compactViewport: tier === "mobile",
-                isLocalHost: isLocal,
-              }),
-          });
-          if (!active()) return;
-        } finally {
-          releaseProcessing();
-        }
-        if (mat.kind === "image" && blobKey) {
-          if (!mat.blobKey || processed.blob !== file) {
-            void draftBlobStore.put(p.target, blobKey, processed.blob);
-          }
-          updateMaterials((list) =>
-            list.map((m) =>
-              m.id === matId && m.kind === "image"
-                ? {
-                    ...m,
-                    mime: processed.mime,
-                    size: processed.size,
-                    width: processed.width,
-                    height: processed.height,
-                    sha256: processed.sha256,
-                    lqip: processed.lqip,
-                    blobKey,
-                    status: "uploading",
-                  }
-                : m,
-            ),
-          );
-        }
-        if (!connected()) return;
-        let ref: AttachmentRef | null = null;
-        // POST verifies and deduplicates the bytes. Only probe first to avoid a remote transfer.
-        if (mat.kind === "image" && !isLocal && api.host.client.checkAttachmentByHash) {
-          ref = await api.host.client.checkAttachmentByHash(p.workspaceId, processed.sha256, signal).catch(() => null);
-        }
-        if (!active() || !connected()) return;
-        if (!ref && api.host.client.uploadAttachment) {
-          ref = await api.host.client.uploadAttachment(
-            p.workspaceId,
-            {
-              data: processed.blob,
-              name: processed.name,
-              mime: processed.mime,
-              kind: mat.kind === "capture" ? "browser_capture" : "image",
-              sha256: processed.sha256,
-              width: processed.width,
-              height: processed.height,
-              lqip: processed.lqip,
-              thumb: processed.thumb,
-            },
-            signal,
-          );
-        }
-        if (!active()) return;
-        if (!ref) throw new Error(t("media.loadFailed"));
-        autoRetriedRef.current.delete(matId);
-        const uploaded = ref;
-        updateMaterials((list) =>
-          list.map((m) => {
-            if (m.id !== matId) return m;
-            if (m.kind === "image") return { ...m, status: "ready", ref: uploaded, refWorkspaceId: p.workspaceId };
-            if (m.kind === "capture") return { ...m, ref: uploaded, refWorkspaceId: p.workspaceId };
-            return m;
-          }),
-        );
-      } catch (err) {
-        if (!active()) return;
-        const error = formatUserError(err, t);
-        updateMaterials((list) =>
-          list.map((m) => {
-            if (m.id !== matId) return m;
-            if (m.kind === "capture") return { ...m, error };
-            if (m.kind !== "image" && m.kind !== "file") return m;
-            const failed = { ...m, status: "error" as const, error };
-            if (missing) delete failed.blobKey;
-            return failed;
-          }),
-        );
-      } finally {
-        releaseTransfer?.();
-        if (uploadControllersRef.current.get(matId) === controller) uploadControllersRef.current.delete(matId);
-      }
-    },
-    [api.host, api.platform.kind, blobPrefix, p.target, p.workspaceId, submission.live, t, tier, ui, updateMaterials],
-  );
-
-  const ingestFiles = useCallback(
-    (incoming: File[]) => {
-      const additions: UploadMaterial[] = [];
-      const picked: File[] = [];
-      for (const file of incoming) {
-        const isImg =
-          file.type.startsWith("image/") ||
-          isHeicImageFile(file) ||
-          (!file.type && /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name));
-        if (isImg && !gates.imageInput.enabled) {
-          api.overlays.toast(t("composer.attach.imageUnsupported"), { kind: "err" });
-          continue;
-        }
-        if (!isImg && !gates.fileAttachment.enabled) {
-          api.overlays.toast(t(gates.fileAttachment.reason ?? "composer.attach.fileUnsupported"), { kind: "err" });
-          continue;
-        }
-        if (file.size > (isImg ? MAX_IMAGE_UPLOAD_BYTES : MAX_FILE_UPLOAD_BYTES)) {
-          api.overlays.toast(t("composer.attach.tooLarge"), { kind: "err" });
-          continue;
-        }
-        const id = newId("mat");
-        const blobKey = `${blobPrefix}${p.target}:${id}`;
-        // The source must already be recoverable when the user switches tabs
-        // while this file is still waiting for its first slot.
-        void draftBlobStore.put(p.target, blobKey, file);
-        picked.push(file);
-        if (isImg) {
-          const localUrl = typeof URL !== "undefined" && URL.createObjectURL ? URL.createObjectURL(file) : "";
-          additions.push({
-            id,
-            kind: "image",
-            name: file.name || "image.png",
-            mime: file.type || "image/png",
-            size: file.size,
-            localUrl,
-            blobKey,
-            status: "uploading",
-          });
-        } else {
-          additions.push({
-            id,
-            kind: "file",
-            name: file.name || "attachment",
-            mime: file.type || "application/octet-stream",
-            size: file.size,
-            blobKey,
-            status: "uploading",
-          });
-        }
-      }
-      if (additions.length === 0) return;
-      updateMaterials((list) => [...list, ...additions]);
-      for (const [i, mat] of additions.entries()) void uploadMaterial(mat, picked[i]);
-    },
-    [
-      api.overlays,
-      gates.fileAttachment.enabled,
-      gates.fileAttachment.reason,
-      gates.imageInput.enabled,
-      blobPrefix,
-      p.target,
-      t,
-      updateMaterials,
-      uploadMaterial,
-    ],
-  );
-
-  // Keep WebKit's native pickers mounted. Reusing their elements avoids
-  // React rewriting input attributes on every draft or tab update.
-  const attachmentInputs = useMemo(() => {
-    const onChange = (event: ChangeEvent<HTMLInputElement>) => {
-      const picked = finalizeFileInputSelection(event.currentTarget);
-      if (picked.length) ingestFiles(picked);
-    };
-    const picker = { type: "file", className: "rm-file-input", tabIndex: -1, "aria-hidden": true, onChange };
-    return (
-      <>
-        <input {...picker} ref={cameraInputRef} accept="image/*" capture="environment" />
-        <input {...picker} ref={imgInputRef} accept="image/*" multiple />
-        <input {...picker} ref={fileInputRef} multiple />
-      </>
-    );
-  }, [ingestFiles]);
-
-  const pickMedia = useMediaPicker({
+  const { ingestFiles, uploadMaterial, removeMaterial, attachmentInputs, pickers } = useComposerUploads({
     target: p.target,
-    nativePick: api.platform.device?.pickMedia,
-    env,
-    onFiles: ingestFiles,
-    onError: (key) => api.overlays.toast(t(key), { kind: "err" }),
+    workspaceId: p.workspaceId,
+    gates,
+    live: submission.live,
+    materials,
+    updateMaterials,
   });
-
-  const snapScreen = useCallback(
-    async (mode: "screen" | "window") => {
-      const capture = api.platform.desktop?.captureScreen;
-      if (!capture) return;
-      if (!gates.imageInput.enabled) {
-        api.overlays.toast(t(gates.imageInput.reason ?? "composer.attach.imageUnsupported"), { kind: "err" });
-        return;
-      }
-      try {
-        const captured = await capture(mode);
-        if (!captured?.dataUrl?.startsWith("data:image/")) {
-          api.overlays.toast(t("composer.attach.captureFailed"), { kind: "err" });
-          return;
-        }
-        const fileName = captured.name || `${mode === "window" ? "window" : "screen"}-${Date.now()}.png`;
-        const file = dataUrlToFile(captured.dataUrl, fileName, "image/png");
-        ingestFiles([file]);
-      } catch (err) {
-        const reason = formatUserError(err, t);
-        api.overlays.toast(
-          reason ? t("composer.attach.captureFailedReason", { message: reason }) : t("composer.attach.captureFailed"),
-          { kind: "err" },
-        );
-      }
-    },
-    [api.overlays, api.platform.desktop, gates.imageInput.enabled, gates.imageInput.reason, ingestFiles, t],
-  );
-
-  const removeMaterial = useCallback(
-    (mat: DraftMaterial) => {
-      const ctrl = uploadControllersRef.current.get(mat.id);
-      if (ctrl) {
-        ctrl.abort();
-        uploadControllersRef.current.delete(mat.id);
-      }
-      if ((mat.kind === "image" || mat.kind === "file") && mat.blobKey) {
-        void draftBlobStore.remove(mat.blobKey);
-      }
-      updateMaterials((list) => list.filter((m) => m.id !== mat.id));
-    },
-    [updateMaterials],
-  );
 
   // Rehydrate crisp image preview URLs from IndexedDB DraftBlobStore or Host thumb (for quoted refs),
   // and upload inline data:image/* browser captures so annotated screenshots reach multimodal Agents.
@@ -1439,14 +1039,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   }, []);
   useEffect(() => {
     const activeIds = new Set(materials.map((m) => m.id));
-    // Replacing or undoing a draft can remove files without clicking a chip.
-    for (const [id, controller] of uploadControllersRef.current) {
-      if (!activeIds.has(id) && !ui.getState().draftMaterials[p.target]?.some((m) => m.id === id)) {
-        controller.abort();
-        uploadControllersRef.current.delete(id);
-      }
-    }
-    for (const id of autoRetriedRef.current) if (!activeIds.has(id)) autoRetriedRef.current.delete(id);
     for (const id of failedRehydrateRef.current) {
       if (!activeIds.has(id)) failedRehydrateRef.current.delete(id);
     }
@@ -1551,35 +1143,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         void uploadMaterial(mat).finally(() => rehydratingRef.current.delete(mat.id));
       }
     }
-  }, [
-    api.host,
-    gates.imageInput.enabled,
-    gates.imageInput.reason,
-    materials,
-    p.target,
-    ui,
-    t,
-    updateMaterials,
-    uploadMaterial,
-  ]);
-
-  // Files picked offline are local drafts. An upload that already failed needs an explicit retry.
-  const prevLiveRef = useRef(submission.live);
-  useEffect(() => {
-    const recovered = !prevLiveRef.current && submission.live;
-    prevLiveRef.current = submission.live;
-    if (recovered) autoRetriedRef.current.clear();
-    if (!submission.live) return;
-    for (const mat of materials) {
-      if ((mat.kind !== "image" && mat.kind !== "file") || mat.ref || !mat.blobKey) continue;
-      // Stashed and moved drafts can arrive while a file was queued on a different composer.
-      if (uploadControllersRef.current.has(mat.id)) continue;
-      const shouldResume = mat.status === "uploading" || (mat.status === "error" && mat.error === "Interrupted");
-      if (!shouldResume || autoRetriedRef.current.has(mat.id)) continue;
-      autoRetriedRef.current.add(mat.id);
-      void uploadMaterial(mat);
-    }
-  }, [materials, uploadMaterial, submission.live]);
+  }, [api.host, gates.imageInput.enabled, gates.imageInput.reason, materials, t, updateMaterials, uploadMaterial]);
 
   const expandSnippetToEditor = useCallback(
     (mat: Extract<DraftMaterial, { kind: "snippet" }>) => {
@@ -3399,29 +2963,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 materialCount={materials.length}
                 savedDraft={controls.empty && !materials.length ? p.savedDraft : undefined}
                 builtinSkills={hardBlocked || !submission.live ? undefined : p.builtinSkills}
-                touchSplit={isTouchOrMobile}
-                virtualKb={isVirtualKb}
-                pickCamera={(anchor) => void pickMedia("camera", cameraInputRef.current, anchor)}
-                pickPhotos={(anchor) => void pickMedia("photos", imgInputRef.current, anchor)}
-                pickImage={(anchor) =>
-                  triggerPwaFilePicker(imgInputRef.current, {
-                    anchor,
-                    os: env.os,
-                    runtime: env.runtime,
-                    mode: "photos",
-                    onFiles: ingestFiles,
-                  })
-                }
-                pickFile={(anchor) =>
-                  triggerPwaFilePicker(fileInputRef.current, {
-                    anchor,
-                    os: env.os,
-                    runtime: env.runtime,
-                    mode: "file",
-                    onFiles: ingestFiles,
-                  })
-                }
-                captureScreen={api.platform.desktop?.captureScreen ? (mode) => void snapScreen(mode) : undefined}
+                {...pickers}
                 insertAt={() => {
                   dismissedTriggerRef.current = null;
                   editorRef.current?.triggerSymbol("@");
@@ -3888,7 +3430,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
 });
 
-function AttachChip(p: {
+export function AttachChip(p: {
   workspaceId: string;
   studio?: (() => void) | undefined;
   liveEntry?:
@@ -3897,7 +3439,7 @@ function AttachChip(p: {
   gates: ComposerGates;
   materialCount: number;
   savedDraft?: ComposerProps["savedDraft"];
-  builtinSkills: ComposerProps["builtinSkills"];
+  builtinSkills?: ComposerProps["builtinSkills"];
   touchSplit: boolean;
   virtualKb: boolean;
   pickCamera: (anchor: HTMLElement) => void;

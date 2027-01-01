@@ -20,7 +20,10 @@ import { useMemo } from "react";
 import type { T } from "../i18n.tsx";
 import type { IconName } from "../icons.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
+import { panes } from "../state/layout.ts";
+import { type UiState, useUi } from "../state/ui-store.ts";
 import type { ComposerTrigger, TriggerKind } from "./ComposerEditor.tsx";
+import { keyType, wsAndRest } from "./keys.ts";
 import { attentionKey, stateKey } from "./labels.ts";
 import {
   agentMentionToken,
@@ -31,6 +34,44 @@ import {
   unscopeHostId,
 } from "./model/mentions.ts";
 import { collectAllRuntimeSessions } from "./model/runtime-sessions.ts";
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+// Boost file tabs in @ results, without scanning inactive groups while typing.
+export function useOpenFilePaths(workspaceId: string, trackOpenFiles: boolean) {
+  const selectOpenFilePaths = useMemo(() => {
+    let previousGroups: UiState["groups"] | undefined;
+    let previousKey = "";
+    return (s: UiState) => {
+      if (!trackOpenFiles) return "";
+      if (s.groups === previousGroups) return previousKey;
+      const paths: string[] = [];
+      const seen = new Set<string>();
+      for (const g of Object.values(s.groups)) {
+        for (const pane of panes(g.root)) {
+          for (const k of pane.tabs) {
+            if (keyType(k) === "file") {
+              const { ws, rest } = wsAndRest(k);
+              if (ws === workspaceId && rest && !seen.has(rest)) {
+                seen.add(rest);
+                paths.push(rest);
+              }
+            }
+          }
+        }
+      }
+      paths.sort();
+      previousGroups = s.groups;
+      previousKey = paths.join("\0");
+      return previousKey;
+    };
+  }, [workspaceId, trackOpenFiles]);
+  const openFilePathsKey = useUi(selectOpenFilePaths);
+  return useMemo(
+    () => (openFilePathsKey ? new Set(openFilePathsKey.split("\0")) : EMPTY_STRING_SET),
+    [openFilePathsKey],
+  );
+}
 
 export interface HighlightSpan {
   text: string;
@@ -157,7 +198,7 @@ export interface UseComposerTriggersInput {
   exec: ExecutorInfo | undefined;
   running: boolean;
   hasConversation: boolean;
-  linkedControl: LinkedControlState;
+  linkedControl?: LinkedControlState;
 }
 
 function slashIcon(cmd: SlashCommand): IconName {
@@ -226,21 +267,21 @@ function localizedSlashMeta(cmd: SlashCommand, t: T): { description: string; arg
 function slashBadge(
   cmd: SlashCommand,
   t: T,
-  linked: LinkedControlState,
+  linked?: LinkedControlState,
 ): { badge?: string; badgeTone?: TriggerCandidate["badgeTone"] } {
-  if ((cmd.id === "ui:agent" || (cmd.execution === "ui_control" && cmd.name === "agent")) && linked.execLabel) {
+  if ((cmd.id === "ui:agent" || (cmd.execution === "ui_control" && cmd.name === "agent")) && linked?.execLabel) {
     return { badge: linked.execLabel, badgeTone: "live" };
   }
-  if (cmd.uiControl === "model" && linked.modelLabel) {
+  if (cmd.uiControl === "model" && linked?.modelLabel) {
     return { badge: linked.modelLabel, badgeTone: "live" };
   }
-  if (cmd.uiControl === "effort" && linked.effortLabel) {
+  if (cmd.uiControl === "effort" && linked?.effortLabel) {
     return { badge: linked.effortLabel, badgeTone: "live" };
   }
-  if (cmd.uiControl === "fast") {
+  if (linked && cmd.uiControl === "fast") {
     return { badge: linked.fast ? "ON" : "OFF", badgeTone: linked.fast ? "brand" : "muted" };
   }
-  if (cmd.uiControl === "permissions") {
+  if (linked && cmd.uiControl === "permissions") {
     return { badge: linked.permLabel, badgeTone: "live" };
   }
   if (cmd.uiControl === "context") {

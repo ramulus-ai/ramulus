@@ -5048,10 +5048,12 @@ section[data-activity="closing"] {
     transform: none;
   }
 }
-/* Goal and Plan share one outline above the composer. Keep a stable inset while
-   the compact capsule grows so both rows travel together during its morph. */
+/* Land the shelf on the flat top edge of the editor. Reserve the resting
+   capsule's extra inset throughout expansion so the rows stay aligned. */
 .dock-in {
-  --shelf-inset: calc(var(--radius-composer) - var(--radius-menu));
+  --shelf-inset: var(--radius-composer);
+  --shelf-bg: color-mix(in oklab, var(--glass-composer) 90%, var(--sidebar));
+  --shelf-border: color-mix(in oklab, var(--stage-border) 75%, transparent);
   --shelf-row: 36px;
   --shelf-action: 28px;
   --shelf-button: 28px;
@@ -5059,7 +5061,11 @@ section[data-activity="closing"] {
   --shelf-gap: 7px;
 }
 .dock-in:has(> .composer[data-compact="auto"]) {
-  --shelf-inset: 16px;
+  --shelf-inset: calc(var(--radius-composer) + var(--space-2));
+}
+:root:not([data-stage-glass="off"]) .dock-in {
+  --shelf-bg: var(--glass-composer);
+  --shelf-border: var(--stage-border);
 }
 /* Compact the two summaries together while keeping the editor and checklist
    on their own reading scales. The shell tracks touch even on hybrid tablets. */
@@ -5074,10 +5080,6 @@ section[data-activity="closing"] {
   --shelf-start: 8px;
   --shelf-end: 3px;
   --shelf-label-gap: 8px;
-  --shelf-inset: 16px;
-  &:has(> .composer[data-compact="auto"]) {
-    --shelf-inset: 20px;
-  }
 
   /* Follow the composer toolbar as its horizontal padding contracts. */
   @container pane (max-width: 760px) {
@@ -5188,9 +5190,6 @@ section[data-activity="closing"] {
   --shelf-end: 6px;
   --shelf-label-gap: 9px;
 }
-.dock-in > :is(.goal-dock[data-state], .plan-dock) {
-  font-size: var(--shelf-font, var(--text-nav));
-}
 /* Only the first row can extend into free space above the dock. Otherwise
    clip the hit padding to protect the queue, questions or Goal above it. */
 .dock-in > :is(.goal-dock[data-state], .plan-dock):first-child {
@@ -5215,46 +5214,52 @@ section[data-activity="closing"] {
 }
 /* Keep the resting capsule's hit padding within its 4px inset so it can't
    intercept taps along the bottom of Goal or Plan. */
-.dock-in > :is(.goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
+.dock-in > :is(.queue-strip, .goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
   & :is(.voice-btn, .send, .stopb)::after,
   & .chip.icon[data-composer-add]::before {
     top: -4px;
   }
 }
-/* Keep both rows tucked just inside the editor corners without overlapping
-   the translucent fill. The compact capsule has its own horizontal inset. */
-.dock-in:has(> [data-activity] + .composer) > [data-activity] {
-  --shelf-inset: calc(var(--space-5) - var(--space-1));
-  --shelf-bg: color-mix(in oklab, var(--glass-composer) 90%, var(--sidebar));
+/* The queue, live activity and /goal preview can each arrive or leave
+   independently. Join only adjacent rows, leaving notices and recovery
+   controls outside the outline. Each row paints its own area exactly once. */
+.dock-in > :is(.queue-strip, .goal-dock, .plan-dock) {
+  margin-inline: var(--shelf-inset);
+
+  &:has(+ :is(.goal-dock, .plan-dock, .composer)) {
+    margin-bottom: 0;
+    border-bottom: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+
+  & + :is(.goal-dock, .plan-dock) {
+    /* Fade the activity body only. Fading the whole section would break
+       both side borders while the row is still collapsing or opening. */
+    opacity: 1;
+    border-top: 0;
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0 var(--space-3) auto;
+      border-top: 1px solid var(--hairline);
+      pointer-events: none;
+    }
+  }
+}
+.dock-in > :is(.goal-dock, .plan-dock) {
   --goal-bg: var(--shelf-bg);
   --plan-bg: var(--shelf-bg);
-  border-color: color-mix(in oklab, var(--stage-border) 75%, transparent);
+  border-color: var(--shelf-border);
+  font-size: var(--shelf-font, var(--text-nav));
 
   & :is(.goal-title, .goal-timer, .goal-count),
   &:not([data-complete]) :is(.plan-dock-step, .plan-dock-count) {
     color: var(--draft-label, var(--secondary));
   }
-}
-.dock-in:has(> [data-activity] + .composer[data-compact="auto"]) > [data-activity] {
-  --shelf-inset: var(--space-5);
-}
-.dock-in > :is(.goal-dock, .plan-dock):has(+ .composer),
-.dock-in > .goal-dock:has(+ .plan-dock) {
-  margin: 0 var(--shelf-inset);
-  border-bottom: 0;
-  border-radius: var(--radius-menu) var(--radius-menu) 0 0;
-}
-.dock-in > .goal-dock + .plan-dock {
-  margin-inline: var(--shelf-inset);
-  border-top: 0;
-  border-start-start-radius: 0;
-  border-start-end-radius: 0;
-}
-.dock-in > .goal-dock + .plan-dock::before {
-  content: "";
-  position: absolute;
-  inset: 0 12px auto;
-  border-top: 1px solid var(--hairline);
 }
 
 /* Let incoming activity grow up from the editor and leave along the same
@@ -5329,7 +5334,6 @@ section[data-activity] {
   }
 }
 
-/* Align the queue with the top edge of the composer without painting underneath it. */
 .queue-strip {
   --queue-bg: color-mix(in oklab, var(--sidebar) 46%, var(--stage-card));
   container-type: inline-size;
@@ -5344,19 +5348,22 @@ section[data-activity] {
   transition:
     border-color var(--motion-surface) var(--ease-standard),
     background var(--motion-surface) var(--ease-standard);
-  animation: dock-rise-in 180ms var(--ease-expo) both;
+  animation: fade var(--motion-surface) var(--ease-expo) both;
 }
-.queue-strip:has(+ .composer) {
-  margin: 0 18px;
-  border-bottom: 0;
-  border-radius: var(--radius-menu) var(--radius-menu) 0 0;
-}
-.queue-strip:has(+ .composer[data-compact="auto"]) {
-  margin: 0 22px;
+/* Swipe tracks and rows add only their interaction feedback over the tint. */
+.queue-strip .queue-list {
+  --queue-bg: transparent;
 }
 :root[data-appearance="dark"] .queue-strip {
   --queue-bg: color-mix(in oklab, var(--text) 3.5%, var(--stage-card));
   border-color: color-mix(in oklab, var(--border) 92%, transparent);
+}
+:root:not([data-stage-glass="off"]) .dock-in > .queue-strip {
+  --queue-bg: var(--shelf-bg);
+
+  &:not([data-held="true"]) {
+    border-color: var(--shelf-border);
+  }
 }
 .queue-dock[data-held="true"] {
   border-color: color-mix(in oklab, var(--text) 16%, var(--border));
@@ -5503,10 +5510,6 @@ section[data-activity] {
 .q-grip:active {
   cursor: grabbing;
 }
-.qrow.is-editing .q-grip {
-  opacity: 0.25;
-  pointer-events: none;
-}
 @media (hover: hover) and (pointer: fine) {
   .qrow:hover .q-grip,
   .qrow:focus-within .q-grip {
@@ -5563,38 +5566,6 @@ section[data-activity] {
 .q-compact-note {
   color: var(--secondary);
   font-size: var(--text-caption);
-}
-.q-inline-wrap {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: 1;
-  min-width: 0;
-}
-.q-inline-input {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  padding: 1px 10px;
-  font-size: var(--text-meta);
-  border-radius: var(--radius-pill);
-  background: var(--glass-composer);
-}
-.q-inline-save {
-  color: var(--brand-accent);
-  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
-}
-@media (hover: hover) and (pointer: fine) {
-  .q-inline-save:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--brand-accent) 20%, transparent);
-    color: var(--brand-accent);
-  }
-}
-.q-inline-hint {
-  font-size: var(--text-micro);
-  color: var(--secondary);
-  white-space: nowrap;
-  flex: none;
 }
 .q-text {
   min-width: 0;
@@ -5938,14 +5909,6 @@ section[data-activity] {
     height: 32px;
   }
 }
-.queue-edit-text {
-  width: 100%;
-  min-height: 96px;
-  resize: vertical;
-}
-.queue-edit-footer {
-  margin: 16px -22px -20px;
-}
 .turn-record {
   overflow-wrap: anywhere;
 }
@@ -6028,19 +5991,6 @@ section[data-activity] {
     inset: -8px -2px;
   }
   .q-grip {
-    display: none;
-  }
-}
-@media (max-width: 719px) {
-  .queue-strip {
-    margin-inline: 14px;
-  }
-  .queue-strip:has(+ .composer) {
-    margin: 0 22px;
-  }
-}
-@container queue (max-width: 520px) {
-  .q-inline-hint {
     display: none;
   }
 }
