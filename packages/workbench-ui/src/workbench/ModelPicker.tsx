@@ -2,6 +2,7 @@
 // On phones the slider dots are the steps, so the value stays above the finger.
 
 import {
+  type AgentAuthOverride,
   type ExecutorInfo,
   type ModelOption,
   matchModelOption,
@@ -51,10 +52,13 @@ export { effortLabel, modelDisplayName } from "./model/picker-labels.ts";
 
 import { useActiveExecutorCatalog } from "./use-executor-catalog.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
+import { useMagpieModels } from "./use-magpie-models.ts";
 import { useModelEffortOptions } from "./use-model-effort-options.ts";
 import { usePickerSearch } from "./use-picker-search.ts";
 
 export interface ModelChipProps {
+  agentId?: string | undefined;
+  draftAuth?: AgentAuthOverride | null | undefined;
   exec: ExecutorInfo;
   workspaceId: string;
   modelId: string | null;
@@ -286,14 +290,15 @@ function ModelPopover(props: ModelPopoverProps) {
     (s) => (host.executorsForWorkspace?.(p.workspaceId) ?? s.executors).find((e) => e.id === p.exec.id) ?? null,
     null,
   );
-  const exec = liveExec ?? p.exec;
+  const magpie = useMagpieModels(liveExec ?? p.exec, p.workspaceId, p.agentId, p.draftAuth);
+  const exec = magpie.exec;
   const fallback = exec.readiness.catalogFallback;
   const notice = catalogStatus(fallback, t, useLocale());
   const reload = useReloadFeedback(exec.id);
   const catalog = useActiveExecutorCatalog(liveExec, true, { hydrate: true, menu: true });
-  const refreshing = reload.phase === "spinning" || catalog.loading;
+  const refreshing = reload.phase === "spinning" || catalog.loading || magpie.loading;
   const [manualFailed, setRefreshFailed] = useState(false);
-  const refreshFailed = manualFailed || catalog.failed;
+  const refreshFailed = manualFailed || catalog.failed || magpie.failed;
   const status = exec.readiness.status;
   const blocked =
     status === "needs-login"
@@ -311,6 +316,7 @@ function ModelPopover(props: ModelPopoverProps) {
   const refreshModels = () => {
     setRefreshFailed(false);
     void reload.run(async () => {
+      if (magpie.enabled) return magpie.refresh();
       const updated = await host.refreshExecutorModels?.(exec.id).catch(() => null);
       const ok =
         !updated?.readiness.catalogFallback &&

@@ -84,7 +84,7 @@ import {
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
 
-export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library"] as const;
+export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library", "magpie"] as const;
 export type RailDest = (typeof DESTS)[number];
 export type DestId = RailDest | "companion";
 export const PALETTES = ["ramulus", "paper", "rose", "iris", "slate", "neutral"] as const;
@@ -174,7 +174,7 @@ export const RAIL_PRESETS = ["full", "focused", "none"] as const;
 export type RailPresetId = (typeof RAIL_PRESETS)[number];
 
 /** Essential destinations kept visible in the Focused rail preset (`workbench` stays pinned). */
-const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library"];
+const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library", "magpie"];
 
 export interface RailPrefs {
   /** Whether the vertical destination rail is shown on desktop & tablet (`false` switches to header navigation). */
@@ -1061,6 +1061,11 @@ export interface UiState {
   mobileView: MobileViewMode;
   /** Session-only Hub filter. Opening a linked conversation can change ws without changing this scope. */
   mobileScopeId: string | null;
+  magpieHostKey: string | null;
+  /** Only the visible, authorized Magpie page may expose a desktop launch in the top bar. */
+  magpieDesktopScope: string | null;
+  /** The empty state, top bar and Connections share one pending desktop request. */
+  magpieOpeningScope: string | null;
   /** Session-only: open Settings page id. */
   settings: string | null;
   /** Session-only: optional target `data-setting` anchor to scroll & highlight inside Settings. */
@@ -1887,6 +1892,9 @@ type ExcludedUiKeys =
   | "mobileReturnTab"
   | "mobileView"
   | "mobileScopeId"
+  | "magpieHostKey"
+  | "magpieDesktopScope"
+  | "magpieOpeningScope"
   | "settings"
   | "settingsTarget"
   | "palette"
@@ -2326,6 +2334,9 @@ export function createUiStore(
         ? "hub"
         : "detail",
     mobileScopeId: null,
+    magpieHostKey: null,
+    magpieDesktopScope: null,
+    magpieOpeningScope: null,
     settings: null,
     settingsTarget: null,
     palette: null,

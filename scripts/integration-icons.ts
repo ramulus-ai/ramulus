@@ -126,7 +126,10 @@ for (const row of records) {
     if (upstream) comparePi(svg, read(join(upstream, source)));
     continue;
   }
-  if (source.startsWith("paseo/")) {
+  if (id === "workbench/providers/magpie.svg") {
+    assert.equal(source, "magpie/site/public/img/magpie.svg");
+    assert.equal(match, "svg");
+  } else if (source.startsWith("paseo/")) {
     if (file === "agents/omp.svg") {
       assert.equal(source, "paseo/packages/app/src/components/icons/omp-icon.tsx");
       assert.equal(match, "paths");
@@ -155,6 +158,8 @@ for (const line of [
   "Copyright (c) 2025-present Mohamed Boudra",
   "https://pi.dev/logo-on-light.svg",
   "Copyright (c) 2026 Earendil Inc.",
+  "yetone/magpie/blob/df03aeb35157271e6fb4e6d1087c91763a5a013e/site/public/img/magpie.svg",
+  "Copyright (c) 2026 yetone",
   "Permission is hereby granted, free of charge",
 ]) {
   assert.ok(notices.includes(line), `Missing icon notice: ${line}`);

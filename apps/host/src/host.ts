@@ -119,6 +119,7 @@ import { buildRedactedNotificationCopy, PushNotificationService } from "./connec
 import { RemoteAccessService, type RemoteAccessServiceOptions } from "./connections/remote-access.ts";
 import { workspaceInRepoFamily } from "./connections/scope.ts";
 import { HostExtensions } from "./extensions/registry.ts";
+import { type MagpieBridgeOptions, MagpieBridgeService } from "./magpie-bridge.ts";
 import {
   type CliInstallServiceOptions,
   inspectCliInstallStatus,
@@ -242,6 +243,7 @@ export interface HostInstance {
   projectSync: ProjectSyncService;
   libraryPlugins: LibraryPluginService;
   nativeSync: NativeSyncService;
+  magpie: MagpieBridgeService;
   mcpOAuth: McpOAuthService;
   mcpHealth: McpHealthService;
   mcpRouter: McpRouterService;
@@ -398,6 +400,8 @@ export interface HostOptions {
   >;
   /** Optional custom fetch for redacted push gateway delivery (used in deterministic tests). */
   pushFetch?: typeof fetch;
+  /** Injection points for the local Magpie CLI and native launcher. */
+  magpie?: MagpieBridgeOptions;
   /** Optional persistent PTY Execution Holder configuration. */
   ptyHolder?: {
     mode?: PtyHolderConfiguredMode;
@@ -1174,6 +1178,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     getHostBaseUrl: getLocalHostBaseUrl,
   });
   const projectSync = nativeSync.projectSync;
+  const magpie = new MagpieBridgeService({ env: getRuntimeEnv, ...options.magpie });
   const mcpFetch = createProxyAwareFetch({
     getEnv: getRuntimeEnv,
     proxyOrigins: COMPOSIO_PROXY_ORIGINS,
@@ -2828,6 +2833,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     projectSync,
     libraryPlugins,
     nativeSync,
+    magpie,
     mcpOAuth,
     mcpHealth,
     mcpRouter,
@@ -3285,6 +3291,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtimeLiveItems: (agentId) => runtime.liveItems(agentId),
     async close() {
       team.close();
+      magpie.web.shutdown();
       await studioRuntime(this).shutdown();
       if (startupGcTimer) {
         clearTimeout(startupGcTimer);

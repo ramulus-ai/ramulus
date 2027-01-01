@@ -394,6 +394,12 @@ Run `pnpm exec node scripts/bench-relay-regions.ts --runs=50` for repeated slow-
 
 Use `--fault=process --runs=100` to stop the Relay process carrying the current event stream. Both Relays run in separate local children. The harness waits for the SDK to apply a newly committed change before restarting the stopped Relay for the next run. It records child exit, session loss, handoff, successful subscription and catch-up separately. With `--fault=outage`, both device connections are unavailable for at least 1.2 seconds. The local projection must remain usable, then converge when only the alternate returns. All these trials share a machine and a Host.
 
+## Magpie
+
+The optional `magpie.models({ credentialId, revision }, signal)` reads a bounded catalog from this Host. It carries no gateway secret and leaves the executor projection shared by other workspaces unchanged.
+
+The optional `HostClient.magpie` interface belongs to one Host. Use `directory.clientForHost(key)` for the selected source. `status(signal)` validates a redacted observation. When the Host advertises `canEmbed`, `web(signal)` opens its native page and `request(input, signal)` serves that frame through the same authenticated client. Neither operation retries writes. Keep session data out of caches, snapshots and logs. A paired administrator can inspect the observation, while device clients omit `handoff` and Agent clients omit the whole interface. The operator's `handoff("magpie" | "sync")` never retries after a lost acknowledgement. Confirm the result on the Host before repeating it.
+
 ## Video Studio
 
 Offer `reviewMarkers` only when the Host advertises `timelineV2` and `markerReview`. Use the saved project ID and version. Send `acknowledgeMissingAudio: true` only after the operator reviews the video for gaps. Read the resulting project with `get` if the response is lost. Review runs locally and produces no export.

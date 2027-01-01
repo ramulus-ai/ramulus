@@ -1,6 +1,13 @@
 // Canonical model/API provider catalog shared across Host (Vault verify, AuthResolver, Engine)
 // and Workbench UI (ProviderLogo, AddCredentialWizard, AuthWizard, Onboarding, NewAgent/Conversation switchers).
 import type { HostCredentialKind } from "./accounts.ts";
+import { isLocalMagpieEndpoint } from "./magpie.ts";
+
+/** A runtime may wrap a model in its provider ID. Magpie's auto/ and group/ segments select a route. */
+export function hasModelIdSuffix(id: string, suffix: string, allowColon = true): boolean {
+  if (!suffix || !(id.endsWith(`/${suffix}`) || (allowColon && id.endsWith(`:${suffix}`)))) return false;
+  return !/(?:^|[/:])(?:auto|group)\//i.test(id.slice(0, -suffix.length));
+}
 
 export type ProviderProtocol = "openai" | "anthropic" | "gemini" | "native";
 export type ProviderCategory = "popular" | "china" | "global" | "gateway";
@@ -473,13 +480,14 @@ const SINGLE_PROTOCOL_BUILTINS = new Set([
 ]);
 
 /**
- * Check whether an executor (`rawExecId`, e.g. `codex`, `claude`, `ramulus`, `opencode`) can use a Vault
- * credential of the given `provider` & `kind`. Shared across AccountsPage, NewAgent, and Conversation switchers.
+ * Check whether an executor can use a Vault credential. Pass the saved base URL when available
+ * so local-only Magpie adapters can check the endpoint. Omitted URLs use the provider default.
  */
 export function isExecutorCompatibleWithProvider(
   execRawId: string,
   provider: string,
   kind: HostCredentialKind,
+  baseUrl?: string | null,
 ): boolean {
   if (kind !== "api_key" && kind !== "custom_gateway") return false;
   const exec = execRawId.trim().toLowerCase();
@@ -494,7 +502,10 @@ export function isExecutorCompatibleWithProvider(
   // Native-only token providers map 1:1 to their owning CLI.
   if (p === "github" || p === "copilot") return exec === "copilot";
   if (p === "factory") return exec === "factory-droid" && kind === "api_key";
-  if (exec === "factory-droid" || exec === "minimax-code") return p === "magpie" && kind === "custom_gateway";
+  if (p === "magpie" && ["kilo", "factory-droid", "minimax-code"].includes(exec)) {
+    return kind === "custom_gateway" && isLocalMagpieEndpoint(resolveProviderBaseUrl(p, baseUrl) ?? "");
+  }
+  if (exec === "factory-droid" || exec === "minimax-code") return false;
   if (p === "qoder") return exec === "qoder";
   if (p === "devin") return exec === "devin";
   if (p === "kiro") return exec === "kiro";

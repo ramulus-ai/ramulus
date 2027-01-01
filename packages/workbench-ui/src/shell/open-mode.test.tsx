@@ -76,6 +76,7 @@ function makeTestApi(initialWs = "ws-1", initialTabs: string[] = ["agent:a1"]) {
     plans: plansDest,
     spec: singleDest("spec"),
     library: singleDest("library"),
+    magpie: singleDest("magpie"),
   };
   const api = createShellApi({
     ui,

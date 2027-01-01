@@ -301,6 +301,7 @@ export interface ComposerProps {
   contextUsage?: Agent["lastContextUsage"];
   isolatedProfileName?: string | null;
   accountNotice?: ReactNode;
+  draftAuth?: import("@ramulus/core").AgentAuthOverride | null | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
   reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
@@ -3593,6 +3594,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             const modelNode = gates.models ? (
               <ModelChip
                 ref={modelChipRef}
+                agentId={p.agentId}
+                draftAuth={p.draftAuth}
                 effortShortcut={effortShortcut.hint}
                 loading={catalog.loading}
                 exec={exec as ExecutorInfo}

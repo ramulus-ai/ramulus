@@ -99,6 +99,7 @@ describe("atomic openTab, tab-info isolation, divider 50/50 reset, and stage-mot
       plans: singleDest("plans"),
       spec: singleDest("spec"),
       library: singleDest("library"),
+      magpie: singleDest("magpie"),
     };
     const api = createShellApi({
       ui,

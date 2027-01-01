@@ -214,6 +214,15 @@ import {
   type LoginReview,
   MAX_BUFFERED_DOWNLOAD_BYTES,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
+  MagpieCatalog,
+  MagpieCatalogRequest,
+  MagpieHandoffRequest,
+  MagpieHandoffResult,
+  MagpieObservation,
+  MagpieRoutes,
+  MagpieWebRequest,
+  MagpieWebResponse,
+  MagpieWebSession,
   type ManagementRequest,
   ManagementResult,
   type ManagementReview,
@@ -1092,6 +1101,14 @@ export interface VaultClient {
   verify(id: string, signal?: AbortSignal): Promise<CredentialVerifyResult>;
 }
 
+export interface MagpieClient {
+  models?(input: MagpieCatalogRequest, signal?: AbortSignal): Promise<MagpieCatalog>;
+  web?(signal?: AbortSignal): Promise<MagpieWebSession>;
+  request?(input: MagpieWebRequest, signal?: AbortSignal): Promise<MagpieWebResponse>;
+  status(signal?: AbortSignal): Promise<MagpieObservation>;
+  handoff?(surface: MagpieHandoffRequest["surface"], signal?: AbortSignal): Promise<MagpieHandoffResult>;
+}
+
 export interface AgentProfilesClient {
   references?(id: string, signal?: AbortSignal): Promise<AgentProfileReferences>;
   list(executor?: ExecutorId, signal?: AbortSignal): Promise<AgentProfile[]>;
@@ -1259,6 +1276,8 @@ export interface HostClient {
   readonly specs?: SpecsClient;
   readonly history?: HistoryClient;
   readonly companion?: CompanionClient;
+  /** Local to the selected Host. Paired admins can inspect status without launching a desktop app. */
+  readonly magpie?: MagpieClient;
   /** Machine-specific. Use directory.clientForHost(key), never the default Host of a merged directory. */
   maintenance?(command: HostMaintenanceCommand, signal?: AbortSignal): Promise<HostMaintenanceStatus>;
   deviceManagement?(input: ManagementRequest, signal?: AbortSignal): Promise<ManagementResult>;
@@ -6139,6 +6158,34 @@ export function createHostClient(options: HostClientOptions): HostClient {
       ...(options.getLanSocketOrigin ? { getLanSocketOrigin: options.getLanSocketOrigin } : {}),
     }),
     ...(adminAvailable && {
+      magpie: {
+        models: (input, signal) =>
+          json(MagpieCatalog, MagpieRoutes.models, {
+            ...operator(signal, "POST", MagpieCatalogRequest.parse(input)),
+            retry: false,
+            timeoutMs: 8_000,
+          }),
+        web: (signal) =>
+          json(MagpieWebSession, MagpieRoutes.web, {
+            ...operator(signal, "POST", {}),
+            retry: false,
+            timeoutMs: 45_000,
+          }),
+        request: (input, signal) =>
+          json(MagpieWebResponse, MagpieRoutes.request, {
+            ...operator(signal, "POST", MagpieWebRequest.parse(input)),
+            retry: false,
+            timeoutMs: 120_000,
+          }),
+        status: (signal) => json(MagpieObservation, MagpieRoutes.status, operator(signal)),
+        ...(!options.device && {
+          handoff: (surface, signal) =>
+            json(MagpieHandoffResult, MagpieRoutes.handoff, {
+              ...operator(signal, "POST", MagpieHandoffRequest.parse({ surface })),
+              retry: false,
+            }),
+        }),
+      },
       agentSoftware: {
         list: (signal) => json(z.array(AgentSoftwareStatus), AgentSoftwareRoutes.list, operator(signal)),
         checkAll: (signal) =>

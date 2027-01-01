@@ -12,6 +12,16 @@ Ramulus connects a user's devices (phones, tablets, desktops, self-hosted cloud 
 - **Unified multi-device UI/UX and Generative UI.** Desktop, Tablet, Mobile (iOS/Android), Web/H5/PWA (including the hosted zero-install PWA at `ramulus.app`), and CLI share one Host and Client SDK contract—delivering near-equal capabilities across viewports (approvals, file inspection, rich rendering, Git diffs, orchestration dispatch, and sandboxed inline GenUI cards). [Clients](../architecture/clients.md)
 - **Direct-first encrypted multi-Host connectivity.** Supports LAN, Tailscale, and self-hosted Noise E2EE Relay today for multi-Client × multi-Host operation, with optional managed Cloud connectivity and planned cloud scheduling layered strictly on top without locking local use.
 
+## Magpie across computers
+
+Open **Magpie** in the destination switcher or **More → Magpie** on a phone. Choose the computer in the top bar. Ramulus shows that Host’s installed Magpie Web interface. Local administrators and paired clients with full Host scope and admin access can use it. The interface keeps Magpie’s language and follows the Workbench appearance. Open **Connections** to check the gateway or Sync status without leaving the current page.
+
+If Magpie is already running, Ramulus connects automatically. You can also leave this page open and launch Magpie on the selected computer. Choose **Start in Ramulus** to start Magpie and its gateway on that Host. When this computer can launch the app, **Open desktop app** stays in the top bar after automatic connection. It opens the local Magpie client and keeps the embedded page in place. The temporary management page listens only on loopback. If Magpie is missing, follow the official download link on that computer. Ramulus checks again automatically, or you can choose **Check again**.
+
+- To keep separate installations in sync, open **Settings → Sync and backup** in Magpie on each machine and choose the same storage and passphrase. [Native Sync](https://usemagpie.ai/docs/sync)
+- To use models from one computer, enable sharing there and add **Remote Magpie** as a provider in the other Magpie installations. [Gateway sharing](https://usemagpie.ai/docs/remote)
+- To use a gateway directly, choose **Connections → Connect a gateway**, enter its address and gateway key, then open **Accounts and bindings** for that Host. Each Host keeps its own credentials. A gateway key grants model access only. Managing that installation requires access to its Ramulus Host. Kilo, Factory Droid and MiniMax Code require a local Magpie gateway for their dedicated integrations.
+
 ## Phases
 
 [Phase 1](phase-1.md) delivers native Agent integration, the shared multi-device Workbench (shell, responsive layouts, all destinations as tabs, and GenUI cards), recursive orchestration with graph visibility, automation surfaces, and multi-Host E2EE connectivity.

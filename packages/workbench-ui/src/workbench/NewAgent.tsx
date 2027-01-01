@@ -825,7 +825,8 @@ export function NewAgentDraft({
   const matchingPools = accountPools.filter((pool) => pool.executor === rawExec);
   const matchingProfiles = agentProfiles.filter((profile) => profile.executor === rawExec);
   const matchingCreds = vaultCredentials.filter(
-    (credential) => rawExec && isExecutorCompatibleWithProvider(rawExec, credential.provider, credential.kind),
+    (credential) =>
+      rawExec && isExecutorCompatibleWithProvider(rawExec, credential.provider, credential.kind, credential.baseUrl),
   );
   const selectedLabel = activeOverride
     ? choiceLabel(t, activeOverride.target, activeExec, matchingProfiles, matchingCreds, matchingPools)
@@ -867,7 +868,12 @@ export function NewAgentDraft({
           accountChoiceExecutor(priorExecutor, executorBindings, accountPools),
           agentProfiles.filter((profile) => profile.executor === authOverride.executor),
           vaultCredentials.filter((credential) =>
-            isExecutorCompatibleWithProvider(authOverride.executor, credential.provider, credential.kind),
+            isExecutorCompatibleWithProvider(
+              authOverride.executor,
+              credential.provider,
+              credential.kind,
+              credential.baseUrl,
+            ),
           ),
           accountPools.filter((pool) => pool.executor === authOverride.executor),
         )
@@ -1548,6 +1554,7 @@ export function NewAgentDraft({
     <Composer
       target={tabKey}
       accountProfile={accountProfile}
+      draftAuth={staleChoice ? null : activeOverride?.target}
       independentCredential={independentCredential}
       reviewCarriedCreate={async (receipt) => {
         if (!supportsCarry || (!isMobileHub && api.activeKey() !== tabKey)) return false;

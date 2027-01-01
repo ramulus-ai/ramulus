@@ -631,7 +631,12 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(document.querySelector(".mob-more-status-card .mob-host-card")).toBeTruthy();
       expect(document.querySelector(".mob-settings-card .mob-settings-copy small")?.textContent).toBeTruthy();
       expect(document.querySelectorAll(".mob-dest-deck .mob-plan-grid .mob-plan-tile").length).toBe(2);
-      expect(document.querySelectorAll(".mob-dest-deck .mob-dest-grid .mob-dest-tile").length).toBe(2);
+      expect(
+        Array.from(
+          document.querySelectorAll<HTMLElement>(".mob-dest-deck .mob-dest-grid .mob-dest-tile"),
+          (tile) => tile.dataset.dest,
+        ),
+      ).toEqual(["spec", "library", "magpie"]);
       expect(document.querySelectorAll(".mob-more .mob-pref-card").length).toBe(2);
       expect(document.querySelector(".mob-mode-seg")?.textContent).toContain("浅色");
       expect(document.querySelector(".mob-mode-seg")?.textContent).toContain("深色");
@@ -687,7 +692,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       const railDests = Array.from(document.querySelectorAll<HTMLElement>(".rail .rail-flow .ritem")).map(
         (el) => el.dataset.dest,
       );
-      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library"]);
+      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "magpie"]);
     } finally {
       setViewport(prevW, prevH);
       store.stop();

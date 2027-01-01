@@ -73,7 +73,15 @@ const fake = createFakeAdapter({ turns: [fakeText("t1", "hello")] });
 
 定时只读轮次使用 Oh My Pi 原生工具白名单（`read`、`grep`、`glob`、`ask`）及 `always-ask` 策略，生成报告后可直接结束，无须提交计划。这些轮次不加载 MCP 和扩展工具。交互式只读轮次保留原生规划模式。切换启动设置时，Host 会恢复同一原生会话。
 
-使用完整 CLI 包 `@kilocode/cli`、`droid` 和 `@minimax-ai/code`。可选的 `magpie_gateway` 方式有界读取本机模型目录，并按绑定在私有目录中生成原生配置。仅 Kilo 支持带密钥的网关。Factory Droid 仍需独立登录或提供 `FACTORY_API_KEY`。MiniMax Code 为每个绑定使用独立的 `MINIMAX_DATA_DIR`。MiniMax Code 只在内存中预留探测会话。CLI 要求认证目录由账号独占，因此已有 OAuth 凭据由原生 CLI 原地读取，临时档案不链接或复制该目录。所选模型能否调用由对应运行时决定。断开 Magpie 会恢复 CLI 默认配置，保留原生登录状态及保险库凭据。重新使用原有账号即可找回该档案的原生会话。
+使用完整 CLI 包 `@kilocode/cli`、`droid` 和 `@minimax-ai/code`。内置的 Kilo、Factory Droid 和 MiniMax Code 适配器只支持通过 Host 的回环接口连接 Magpie。`magpie_gateway` 方式在限定范围内读取本机模型目录，并按绑定在私有目录中生成原生配置。仅 Kilo 支持通过 `KILO_MAGPIE_TOKEN` 接收网关密钥。Factory Droid 仍需独立登录或提供 `FACTORY_API_KEY`。MiniMax Code 为每个绑定使用独立的 `MINIMAX_DATA_DIR`。MiniMax Code 只在内存中预留探测会话。CLI 要求认证目录由账号独占，因此已有 OAuth 凭据由原生 CLI 原地读取，临时档案不链接或复制该目录。
+
+通过 Magpie 启动或恢复 ACP 进程前，适配器会重新读取网关列表，再写入隔离配置。如果已运行的进程没有新选的路由且支持恢复会话，适配器会请求沿用原生会话重新启动。读取历史无需连接网关。
+
+对于这三种适配器，Host 会传入 `RAMULUS_MAGPIE_ACP_URL`、`RAMULUS_MAGPIE_ACP_BINDING` 和可选的 `RAMULUS_MAGPIE_API_KEY`。适配器在获取模型或写入配置前拒绝远程地址，并在启动 CLI 前移除这些变量。探测 Magpie 时使用的临时档案不包含网关密钥、Sync 口令、存储凭据或私有同步文件。
+
+所选模型能否调用由对应运行时决定。断开 Magpie 会恢复 CLI 默认配置，保留原生登录状态及保险库凭据。重新使用原有账号即可找回该档案的原生会话。
+
+对于远程 Magpie 凭据（`provider: "magpie"`、`kind: "custom_gateway"`），Host 验证网关时复用本机 Magpie 的模型目录解析器，限制响应大小，忽略包含密钥的模型 ID。没有可用模型时，凭据保持未验证状态。Host 的 `AuthResolver` 从 `SecretVault` 读取密钥，并按兼容执行器的要求设置启动环境变量。Codex、OpenCode 和 Pi 接收 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。Claude Code 接收去掉末尾 `/v1` 的 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`。
 
 ### Custom ACP Agent 与官方 ACP Registry
 

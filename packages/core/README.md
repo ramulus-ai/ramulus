@@ -315,6 +315,14 @@ Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-1
 
 [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
 
+## Magpie
+
+`MagpieCatalogRequest` identifies an existing gateway credential and revision. `MagpieCatalog` contains up to 512 literal route IDs and their reasoning levels. Provider aliases preserve complete `auto/` and `group/` routes.
+
+The Magpie contract defines the Host observation, native desktop launch and the embedded Web session and request envelopes. The gateway address in an observation is a loopback origin. A direct connection accepts a remote HTTP(S) origin with an optional `/v1` and keeps authentication separate. Account selectors and native adapters share the local Magpie endpoint and anonymous key checks. The status projection omits Sync secrets and storage locations. Web payloads belong to the native page and must be treated as sensitive.
+
+The Host and native adapters share `hasModelIdSuffix` for model aliases. Provider prefixes may wrap a routing group. Matching a catalog entry must preserve the complete `auto/…` or `group/…` route even when the same catalog contains a bare model with that name.
+
 ## Video Studio
 
 `capabilities.markerReview` enables the versioned operator request `reviewMarkers`. It accepts only a project ID, its saved version and an optional `acknowledgeMissingAudio: true`. `studioMarkerIssue` and `studioMarkerNeedsConfirmation` keep export preflight and the Host in agreement about pending checks and incomplete audio. Only the Host reads the microphone files.

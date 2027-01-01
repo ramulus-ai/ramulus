@@ -394,6 +394,12 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 用 `--fault=process --runs=100` 终止承载当前事件流的 Relay 进程。两个 Relay 分别运行在本地子进程中。夹具等到 SDK 应用新提交的变更后，才重新启动被终止的 Relay 供下一轮使用。分别记录进程退出、会话失效、接管、订阅成功与追平积压的时间。加上 `--fault=outage` 后，两条设备连接同时中断至少 1.2 秒。本地投影必须仍可用，仅恢复备用区后要能追上最新状态。这些试验都共用一台机器和一个 Host。
 
+## Magpie
+
+可选的 `magpie.models({ credentialId, revision }, signal)` 从当前 Host 读取有数量限制的模型列表。请求不携带网关密钥，也不会改动其他工作区共享的执行器数据。
+
+可选的 `HostClient.magpie` 接口只对应一台 Host。通过 `directory.clientForHost(key)` 获取所选来源的客户端。`status(signal)` 校验经脱敏的状态。Host 声明 `canEmbed` 后，用 `web(signal)` 打开原生页面，再用同一授权客户端的 `request(input, signal)` 转发页面请求。两者均不重试写操作。会话内容不得进入缓存、快照或日志。配对管理员可查看状态，设备客户端不提供 `handoff`，Agent 客户端不提供这组接口。操作员调用 `handoff("magpie" | "sync")` 后若未收到回执，客户端不会自动重试。再次操作前请在该 Host 上确认结果。
+
 ## 视频工作室
 
 仅在 Host 声明 `timelineV2` 和 `markerReview` 时提供 `reviewMarkers`。使用已保存的工程标识和版本。音轨有缺失时，只有操作者核对过画面后才能发送 `acknowledgeMissingAudio: true`。如果响应丢失，用 `get` 读取工程状态。复核在本机执行，不生成导出文件。

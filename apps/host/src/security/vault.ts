@@ -8,8 +8,10 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   AgentError,
+  fetchMagpieCatalog,
   isAnonymousMagpieKey,
   isLocalMagpieEndpoint,
+  readMagpieModelIds,
   registerSecretRedactor,
   verifyLocalMagpieModels,
 } from "@ramulus/agents";
@@ -21,7 +23,10 @@ import {
   type HostCredentialInput,
   type HostCredentialUpdate,
   type LibraryEntry,
+  type MagpieCatalog,
+  type MagpieCatalogRequest,
   type Project,
+  remoteMagpieBaseUrl,
   resolveProviderBaseUrl,
   resolveProviderProtocol,
   type VaultSecurityLevel,
@@ -465,6 +470,7 @@ export class SecretVault {
   #restore: { generation: string; damaged: string | null } | null = null;
   #working = false;
   #closed = false;
+  readonly #catalogReads = new Map<string, Promise<MagpieCatalog>>();
   readonly #probes = new Map<string, symbol>();
 
   constructor(dataDir: string, hostId: string, repo: Repo, env: NodeJS.ProcessEnv = process.env) {
@@ -496,6 +502,7 @@ export class SecretVault {
 
   #lock(state: "fault" | "recovery"): void {
     this.#state = state;
+    this.#catalogReads.clear();
     this.#probes.clear();
     this.#secrets = {};
     this.#cachedSecretValues = null;
@@ -1017,6 +1024,51 @@ export class SecretVault {
     return this.available && this.#probes.get(id) === probe;
   }
 
+  /** Share overlapping requests without changing credential verification, bindings or account revisions. */
+  async magpieModels({ credentialId: id, revision }: MagpieCatalogRequest): Promise<MagpieCatalog> {
+    this.#assertAvailable();
+    const cred = this.#repo.vaultCredential(id);
+    const stored = this.#secrets[id];
+    if (
+      !cred ||
+      !stored ||
+      cred.provider !== "magpie" ||
+      cred.kind !== "custom_gateway" ||
+      cred.verifyStatus === "invalid" ||
+      (cred.configRevision ?? null) !== revision ||
+      Object.keys(stored.headers ?? {}).length
+    )
+      throw new SecretVaultError(409, "vault_unavailable", "Magpie binding is unavailable");
+    const raw = resolveProviderBaseUrl("magpie", cred.baseUrl) ?? "";
+    const local = isLocalMagpieEndpoint(raw);
+    const base = local ? raw.replace(/\/+$/, "") : remoteMagpieBaseUrl(raw);
+    const secret = stored.secrets.apiKey ?? stored.secrets.token ?? stored.secrets.bearerToken;
+    const key = isAnonymousMagpieKey(secret) ? "" : (secret ?? "");
+    if (!base || (!local && !key))
+      throw new SecretVaultError(409, "vault_unavailable", "Magpie binding is unavailable");
+    const scope = JSON.stringify([id, revision]);
+    const pending = this.#catalogReads.get(scope);
+    if (pending) return pending;
+    const read = fetchMagpieCatalog(/\/v\d+$/i.test(base) ? base : `${base}/v1`, key).then((models) => {
+      const current = this.#repo.vaultCredential(id);
+      if (
+        !this.available ||
+        this.#catalogReads.get(scope) !== read ||
+        !current ||
+        current.verifyStatus === "invalid" ||
+        (current.configRevision ?? null) !== revision
+      )
+        throw new SecretVaultError(409, "vault_unavailable", "Magpie binding changed");
+      return models;
+    });
+    this.#catalogReads.set(scope, read);
+    try {
+      return await read;
+    } finally {
+      if (this.#catalogReads.get(scope) === read) this.#catalogReads.delete(scope);
+    }
+  }
+
   async verify(id: string, signal?: AbortSignal, probe = Symbol()): Promise<CredentialVerifyResult> {
     const cred = this.#repo.vaultCredential(id);
     if (!cred) throw new SecretVaultError(404, "not_found", "Credential not found");
@@ -1189,16 +1241,20 @@ export class SecretVault {
           "",
         );
         const url = /\/v\d+(?:alpha|beta)?$/i.test(base) ? `${base}/models` : `${base}/v1/models`;
+        const magpie = cred.provider === "magpie";
         const res = await fetch(url, {
+          ...(magpie ? { redirect: "error" } : {}),
           headers: { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...headers },
           signal: sig,
         });
         if (res.ok) {
-          const data = (await res.json()) as { data?: Array<{ id?: string }> };
-          const models = (data.data ?? [])
-            .map((m) => m.id ?? "")
-            .filter(Boolean)
-            .slice(0, 40);
+          const models = magpie
+            ? (await readMagpieModelIds(res, apiKey)).slice(0, 40)
+            : (((await res.json()) as { data?: Array<{ id?: string }> }).data
+                ?.map((m) => m.id ?? "")
+                .filter(Boolean)
+                .slice(0, 40) ?? []);
+          if (magpie && !models.length) throw new Error("No usable Magpie models");
           result = {
             ok: true,
             status: "ok",
@@ -1221,7 +1277,10 @@ export class SecretVault {
       result = {
         ok: false,
         status: "unverified",
-        message: "Credential verification could not reach the provider",
+        message:
+          cred.provider === "magpie"
+            ? "Unable to verify the Magpie gateway"
+            : "Credential verification could not reach the provider",
         models: [],
         checkedAt,
       };

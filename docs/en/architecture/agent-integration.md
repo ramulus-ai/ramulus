@@ -48,9 +48,21 @@ The Host refreshes the model catalog separately from per-model effort options. W
 
 ### Connecting a local Magpie catalog
 
+The Magpie destination embeds the selected Host's native Web UI for administration. Its temporary management session stays separate from Agent traffic to `/v1`. A Web login cookie is never an Agent credential. Use Magpie's own Sync and Remote Magpie settings to share configuration or gateways across machines.
+
 From Settings → Agents, choose Kilo, Factory Droid or MiniMax Code, then Magpie. The Host reads `/v1/models` from its loopback interface without following redirects. It generates native, binding-scoped configuration for `kilo acp`, `droid exec --output-format acp-daemon` or `mcode acp`. A successful model listing only confirms catalog access. Factory Droid also needs a Factory account, either via native login or an optional Factory API key. The Host keeps this key in the Vault and passes it only as `FACTORY_API_KEY`. Kilo can receive a separate gateway key through its child environment. For MiniMax and Droid, use a local gateway that needs no gateway key.
 
 Existing custom definitions with IDs `kilo`, `factory-droid` or `minimax-code` retain priority when upgrading. Remove the custom definition to return to the built-in adapter after reviewing the account and native session mapping. New custom definitions can opt into a private HOME and XDG paths. An ACP binary distribution without an upstream SHA-256 is unavailable. Other advertised channels remain independent.
+
+### Direct Remote Magpie credentials
+
+When selecting a Magpie routing group, keep its full `auto/…` or `group/…` ID. The Host and native adapters preserve those segments during model alias matching. A catalog may wrap the full route in a provider prefix.
+
+For a direct Magpie credential, the Codex and Claude Code model pickers use gateway IDs. The three local ACP integrations add their native provider prefixes. Open the picker after editing models in Magpie or after native Sync finishes. It refreshes automatically while visible. The receiving CLI still determines whether it can use each route. Other adapters, login profiles and account pools retain their native model discovery.
+
+Save a Remote Magpie endpoint and key as a Host credential with `provider: "magpie"` and `kind: "custom_gateway"`. For compatible executors, the Host’s `AuthResolver` reads the key from `SecretVault` and sets the launch environment. Codex, OpenCode and Pi receive `OPENAI_BASE_URL` and `OPENAI_API_KEY`. Goose also receives `OPENAI_HOST` and defaults to `GOOSE_PROVIDER=openai`. Claude Code receives `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` with the trailing `/v1` removed.
+
+The built-in Kilo, Factory Droid and MiniMax Code integrations require a loopback Magpie URL. The Workbench filters out remote Magpie credentials for these adapters. The Host checks the URL at sign-in, and the adapter checks it again before reading the catalog or creating a profile, including for existing bindings. Magpie manages its own Sync data. Magpie catalog discovery excludes gateway secrets, Sync passphrases, storage credentials and private Sync files.
 
 Permissions, questions, plans, compaction, attachments, native sessions and subagents use each Agent's native mechanism. [Native capabilities](native-capabilities.md)
 

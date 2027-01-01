@@ -41,6 +41,7 @@ import { companionDestination } from "./destinations/companion.tsx";
 import { computerDestination } from "./destinations/computer/index.tsx";
 import { historyDestination } from "./destinations/history.tsx";
 import { libraryDestination } from "./destinations/library.tsx";
+import { magpieDestination } from "./destinations/magpie.tsx";
 import { plansDestination } from "./destinations/plans.tsx";
 import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
@@ -185,6 +186,7 @@ const destinations = {
   plans: plansDestination,
   spec: specDestination,
   library: libraryDestination,
+  magpie: magpieDestination,
 } satisfies Record<DestId, DestDef>;
 
 function contrastTextForHex(hex: string): string {

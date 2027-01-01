@@ -2204,6 +2204,16 @@ rl.on("line", (line) => {
     ]);
   });
 
+  it("does not substitute an unrelated Pi model for a requested Magpie group", () => {
+    const catalog = [{ provider: "openai", id: "demo" }];
+    expect(resolvePiModelChoice("auto/demo", catalog)).toBeNull();
+    expect(resolvePiModelChoice("group/openai/demo", catalog)).toBeNull();
+    expect(resolvePiModelChoice("auto/demo", [...catalog, { provider: "magpie", id: "auto/demo" }])).toMatchObject({
+      provider: "magpie",
+      modelId: "auto/demo",
+    });
+  });
+
   it("resolves Magpie/bare/prefixed Pi models via cached get_available_models and clamps thinking levels cleanly", async () => {
     // 1. Unit checks for resolvePiModelChoice & piWireThinkingLevel
     const catalog = [

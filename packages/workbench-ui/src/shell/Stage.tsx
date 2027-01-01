@@ -1247,7 +1247,7 @@ export const Stage = memo(function Stage({
     const Single = dest.Single;
     return (
       <div className="grp">
-        <section className="pane single" data-focus="true">
+        <section className="pane single" data-focus="true" data-immersive={dest.immersive ? "true" : undefined}>
           <div className="pane-body">
             <TabVisibilityContext.Provider value={hidden}>
               <ErrorBoundary label={t("error.surface")} retry={t("common.retry")}>

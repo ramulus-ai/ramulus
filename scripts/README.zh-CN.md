@@ -74,9 +74,9 @@
 
 同一命令还会离线运行 `integration-icons.ts`，检查两套文件类型图标、每份 Agent 和供应商 SVG 的 SHA-256（换行符统一为 LF）、[来源清单](integration-icons.tsv)与[署名](../THIRD_PARTY_NOTICES.md#file-icons-and-integration-artwork)。如需复核上游图形，可运行 `node scripts/integration-icons.ts <目录>`。在该目录中，将解压自 `material-icon-theme@5.41.0`、`@lobehub/icons-static-svg@1.107.0` 和 `@lobehub/icons-static-svg@1.80.0` 的 `icons/` 目录依次命名为 `material/`、`lobe/` 和 `lobe-qwen/`，将[指定版本的 ACP Registry 源码](https://github.com/agentclientprotocol/registry/tree/04610330fb6ad51d21f1ada2366ba0ef7bc9f9c7)放入 `acp/`。
 
-另将[指定版本的 Paseo 源码](https://github.com/getpaseo/paseo/tree/06cd31178e1c36ac8ec71663a2bbc9d765df5a86)放入 `paseo/`，将 [Pi 浅色背景原图](https://pi.dev/logo-on-light.svg)保存到 `pi/logo-on-light.svg`。只需准备清单列出的文件。Pi 的网址不含版本号，脚本会核对固定的 SHA-256，再将原图网格映射至本地 24 单位画布，比对三条路径和颜色（`rescaled`）。
+另将[指定版本的 Paseo 源码](https://github.com/getpaseo/paseo/tree/06cd31178e1c36ac8ec71663a2bbc9d765df5a86)放入 `paseo/`，将 [Pi 浅色背景原图](https://pi.dev/logo-on-light.svg)保存到 `pi/logo-on-light.svg`。将 [Magpie 喜鹊原图](https://github.com/yetone/magpie/blob/df03aeb35157271e6fb4e6d1087c91763a5a013e/site/public/img/magpie.svg)保存到 `magpie/site/public/img/magpie.svg`。只需准备清单列出的文件。Pi 的网址不含版本号，脚本会核对固定的 SHA-256，再将原图网格映射至本地 24 单位画布，比对三条路径和颜色（`rescaled`）。
 
-其余比对类型包括规范化后标记一致（`svg`）、路径一致（`paths`）、使用部分上游路径（`subset`）和证据不足（`unverified`）。10 个来源待查的工作台供应商图标在主分支首个提交中就已存在。按图形顺序比对 SVG 坐标，未在 Simple Icons 16.40.0、Lobe Icons 1.50.0、1.80.0、1.100.0、1.107.0 及上述 ACP Registry 版本中找到完全匹配项。这无法证明作者身份。工作台中的 Groq 和 OpenRouter 图标也与设计目录中的同名文件不同。取得原始素材或作者的创作说明后再更新清单。另行核对[品牌使用授权](../docs/zh-CN/engineering/publication.md#公开源码)。
+其余比对类型包括规范化后标记一致（`svg`）、路径一致（`paths`）、使用部分上游路径（`subset`）和证据不足（`unverified`）。9 个来源待查的工作台供应商图标在主分支首个提交中就已存在。按图形顺序比对 SVG 坐标，未在 Simple Icons 16.40.0、Lobe Icons 1.50.0、1.80.0、1.100.0、1.107.0 及上述 ACP Registry 版本中找到完全匹配项。这无法证明作者身份。工作台中的 Groq 和 OpenRouter 图标也与设计目录中的同名文件不同。取得原始素材或作者的创作说明后再更新清单。另行核对[品牌使用授权](../docs/zh-CN/engineering/publication.md#公开源码)。
 
 `dev.ts`（`pnpm dev:all`）联动启动两级热重载 Host 与 Desktop（加 `--web` 同时启动 Web/H5），支持可选的 `--defer-busy` 与 `--takeover` 参数。
 

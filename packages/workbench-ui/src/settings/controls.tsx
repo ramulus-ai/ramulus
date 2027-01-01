@@ -91,12 +91,11 @@ export function HostPicker({
   const api = useShell();
   const t = useT();
   if (!sources || sources.length === 0) return null;
-  if (hideWhenSingle && sources.length <= 1) return null;
-  const active = sources.find((s) => s.key === value) ?? sources[0];
-  if (!active) return null;
-  const isLocal = Boolean(active.local);
-  const isOnline = active.enabled && active.connection === "live";
-  const label = hostSourceLabel(active, t("host.localService"));
+  const active = sources.find((s) => s.key === value);
+  if (active && hideWhenSingle && sources.length <= 1) return null;
+  const isLocal = Boolean(active?.local);
+  const isOnline = active?.enabled && active.connection === "live";
+  const label = active ? hostSourceLabel(active, t("host.localService")) : t("host.disconnected");
 
   return (
     <button
@@ -112,7 +111,7 @@ export function HostPicker({
             label: hostSourceLabel(src, t("host.localService")),
             sub: src.enabled ? t(`conn.${src.connection}`) : t("host.disconnected"),
             icon: src.local ? "monitor" : "server",
-            checked: src.key === active.key,
+            checked: src.key === active?.key,
             run: () => onChange(src.key),
           })),
           { align: "end" },
