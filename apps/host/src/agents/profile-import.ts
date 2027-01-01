@@ -1082,6 +1082,7 @@ export class ProfileImportService {
   readonly #profiles: ProfileService;
   readonly #vault: SecretVault;
   readonly #discovery: ProfileDiscoveryService;
+  #resumeAtSource: string | undefined;
   readonly #getBaseEnv: () => NodeJS.ProcessEnv;
   readonly #readAgyKeychainSecret: (env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<string | null>;
 
@@ -1495,37 +1496,41 @@ export class ProfileImportService {
   /** Serial, bounded admission keeps native probes out of the interactive startup path. */
   async addLocalAccounts(signal: AbortSignal, timeoutMs = 8_000): Promise<number> {
     const { found } = await this.#discovery.scan(signal);
-    const pending = new Map<string, string>();
-    let added = 0;
+    // Prefer new sign-ins, but resume a time-limited pass at the first unchecked
+    // source. Otherwise the same slow probes can consume every maintenance window.
+    const queue = found.filter(({ candidate }) => !candidate.alreadyManagedProfileId);
+    const pending = new Set<string>();
     for (const entry of found) {
-      if (signal.aborted) break;
-      const { alreadyManagedProfileId: id, executor } = entry.candidate;
-      if (id) {
-        if (
-          entry.candidate.hasRefreshToken &&
-          this.#profiles.canVerifyImport(executor) &&
-          this.#repo.needsInitialProfileCheck(id, entry.candidate.id)
-        )
-          pending.set(id, entry.candidate.id);
-        continue;
+      const { alreadyManagedProfileId: id, executor, hasRefreshToken } = entry.candidate;
+      if (!id || !hasRefreshToken || pending.has(id) || !this.#profiles.canVerifyImport(executor)) continue;
+      if (this.#repo.needsInitialProfileCheck(id, entry.candidate.id)) {
+        pending.add(id);
+        queue.push(entry);
       }
-      const input = automaticProfileImport(entry.candidate);
-      if (!input || !this.#profiles.canVerifyImport(entry.candidate.executor)) continue;
+    }
+    const resume = queue.findIndex(({ candidate }) => candidate.id === this.#resumeAtSource);
+    if (resume > 0) queue.push(...queue.splice(0, resume));
+    this.#resumeAtSource = undefined;
+    let added = 0;
+    for (const entry of queue) {
+      if (signal.aborted) {
+        this.#resumeAtSource = entry.candidate.id;
+        break;
+      }
+      const { alreadyManagedProfileId: id, executor } = entry.candidate;
       try {
+        if (id) {
+          if (this.#repo.needsInitialProfileCheck(id, entry.candidate.id))
+            await this.#profiles.probe(id, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
+          continue;
+        }
+        const input = automaticProfileImport(entry.candidate);
+        if (!input || !this.#profiles.canVerifyImport(executor)) continue;
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
         await this.#importDiscovered(input, deadline, entry);
         added++;
       } catch {
         // A missing file, duplicate, revoked login or unavailable CLI is local to this source.
-      }
-    }
-    for (const [id, source] of pending) {
-      if (signal.aborted) break;
-      if (!this.#repo.needsInitialProfileCheck(id, source)) continue;
-      try {
-        await this.#profiles.probe(id, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
-      } catch {
-        // A later maintenance pass can check the unchanged login again.
       }
     }
     return added;
@@ -1814,7 +1819,7 @@ export class ProfileImportService {
           name: opts.name.slice(0, 80),
           cloneBaseConfig: opts.cloneBaseConfig,
         },
-        { stage: true },
+        { stage: true, signal: opts.signal },
       ));
     const lease = this.#profiles.acquireLogin(profile.executor, profile);
     const id = newId("import");

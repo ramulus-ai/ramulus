@@ -55,6 +55,7 @@ import { formatPromptText } from "./internal/mentions.ts";
 import { clampCanonicalEffort, effortAdjustment, nativeFastSupport } from "./internal/model-match.ts";
 import { isLoopbackUrl, isMeaningfulGatewaySecret } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
+import { PI_ENV_PROVIDER_MAP } from "./internal/pi-auth-env.ts";
 import { formatPiGoalCommand, isPiGoalCommand, PiGoalBranch } from "./internal/pi-goal.ts";
 import { PiLivePlan, piLiveExtension } from "./internal/pi-live.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
@@ -344,38 +345,6 @@ const PI_BUSY_PROMPT_RETRY_DELAYS_MS = [0, 100, 250, 500] as const;
 const PI_BUSY_PROMPT_IDLE_POLL_DELAYS_MS = [150, 300, 500, 750, 1_000] as const;
 
 const PI_AUTH_CHECK_CONCURRENCY = 3;
-
-const PI_ENV_PROVIDER_MAP: ReadonlyArray<readonly [string, string]> = [
-  ["ANTHROPIC_API_KEY", "anthropic"],
-  ["ANTHROPIC_AUTH_TOKEN", "anthropic"],
-  ["ANTHROPIC_OAUTH_TOKEN", "anthropic"],
-  ["OPENAI_API_KEY", "openai"],
-  ["GEMINI_API_KEY", "google"],
-  ["GOOGLE_API_KEY", "google"],
-  ["OPENROUTER_API_KEY", "openrouter"],
-  ["AI_GATEWAY_API_KEY", "vercel-ai-gateway"],
-  ["XAI_API_KEY", "xai"],
-  ["GROQ_API_KEY", "groq"],
-  ["MISTRAL_API_KEY", "mistral"],
-  ["DEEPSEEK_API_KEY", "deepseek"],
-  ["CEREBRAS_API_KEY", "cerebras"],
-  ["MINIMAX_API_KEY", "minimax"],
-  ["KIMI_API_KEY", "kimi-coding"],
-  ["ZAI_API_KEY", "zai"],
-  ["ZAI_CODING_CN_API_KEY", "zai-coding-cn"],
-  ["CLOUDFLARE_API_KEY", "cloudflare-workers-ai"],
-  ["CLOUDFLARE_API_KEY", "cloudflare-ai-gateway"],
-  ["HF_TOKEN", "huggingface"],
-  ["GITHUB_TOKEN", "github-copilot"],
-  ["GH_TOKEN", "github-copilot"],
-  ["COPILOT_GITHUB_TOKEN", "github-copilot"],
-  ["AZURE_OPENAI_API_KEY", "azure-openai-responses"],
-  ["AWS_ACCESS_KEY_ID", "amazon-bedrock"],
-  ["AWS_BEARER_TOKEN_BEDROCK", "amazon-bedrock"],
-  ["AWS_PROFILE", "amazon-bedrock"],
-  ["GOOGLE_CLOUD_PROJECT", "google-vertex"],
-  ["GOOGLE_APPLICATION_CREDENTIALS", "google-vertex"],
-];
 
 function hasPiConfiguredApiKey(raw: string, env: NodeJS.ProcessEnv): boolean {
   const trimmed = raw

@@ -9,6 +9,27 @@ import {
   type ManagedNpmExecutor,
   sortByExecutorOrder,
 } from "@ramulus/core";
+import { PI_ENV_PROVIDER_MAP } from "./internal/pi-auth-env.ts";
+
+const BEDROCK_ENV = [
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_PROFILE",
+  "AWS_BEARER_TOKEN_BEDROCK",
+];
+
+const MULTI_PROVIDER_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+];
 
 export interface ProfileIsolationSpec {
   /** Whether Ramulus can cleanly isolate auth & session state in a separate directory. */
@@ -71,7 +92,7 @@ export interface NativeInstallerSpec {
 export interface NativeEnvDetectionSpec {
   /** Tilde-prefixed config files to inspect for existence (never read secret values out). */
   configFiles: Array<{ relPath: string; label: string }>;
-  /** Env vars indicating API key auth is already configured in the user's shell. */
+  /** Shell credentials and login selectors that must not override a chosen account. */
   apiKeyEnvVars: string[];
   /** Env vars indicating a custom gateway / base URL (e.g. Magpie, proxy, Ollama). */
   gatewayEnvVars: string[];
@@ -227,7 +248,7 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
         { relPath: ".config/opencode/opencode.json", label: "OpenCode Config" },
         { relPath: ".local/share/opencode/auth.json", label: "OpenCode Auth Store" },
       ],
-      apiKeyEnvVars: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"],
+      apiKeyEnvVars: [...MULTI_PROVIDER_KEYS, ...BEDROCK_ENV, "GOOGLE_GENERATIVE_AI_API_KEY", "AZURE_OPENAI_API_KEY"],
       gatewayEnvVars: ["OPENCODE_SERVER_URL", "OPENAI_BASE_URL"],
       cloudAuthEnvVars: [{ envVar: "AWS_PROFILE", label: "AWS Bedrock" }],
       skillsDirRelPath: ".config/opencode/skills",
@@ -306,7 +327,7 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
         { relPath: ".pi/agent/settings.json", label: "Pi Settings" },
         { relPath: ".pi/agent/auth.json", label: "Pi Provider Credentials" },
       ],
-      apiKeyEnvVars: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+      apiKeyEnvVars: [...new Set([...PI_ENV_PROVIDER_MAP.map(([key]) => key), ...BEDROCK_ENV])],
       gatewayEnvVars: ["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"],
       cloudAuthEnvVars: [],
       skillsDirRelPath: ".pi/agent/skills",
@@ -387,7 +408,7 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
     },
     nativeEnv: {
       configFiles: [{ relPath: ".cline/data/globalState.json", label: "Cline Global State" }],
-      apiKeyEnvVars: ["CLINE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+      apiKeyEnvVars: ["CLINE_API_KEY", ...MULTI_PROVIDER_KEYS, "TOGETHER_API_KEY", ...BEDROCK_ENV, "OLLAMA_HOST"],
       gatewayEnvVars: ["OPENAI_BASE_URL"],
       cloudAuthEnvVars: [],
     },
@@ -509,7 +530,15 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
     },
     nativeEnv: {
       configFiles: [{ relPath: ".config/goose/config.yaml", label: "Goose Config" }],
-      apiKeyEnvVars: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"],
+      apiKeyEnvVars: [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        ...BEDROCK_ENV,
+        "GOOSE_PROVIDER",
+      ],
       gatewayEnvVars: ["OPENAI_HOST", "OPENAI_BASE_URL"],
       cloudAuthEnvVars: [{ envVar: "AWS_PROFILE", label: "AWS Bedrock" }],
     },
@@ -550,7 +579,15 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
         { relPath: ".omp/agent/models.yml", label: "Oh My Pi Model Providers" },
         { relPath: ".omp/agent/auth.json", label: "Oh My Pi Auth Store" },
       ],
-      apiKeyEnvVars: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+      apiKeyEnvVars: [
+        ...MULTI_PROVIDER_KEYS,
+        "CEREBRAS_API_KEY",
+        "TOGETHER_API_KEY",
+        "ZHIPU_API_KEY",
+        "MOONSHOT_API_KEY",
+        "MINIMAX_API_KEY",
+        "DASHSCOPE_API_KEY",
+      ],
       gatewayEnvVars: ["OPENAI_BASE_URL"],
       cloudAuthEnvVars: [],
     },
@@ -805,7 +842,7 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
         { relPath: ".codebuddy/settings.json", label: "CodeBuddy Settings" },
         { relPath: ".codebuddy/models.json", label: "CodeBuddy Models" },
       ],
-      apiKeyEnvVars: ["CODEBUDDY_API_KEY"],
+      apiKeyEnvVars: ["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"],
       gatewayEnvVars: ["CODEBUDDY_INTERNET_ENVIRONMENT"],
       cloudAuthEnvVars: [],
       mcpConfigRelPath: ".codebuddy/mcp.json",
@@ -951,8 +988,10 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
       supported: true,
       envVar: "HERMES_HOME",
       defaultHomeRelPaths: [".hermes"],
-      cloneInclude: ["config.yaml", "AGENTS.md", "skills", "MEMORY.md", "USER.md"],
+      cloneInclude: ["config.yaml", "AGENTS.md", "skills"],
       cloneExclude: [
+        "MEMORY.md",
+        "USER.md",
         ".env",
         "auth.json",
         "portal_auth.json",
@@ -971,7 +1010,16 @@ const RAW_AGENT_MANIFESTS: readonly AgentManifestEntry[] = [
         { relPath: ".hermes/config.yaml", label: "Hermes Config" },
         { relPath: ".hermes/.env", label: "Hermes Secrets (.env)" },
       ],
-      apiKeyEnvVars: ["OPENROUTER_API_KEY", "NOUS_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+      apiKeyEnvVars: [
+        ...MULTI_PROVIDER_KEYS,
+        ...BEDROCK_ENV,
+        "OLLAMA_HOST",
+        "NOUS_API_KEY",
+        "TOGETHER_API_KEY",
+        "MOONSHOT_API_KEY",
+        "ZHIPU_API_KEY",
+        "DASHSCOPE_API_KEY",
+      ],
       gatewayEnvVars: ["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"],
       cloudAuthEnvVars: [],
       skillsDirRelPath: ".hermes/skills",

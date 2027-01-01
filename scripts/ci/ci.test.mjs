@@ -191,6 +191,7 @@ test("account contracts, adapters and Host login changes select both native runn
     "apps/host/src/agents/profile-discovery.ts",
     "apps/host/src/agents/profile-import.ts",
     "apps/host/src/agents/profile-launch.test.ts",
+    "apps/host/src/agent-auth-vault-profiles.test.ts",
     "apps/host/src/profile-discovery-import.test.ts",
     "apps/host/src/conversation-page-worker.ts",
     "apps/host/src/conversation-page.test.ts",
@@ -206,6 +207,9 @@ test("account contracts, adapters and Host login changes select both native runn
     "packages/agents/src/cli-sessions.test.ts",
     "packages/agents/src/auth-methods.test.ts",
     "packages/agents/src/internal/acp-discovery.ts",
+    "packages/agents/src/internal/pi-auth-env.ts",
+    "packages/agents/src/internal/profile-config.ts",
+    "apps/host/src/agents/profile-config.ts",
     "packages/agents/src/claude.ts",
     "packages/agents/src/codex.ts",
     "packages/agents/src/pi.ts",
@@ -933,6 +937,9 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
       assert.ok(command?.includes("pnpm --filter @ramulus/agents test"), `${os} missing ${suite}`);
       assert.doesNotMatch(command, /\s(?:-t|--testNamePattern)(?:[=\s]|$)/, `${os} filters ${suite}`);
     }
+    const login = job.split("\n").find((line) => line.includes("src/agent-auth-vault-profiles.test.ts"));
+    assert.ok(login?.includes("pnpm --filter @ramulus/host test"), os);
+    assert.doesNotMatch(login, /\s(?:-t|--testNamePattern)(?:[=\s]|$)/, os);
     const accounts = job.split("\n").find((line) => line.includes("src/agents/profile-launch.test.ts"));
     assert.ok(accounts?.includes("pnpm --filter @ramulus/host test"), os);
     for (const file of [
@@ -947,7 +954,6 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
       assert.ok(accounts.includes(`src/${file}.test.ts`), `${os} missing ${file}`);
     assert.doesNotMatch(accounts, / -(?:t |-testNamePattern)/);
   }
-  assert.match(platform, /agent-auth-vault-profiles\.test\.ts .*runs real node-pty/);
   assert.match(platform, /macos-runner:\s+if: inputs\.macos/);
   assert.match(platform, /pnpm install --frozen-lockfile --ignore-scripts/);
   assert.match(platform, /node scripts\/ci\/smoke-platform\.mjs/);

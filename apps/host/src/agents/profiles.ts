@@ -3,18 +3,12 @@
 // - External mode: mounts an existing user directory (deletion NEVER touches files on disk).
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-import { cp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import {
-  agyHome,
-  binaryOverrideVar,
-  getAgentManifest,
-  parseAgyDirArgs,
-  stripJsonProviderSecrets,
-  stripYamlInlineApiKeys,
-} from "@ramulus/agents";
+import { agyHome, binaryOverrideVar, getAgentManifest, parseAgyDirArgs } from "@ramulus/agents";
+import { normalizeWindowsEnv } from "@ramulus/agents/launch";
 import {
   type AccountSummary,
   type AgentProfile,
@@ -34,6 +28,7 @@ import type { SecretVault } from "../security/vault.ts";
 import type { Repo } from "../storage/repo.ts";
 import { CachedFetcher } from "../util/cached-fetcher.ts";
 import { newId } from "../util/ids.ts";
+import { copyProfilePreferences } from "./profile-config.ts";
 
 export const PROFILE_OAUTH_VAULT_NAMESPACE = "profile_oauth";
 
@@ -103,7 +98,12 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
     throw new ProfileError(409, "import_recovery", "Recover the interrupted account import first");
   }
   const manifest = getAgentManifest(profile.executor);
-  const env: Record<string, string> = { ...profile.envOverrides };
+  const env: Record<string, string> = {};
+  const overrides =
+    process.platform === "win32" ? normalizeWindowsEnv(profile.envOverrides ?? {}) : (profile.envOverrides ?? {});
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value !== undefined) env[key] = value;
+  }
   const extraArgs: string[] = [];
   // The same overlay is used for sign-in, probes, quota reads and turns. A
   // shared shell key must not win over a selected profile's native store.
@@ -171,28 +171,14 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
   if (profile.executor === "claude") {
     env.CLAUDE_CODE_OAUTH_TOKEN ??= "";
     env.ANTHROPIC_CUSTOM_HEADERS ??= "";
+  }
+  if (profile.executor === "claude" || profile.executor === "grok" || profile.executor === "gemini") {
     for (const flag of manifest?.nativeEnv.cloudAuthEnvVars ?? []) env[flag.envVar] ??= "";
   }
-  if (profile.executor === "gemini") {
-    env.GOOGLE_GENAI_USE_VERTEXAI ??= "";
-    env.GOOGLE_APPLICATION_CREDENTIALS ??= "";
-  }
+  if (profile.executor === "gemini") env.GOOGLE_APPLICATION_CREDENTIALS ??= "";
   if (profile.executor === "opencode") {
     env.OPENCODE_CONFIG_DIR = join(profile.directory, "config", "opencode");
-    for (const key of [
-      "OPENCODE_CONFIG",
-      "OPENCODE_CONFIG_CONTENT",
-      "OPENCODE_AUTH_CONTENT",
-      "GOOGLE_API_KEY",
-      "GEMINI_API_KEY",
-      "GOOGLE_GENERATIVE_AI_API_KEY",
-      "XAI_API_KEY",
-      "GROQ_API_KEY",
-      "MISTRAL_API_KEY",
-      "AZURE_OPENAI_API_KEY",
-      "AWS_PROFILE",
-      "AWS_ACCESS_KEY_ID",
-    ]) {
+    for (const key of ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT"]) {
       env[key] ??= "";
     }
   }
@@ -371,7 +357,7 @@ export class ProfileService {
 
   async create(
     input: AgentProfileCreateInput,
-    opts: { emit?: boolean; stage?: boolean; pending?: boolean } = {},
+    opts: { emit?: boolean; stage?: boolean; pending?: boolean; signal?: AbortSignal | undefined } = {},
   ): Promise<AgentProfile> {
     const active = this.#executors.info(input.executor)?.manifest;
     const custom = active?.tier === "custom";
@@ -428,7 +414,9 @@ export class ProfileService {
         ]);
       }
       if (manifest && input.cloneBaseConfig !== false) {
-        clonedFromDefault = await this.#cloneBaseConfig(manifest.id, directory);
+        const env = this.#getBaseEnv();
+        const home = manifest.id === "agy" ? agyHome(env) : env.HOME || env.USERPROFILE || homedir();
+        clonedFromDefault = await copyProfilePreferences(manifest, home, directory, opts.signal).catch(() => false);
       }
     }
 
@@ -449,94 +437,6 @@ export class ProfileService {
     };
     if (!opts.stage) this.#repo.write(() => this.#repo.saveAgentProfile(profile, opts));
     return profile;
-  }
-
-  async #cloneBaseConfig(executor: AgentProfile["executor"], targetRoot: string): Promise<boolean> {
-    const manifest = getAgentManifest(executor);
-    if (!manifest) return false;
-    const baseEnv = this.#getBaseEnv();
-    const home = executor === "agy" ? agyHome(baseEnv) : baseEnv.HOME || baseEnv.USERPROFILE || homedir();
-    const excludeSet = new Set(manifest.profile.cloneExclude.map((x) => x.replaceAll("\\", "/").toLowerCase()));
-
-    let sourceDir: string | null = null;
-    for (const rel of manifest.profile.defaultHomeRelPaths) {
-      const candidate = join(home, ...rel.split("/"));
-      try {
-        if ((await stat(candidate)).isDirectory()) {
-          sourceDir = candidate;
-          break;
-        }
-      } catch {
-        // try next
-      }
-    }
-    if (!sourceDir) return false;
-
-    const destBase = manifest.profile.configSubpath
-      ? join(targetRoot, ...manifest.profile.configSubpath.split("/"))
-      : targetRoot;
-    await mkdir(destBase, { recursive: true, mode: 0o700 });
-
-    let copiedAny = false;
-    for (const item of manifest.profile.cloneInclude) {
-      const normalized = item.replaceAll("\\", "/").toLowerCase();
-      if (excludeSet.has(normalized)) continue;
-      const itemParts = item.split("/");
-      const src = join(sourceDir, ...itemParts);
-      const dst = join(destBase, ...itemParts);
-      try {
-        if (executor === "claude" && normalized === "settings.json") {
-          // Claude also loads environment overrides and API key helpers from disk.
-          // Never copy a shared sign-in or gateway into a newly created login.
-          const settings = JSON.parse((await readFile(src, "utf8")).trimStart());
-          if (!settings || typeof settings !== "object" || Array.isArray(settings)) continue;
-          delete settings.env;
-          delete settings.apiKeyHelper;
-          await writeFile(dst, JSON.stringify(settings, null, 2), { mode: 0o600 });
-          copiedAny = true;
-          continue;
-        }
-        if (executor === "agy" && normalized === "settings.json") {
-          // A cloned Gemini API key mode prevents a new Google account from signing in.
-          const settings = JSON.parse(stripJsonProviderSecrets(await readFile(src, "utf8")));
-          if (!settings || typeof settings !== "object" || Array.isArray(settings)) continue;
-          delete settings.modelProvider;
-          delete settings.apiKey;
-          delete settings.token;
-          await writeFile(dst, JSON.stringify(settings, null, 2), { mode: 0o600 });
-          copiedAny = true;
-          continue;
-        }
-        await stat(src);
-        await cp(src, dst, {
-          recursive: true,
-          force: true,
-          filter: (p) => {
-            const rel = relative(sourceDir, p).replaceAll("\\", "/").toLowerCase();
-            if (!rel) return true;
-            const segments = rel.split("/");
-            let prefix = "";
-            for (const seg of segments) {
-              if (excludeSet.has(seg)) return false;
-              prefix = prefix ? `${prefix}/${seg}` : seg;
-              if (excludeSet.has(prefix)) return false;
-            }
-            return true;
-          },
-        });
-        if (normalized === "models.yml" || normalized === "models.yaml") {
-          const raw = await readFile(dst, "utf8").catch(() => null);
-          if (raw) await writeFile(dst, stripYamlInlineApiKeys(raw), "utf8");
-        } else if (normalized === "models.json") {
-          const raw = await readFile(dst, "utf8").catch(() => null);
-          if (raw) await writeFile(dst, stripJsonProviderSecrets(raw), "utf8");
-        }
-        copiedAny = true;
-      } catch {
-        // optional config item absent — skip silently
-      }
-    }
-    return copiedAny;
   }
 
   update(id: string, patch: AgentProfileUpdateInput): AgentProfile {

@@ -292,6 +292,35 @@ describe("Local account discovery and credential import", () => {
     expect(host.repo.accountPools()).toEqual([]);
   });
 
+  it("gives each pending login a turn even when every maintenance pass ends during its first retry", async () => {
+    const { host, home, adapters } = await startMultiAccountFixture();
+    for (const name of ["first", "second", "third"]) {
+      const dir = join(home, `.codex-${name}`);
+      mkdirSync(dir);
+      writeFileSync(join(dir, "auth.json"), JSON.stringify({ tokens: { refresh_token: `synthetic_${name}` } }));
+    }
+    const probe = vi.spyOn(adapters[0]!.auth!, "probeProfile").mockResolvedValue({ state: "unknown", account: null });
+    expect(await host.profileImport.addLocalAccounts(new AbortController().signal)).toBe(3);
+    const expected = host.profiles
+      .list()
+      .map((p) => p.directory)
+      .sort();
+    probe.mockClear();
+    for (let pass = 0; pass < 3; pass++) {
+      const stop = new AbortController();
+      probe.mockImplementationOnce(async () => {
+        stop.abort();
+        return { state: "unknown", account: null };
+      });
+      expect(await host.profileImport.addLocalAccounts(stop.signal)).toBe(0);
+    }
+    expect(probe.mock.calls.map(([env]) => env.CODEX_HOME).sort()).toEqual(expected);
+    expect(host.repo.executorBindings()).toEqual([]);
+    probe.mockRestore();
+    expect(await host.profileImport.addLocalAccounts(new AbortController().signal)).toBe(0);
+    expect(host.profiles.list().every((p) => !p.loginUnconfirmed)).toBe(true);
+  });
+
   it("sends with the default login while discovery hangs and cancels without Keychain access", async () => {
     const { host, home, client, adapters, env } = await startMultiAccountFixture();
     const keychain = vi.fn(async () => true);

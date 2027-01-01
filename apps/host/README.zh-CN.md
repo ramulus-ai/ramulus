@@ -777,6 +777,10 @@ Host 在投影额度时记录 `x-ramulus-seq`，适用于额度列表和含额�
 
 针对同一隔离账号配置档的并发探测会共享同一次原生探测；Host 在保存账号摘要前会复核该配置档依然存在且与被探测配置一致。
 
+后台检查中断后，运行中的主机下次会从尚未检查的来源继续，重试前会重新核实条件。某个账号检查失败时，其他账号和当前对话仍可继续使用。
+
+创建账号并沿用偏好时，主机会跳过链接、私有登录存储和无法解析的配置。写入新文件前会移除 JSON、JSONC、YAML 和 TOML 中已知的登录字段。每个文件最多 1 MiB，共计最多 16 MiB、2,048 个条目、16 层路径。指令和技能脚本属于用户内容，主机无法识别任意文本或代码中的所有秘密信息。
+
 隔离账号登录结束后，Host 会让旧检测失效，重新检查选定档案。检测失败或结果不确定时，不会确认登录成功。默认 CLI 账号未登录时，已验证且可用的隔离账号仍可发起对话。指定档案缺失或与 Agent 不匹配时，Host 会停止派发，避免使用其他账号。
 
 Agent 软件管理（`GET/POST /api/agent-software*`）、自定义 ACP 注册（`GET/POST /api/custom-agents`、`PUT/DELETE /api/custom-agents/:id`、`POST /api/custom-agents/test`）以及官方 ACP Registry 浏览与安装（`GET /api/acp-registry`、`POST /api/acp-registry/install`）均接受回环 `Ramulus-Host` 操作者令牌、已提权的浏览器会话或具备 `admin` 权限的已配对设备。列出已安装的 Agent 软件也接受具备 `read` 权限的设备。自定义 ACP 定义持久化于 SQLite `host_kv`（`custom_acp_agents`），实时注册进 `HostExtensions` 与 `Executors`，将疑似密钥的环境变量值自动登记进输出脱敏器，并将官方 ACP Registry 目录在磁盘缓存 6 小时（支持离线陈旧缓存回退）。软件安装默认采用官方全局原生通道（`native_default`），同时支持可选的 `ramulus_managed` 沙箱策略（位于 `host/executors`，支持原子切换、版本回滚与卸载）；升级沿检测到的安装来源就地执行，并支持 `whenIdle: true`（`queued_until_idle`）。实时阶段进度与脱敏日志通过临时 SSE `event: software` 帧推送。

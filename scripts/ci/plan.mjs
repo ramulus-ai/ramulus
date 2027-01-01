@@ -34,7 +34,7 @@ const windowsRuntimeInputs = [
 const accountRuntimeInputs = [
   /^apps\/host\/src\/(?:agents\/(?:profile|account-|magpie-quotas|usage-quota)|application\/agents\/(?:auth-|account-|library-account)|application\/usage\.|security\/vault\.|conversation-page(?:-worker)?\.|(?:profile-discovery-import|agent-auth-vault-profiles|account-handoff|account-pools-failover|runtime-auth-recovery)\.test\.)/,
   /^packages\/core\/src\/(?:accounts|account-routing)\./,
-  /^packages\/agents\/src\/(?:(?:registry|cli-sessions|auth-methods|codex|claude|pi|acp|acp-agents|quotas)\.|internal\/(?:acp-discovery|native-gateways|session-env|probe)\.)/,
+  /^packages\/agents\/src\/(?:(?:registry|cli-sessions|auth-methods|codex|claude|pi|acp|acp-agents|quotas)\.|internal\/(?:acp-discovery|native-gateways|pi-auth-env|profile-config|session-env|probe)\.)/,
 ];
 const crossPlatformRiskInputs = /^(apps\/host\/src\/storage\/|pnpm-lock\.yaml$)/;
 const dependencyLockfiles = /^(pnpm-lock\.yaml|native\/computer\/Cargo\.lock)$/;

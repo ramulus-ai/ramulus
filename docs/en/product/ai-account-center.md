@@ -12,6 +12,8 @@ The Host checks common sign-in locations after startup and about every ten minut
 
 Only verified new sign-ins can receive work. If the first check is inconclusive, the Host can retry on a later scan while you continue using your original account. Discovery preserves defaults, billing permissions and automatic switching rules. It never shares chat history with a newly added account.
 
+When you add a separate account, Ramulus can reuse preferences like model names and themes. It skips linked files and unreadable settings. Known sign-in fields and credentials from the shared terminal stay out of the new account. A missing preference does not interrupt setup.
+
 A phone, tablet or browser shows accounts on the selected Host. For example, when your phone connects to a Windows PC, choose a folder on that PC. A Windows Host checks Codex and Claude Code folders under both `USERPROFILE` and the shell’s `HOME` when they differ. To use a login inside WSL, connect to a Host running in that distribution. Ramulus does not search other distributions.
 
 In a narrow window, use the sliders next to search to filter or refresh accounts. The chat icon next to a name opens a draft. The arrow next to the remaining quota reveals additional usage windows. Expiration, failed checks and billing warnings stay visible.

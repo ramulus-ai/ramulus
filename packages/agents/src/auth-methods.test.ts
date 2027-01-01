@@ -7,12 +7,9 @@ import { additionalAcpAgents } from "./acp-agents.ts";
 import { claudeAuthMethods, createClaudeAdapter } from "./claude.ts";
 import { codexAuthMethods, createCodexAdapter } from "./codex.ts";
 import { AGY_API_KEY_MODE_ENV } from "./internal/acp-discovery.ts";
-import {
-  discoverNativeLoopbackGateways,
-  stripJsonProviderSecrets,
-  stripYamlInlineApiKeys,
-} from "./internal/native-gateways.ts";
+import { discoverNativeLoopbackGateways } from "./internal/native-gateways.ts";
 import { binaryOverrideVar } from "./internal/process.ts";
+import { profileConfigText, stripJsonProviderSecrets, stripYamlInlineApiKeys } from "./internal/profile-config.ts";
 import { createPiAdapter, piAuthMethods } from "./pi.ts";
 import { inspectNativeEnvironment } from "./software/provenance.ts";
 import { fixtureEnv } from "./testing/harness.ts";
@@ -27,6 +24,72 @@ function makeTempDir(prefix: string): string {
   temps.push(dir);
   return dir;
 }
+
+describe("account preferences", () => {
+  it("retains provider and model names without carrying over auth helpers or embedded credentials", () => {
+    const sanitized = profileConfigText(
+      "settings.json",
+      JSON.stringify({
+        theme: "light",
+        apiKeyHelper: "shared-command",
+        env: { CUSTOM_LOGIN: "shared-login" },
+        providers: [{ name: "demo", options: { api_key: "shared-login", headers: { "X-Service": "shared-login" } } }],
+        models: [{ id: "model", max_tokens: 1024, accessToken: "shared-login" }],
+      }),
+      "claude",
+    );
+    expect(JSON.parse(sanitized!)).toEqual({
+      theme: "light",
+      providers: [{ name: "demo", options: {} }],
+      models: [{ id: "model", max_tokens: 1024 }],
+    });
+  });
+
+  it("preserves Codex login restrictions while stripping inline maps, command credentials and comments", () => {
+    const raw = [
+      'model = "demo" # old-login',
+      'forced_chatgpt_workspace_id = "required-workspace"',
+      "[shell_environment_policy]",
+      'inherit = "none"',
+      'set = { CUSTOM = "old-login" }',
+      "[model_providers.work]",
+      'experimental_bearer_token = "old-login"',
+      'http_headers = { Authorization = "old-login" }',
+      "[mcp_servers.docs]",
+      'command = "docs"',
+      'env = { CUSTOM = "old-login" }',
+    ].join("\n");
+    const result = profileConfigText("config.toml", raw, "codex");
+    expect(result).toContain('model = "demo"');
+    expect(result).toContain('forced_chatgpt_workspace_id = "required-workspace"');
+    expect(result).toContain('inherit = "none"');
+    expect(result).toContain('command = "docs"');
+    expect(result).not.toContain("old-login");
+  });
+
+  it("accepts JSONC comments and multiline YAML and strips nested key values before serialization", () => {
+    expect(JSON.parse(stripJsonProviderSecrets('\uFEFF[{"id":"demo",/* private */"apiKey":"old-login",}]'))).toEqual([
+      { id: "demo" },
+    ]);
+    const yaml = stripYamlInlineApiKeys(
+      "providers:\n  demo:\n    api_key: |\n      old-login\n    headers: {custom: old-login}\n    model: default\n",
+    );
+    expect(yaml).toContain("model: default");
+    expect(yaml).not.toContain("old-login");
+  });
+
+  it.each([
+    ["models.json", '{"apiKey":"old-login"'],
+    ["mcp.json", '{"args":["--token","old-login"]}'],
+    ["opencode.jsonc", '{"url":"https://user:old-login@example.test"}'],
+    ["config.toml", 'api_key = "old-login'],
+    ["models.yml", "token: [old-login"],
+    ["settings.yaml", "theme: blue\n---\napi_key: old-login"],
+    ["settings.yaml", "api_key: &login old-login\nmodel: *login"],
+  ])("omits unsafe or malformed %s instead of copying raw text", (name, raw) => {
+    expect(profileConfigText(name, raw)).toBeNull();
+  });
+});
 
 describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
   it("exposes complete auth method metadata across Codex, Claude, Pi, Gemini, OpenCode, and additional ACP agents", () => {

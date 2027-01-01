@@ -54,9 +54,16 @@ async function startFixture(
   opts: { env?: NodeJS.ProcessEnv; adapter?: ReturnType<typeof createControlledAdapter> } = {},
 ) {
   const home = mkdtempSync(join(tmpdir(), "ramulus-auth-vault-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }));
   const adapter = opts.adapter ?? createControlledAdapter("codex");
-  const env = { PATH: "", HOME: home, ...opts.env };
+  const env = {
+    PATH: "",
+    HOME: home,
+    USERPROFILE: home,
+    SystemRoot: process.env.SystemRoot,
+    RAMULUS_VAULT_FILE_ONLY: "1",
+    ...opts.env,
+  };
   const host = createHost(
     {
       home,
@@ -773,7 +780,10 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     });
     expect(createManaged.status).toBe(201);
     const managed = (await createManaged.json()) as { id: string; directory: string };
-    expect(statSync(managed.directory).mode & 0o777).toBe(0o700);
+    const directory = statSync(managed.directory);
+    expect(directory.isDirectory()).toBe(true);
+    // Windows inherits ACLs and does not expose POSIX owner-only mode bits.
+    if (process.platform !== "win32") expect(directory.mode & 0o777).toBe(0o700);
     // Non-secret config cloned
     expect(existsSync(join(managed.directory, "config.toml"))).toBe(true);
     // Auth & sessions strictly excluded!

@@ -93,8 +93,6 @@ export {
   isLocalMagpieEndpoint,
   isLoopbackUrl,
   type NativeDetectedGateway,
-  stripJsonProviderSecrets,
-  stripYamlInlineApiKeys,
 } from "./internal/native-gateways.ts";
 export { parseVersion } from "./internal/probe.ts";
 export {
@@ -107,6 +105,7 @@ export {
   setAgentSessionLauncher,
   withDiscoveryPriority,
 } from "./internal/process.ts";
+export { profileConfigText, stripJsonProviderSecrets, stripYamlInlineApiKeys } from "./internal/profile-config.ts";
 export {
   buildSkillRouterDescription,
   buildSystemSkillRouterDescription,
