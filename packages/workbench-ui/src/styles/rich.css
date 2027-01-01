@@ -3309,6 +3309,9 @@ body[data-img-lightbox="gallery"] .toast-host:not([data-placement="top"]) {
   padding-left: var(--cm-hang, 1.2em);
   text-indent: calc(-1 * var(--cm-hang, 1.2em));
 }
+.composer-editor .cm-list .inline-material {
+  text-indent: 0;
+}
 .composer-editor .cm-list-marker {
   color: color-mix(in oklab, var(--brand-accent) 72%, var(--secondary));
   font-weight: var(--weight-medium);
@@ -3416,15 +3419,17 @@ body[data-img-lightbox="gallery"] .toast-host:not([data-placement="top"]) {
   font-size: var(--text-meta);
   font-weight: 700;
 }
-.composer-fmt-glyph.is-code {
-  font-family: var(--font-mono);
-  font-size: var(--text-control);
-  font-weight: 600;
-  transform: translateY(2px);
+.composer-fmt-block {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 14px;
+  border: 1.5px solid currentColor;
+  border-radius: calc(var(--radius-mark) / 2);
 }
-.composer-fmt-glyph.is-list {
-  font-size: var(--text-title);
-  font-weight: 700;
+.composer-fmt-block .i {
+  width: 10px;
+  height: 10px;
 }
 .composer-mode-meta {
   font-size: var(--text-micro);
@@ -3654,30 +3659,78 @@ body[data-img-lightbox="gallery"] .toast-host:not([data-placement="top"]) {
   border-radius: 5px;
   background: color-mix(in oklab, var(--text) 7%, transparent);
 }
+/* A single writing surface keeps the caret, attachments and save controls
+   together when the dialog becomes a keyboard-sized mobile sheet. */
+.dlg.queue-editor {
+  --dlg-max-w: 704px;
+  --q-space: calc(var(--vp-h, 100dvh) - var(--kb-inset, 0px) - var(--sat-eff, 0px));
+}
+.dlg.queue-editor .dlg-b {
+  scrollbar-gutter: auto;
+}
+.dlg.queue-editor.is-mobile-sheet .q-edit-form {
+  padding-bottom: max(14px, var(--sab-eff));
+}
+.q-edit-form {
+  container: queued-edit / inline-size;
+}
 .q-edit-composer {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 10px;
+  padding: 10px;
   background: var(--glass-composer);
-  padding: 8px 10px;
-  transition:
-    border-color var(--motion-feedback) var(--ease-standard),
-    box-shadow var(--motion-feedback) var(--ease-standard);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-menu);
+  box-shadow: var(--glass-highlight);
+  transition: border-color var(--motion-feedback) var(--ease-standard);
 }
 .q-edit-composer:focus-within {
-  border-color: var(--focus);
-  box-shadow: var(--focus-glow);
+  border-color: color-mix(in oklab, var(--focus) 21%, var(--glass-border));
+}
+.q-edit-composer .composer-mode-bar {
+  margin: 0;
+  padding: 0 4px 9px;
+}
+:root[data-pointer="coarse"] .q-edit-composer .composer-mode-bar-l {
+  min-height: 34px;
+}
+.q-writing {
+  --q-height: clamp(76px, min(15dvh, var(--q-space) - 250px), 168px);
+  --q-limit: min(41dvh, var(--q-space) - 250px);
+  padding-inline: 6px;
+}
+.q-edit-composer:has(.q-attachments) .q-writing {
+  --q-height: clamp(68px, min(17dvh, var(--q-space) - 318px), 176px);
+  --q-limit: min(39dvh, var(--q-space) - 372px);
+}
+.q-edit-composer:has(.trigger-pop) .q-writing {
+  --q-height: clamp(48px, calc((var(--q-space) - 256px) * 0.35), 136px);
+  --q-limit: var(--q-height);
+}
+.q-writing .q-preview,
+.q-edit-composer .composer-editor-wrap.is-expanded .composer-editor,
+.q-edit-composer textarea.composer-editor-pm {
+  min-height: var(--q-height);
+  max-height: max(var(--q-height), var(--q-limit));
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 .q-edit-composer .composer-editor {
-  min-height: 92px;
-  max-height: 36dvh;
+  position: relative;
   overflow-x: hidden;
   overflow-y: auto;
   outline: none;
   font-family: var(--font-prose);
   font-size: var(--text-body);
-  line-height: 1.56;
+  line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  caret-color: var(--focus);
 }
 .q-edit-composer .composer-editor[data-empty="true"]::before {
   content: attr(data-placeholder);
@@ -3686,6 +3739,223 @@ body[data-img-lightbox="gallery"] .toast-host:not([data-placement="top"]) {
   left: 0;
   color: var(--draft-label, var(--secondary));
   pointer-events: none;
+}
+.q-edit-composer .mention-pop.trigger-pop {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  width: 100%;
+  max-height: clamp(108px, calc((var(--q-space) - 256px) * 0.52), 268px);
+  overflow: hidden;
+  background: var(--draft-control);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-nav);
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.q-edit-composer:has(.trigger-pop) .q-attachments {
+  display: none;
+}
+.q-edit-composer .trigger-pop .tp-foot {
+  display: none;
+}
+.queue-edit-footer,
+.q-attachments,
+.q-attachment,
+.q-file {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.queue-edit-footer .sp {
+  flex: 1;
+  min-width: 0;
+}
+.q-edit-schedule {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-inline: 6px;
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+.q-edit-schedule .i {
+  flex: none;
+}
+.queue-edit-footer .chip.icon {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  width: 32px;
+  height: 32px;
+  background: var(--draft-control);
+  color: var(--text);
+  border-radius: var(--radius-round);
+}
+.q-attachments {
+  padding: 5px 4px;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-height: 122px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+@media (max-height: 520px) {
+  .q-attachments {
+    flex-wrap: nowrap;
+    overflow: auto hidden;
+  }
+}
+:root[data-kb-open="true"] .q-edit-composer:has(.q-attachments) .q-writing {
+  --q-height: clamp(58px, min(17dvh, var(--q-space) - 362px), 176px);
+}
+.q-attachment {
+  position: relative;
+  flex: none;
+  max-width: min(90%, 270px);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: var(--draft-control);
+  padding: 3px 4px 3px 10px;
+  font-size: var(--text-caption);
+}
+.q-attachment[data-status="error"] {
+  border-color: var(--status-error);
+  color: var(--status-error);
+}
+.q-attachment[data-image] {
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-nav);
+}
+.q-attachment .q-pending-image,
+.q-attachment .inline-img-frame {
+  width: 52px;
+  height: 52px;
+  min-height: 0;
+  border-radius: inherit;
+}
+.q-pending-image {
+  object-fit: cover;
+  opacity: 0.45;
+}
+.q-attachment[data-image] :is(.spin, .q-retry) {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+}
+.q-attachment[data-image] .q-retry {
+  background: var(--raised);
+}
+.q-attachment[data-image] .q-remove {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--elevation-raised);
+  z-index: 2;
+}
+.q-file .rm-ficon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+.q-attachment .inline-img-frame.is-single > img:not(.inline-img-lqip) {
+  object-fit: cover;
+}
+.q-edit-composer .q-file {
+  padding: 0;
+  color: var(--text);
+}
+.q-edit-composer button.q-file:hover {
+  color: var(--focus);
+}
+.q-drop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  border: 1px dashed var(--focus);
+  border-radius: inherit;
+  background: var(--glass-pop);
+  backdrop-filter: var(--glass-blur);
+}
+.q-edit-conflict {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.q-edit-latest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+  width: 100%;
+  max-height: 15dvh;
+  overflow: auto;
+  background: var(--draft-control);
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-edit-latest > :is(strong, p) {
+  flex-basis: 100%;
+  margin: 0;
+}
+.q-edit-latest > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+@container queued-edit (max-width: 440px) {
+  .q-edit-composer .composer-mode-meta,
+  .q-edit-composer .tp-tab-lbl {
+    display: none;
+  }
+  .q-edit-composer .composer-mode-bar-l {
+    flex: 1;
+    justify-content: space-between;
+  }
+  .q-edit-composer .composer-fmt-strip {
+    border: 0;
+    padding: 0;
+  }
+  .queue-edit-footer {
+    gap: 3px;
+  }
+}
+@container queued-edit (max-width: 375px) {
+  .q-edit-schedule .i {
+    display: none;
+  }
+  .q-edit-schedule {
+    padding-inline: 3px;
+  }
+}
+@container queued-edit (max-width: 326px) {
+  .q-edit-schedule {
+    display: none;
+  }
+}
+@container queued-edit (max-width: 300px) {
+  .q-edit-composer .composer-mode-bar-l {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
 }
 .user-edit-box {
   animation: user-edit-in var(--motion-surface) var(--ease-expo) both;

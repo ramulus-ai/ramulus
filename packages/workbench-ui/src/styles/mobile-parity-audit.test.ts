@@ -108,6 +108,23 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     );
   });
 
+  it("joins adjacent queue, goal, preview and plan rows on the flat edge of the composer", () => {
+    const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
+    expect(thread).toContain("--shelf-inset: var(--radius-composer)");
+    const rows = thread.split(".dock-in > :is(.queue-strip, .goal-dock, .plan-dock) {")[1]?.split("\n}")[0];
+    expect(rows).toContain("margin-inline: var(--shelf-inset)");
+    const joined = rows?.split("&:has(+ :is(.goal-dock, .plan-dock, .composer)) {")[1]?.split("}")[0];
+    expect(joined).toContain("margin-bottom: 0");
+    expect(joined).toContain("border-bottom: 0");
+    const following = rows?.split("& + :is(.goal-dock, .plan-dock) {")[1];
+    expect(following).toContain("opacity: 1");
+    expect(following).toContain("border-top: 0");
+    for (const side of ["start", "end"]) {
+      expect(joined).toContain(`border-end-${side}-radius: 0`);
+      expect(following).toContain(`border-start-${side}-radius: 0`);
+    }
+  });
+
   it("uses one reading tint for drafts, replies and edits without stacking the tray under the editor", () => {
     const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
     const tray = readFileSync(resolve(SRC_ROOT, "workbench/new-agent-orchestration.css"), "utf8");
@@ -129,16 +146,10 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(baseCss).toMatch(/--glass-composer: color-mix\([^;]*var\(--draft-density\)/);
     expect(thread).toMatch(/\.composer\s*\{[^}]*background: var\(--glass-composer/);
     expect(thread).toMatch(/\.composer-surface\s*\{[^}]*background: var\(--glass-composer/);
-    const shelf = thread.split(".dock-in:has(> [data-activity] + .composer) > [data-activity] {")[1]?.split("\n}")[0];
-    expect(shelf).toContain("--shelf-inset: calc(var(--space-5) - var(--space-1))");
-    const compactShelf = thread.split(
-      '.dock-in:has(> [data-activity] + .composer[data-compact="auto"]) > [data-activity] {',
-    )[1];
-    expect(compactShelf?.split("}")[0]).toContain("--shelf-inset: var(--space-5)");
-    expect(shelf).toContain("var(--glass-composer)");
-    expect(shelf).toContain("--goal-bg: var(--shelf-bg)");
-    expect(shelf).toContain("--plan-bg: var(--shelf-bg)");
-    expect(thread).not.toMatch(/\.queue-strip:has\(\+ \.composer[^}]*margin:[^;]* -/);
+    const glass = thread.split(':root:not([data-stage-glass="off"]) .dock-in {')[1]?.split("}")[0];
+    expect(glass).toContain("--shelf-bg: var(--glass-composer)");
+    for (const row of ["queue", "goal", "plan"]) expect(thread).toContain(`--${row}-bg: var(--shelf-bg)`);
+    expect(thread).toMatch(/\.queue-strip \.queue-list\s*\{\s*--queue-bg: transparent;/);
     for (const [file, selector] of [
       ["rich", ".q-edit-composer"],
       ["workbench", ".user-edit-box"],

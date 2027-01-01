@@ -3500,7 +3500,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (cmd.type === "agent.followUp.withdraw") patchFollowUp(item, { status: "withdrawn", afterTurnId: null });
         else if (cmd.type === "agent.followUp.edit") {
           if (item.revision !== cmd.revision) reject("follow_up_changed", "这条排队指令已被更新，请核对后重试");
-          patchFollowUp(item, { text: cmd.text, mentions: cmd.mentions });
+          patchFollowUp(item, {
+            text: cmd.text,
+            mentions: cmd.mentions,
+            ...(cmd.attachments !== undefined ? { attachments: cmd.attachments } : {}),
+          });
         } else if (cmd.relativeToId !== item.id) {
           pending.splice(index, 1);
           const target = pending.findIndex((row) => row.id === cmd.relativeToId);

@@ -1273,7 +1273,8 @@ describe("Responsive dialog and composer CSS guardrails", () => {
     expect(settingsCss).not.toContain(
       ':root[data-tier="mobile"][data-kb-open="true"] .set-veil[data-seat="push"] .set-hd',
     );
-    expect(threadCss).toContain('.queue-strip:has(+ .composer[data-compact="auto"])');
+    const compactShelf = threadCss.split('.dock-in:has(> .composer[data-compact="auto"]) {')[1]?.split("}")[0];
+    expect(compactShelf).toContain("--shelf-inset: calc(var(--radius-composer) + var(--space-2))");
     expect(mobileCss).toMatch(
       /\.composer\[data-compact="auto"\]:not\(\[data-expanded\], \[data-morphing\], \[data-has-blocked\], \[data-has-materials\]\)\s*\{[^}]*margin-inline:\s*8px;/,
     );

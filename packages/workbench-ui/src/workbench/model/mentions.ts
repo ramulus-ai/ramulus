@@ -22,6 +22,25 @@ export function formatMentionSubPath(path: string, name: string): string {
   return slash > 0 ? norm.slice(0, slash) : "";
 }
 
+export function sameMentionTokens(a: readonly Mention[], b: readonly Mention[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y) return false;
+    if (
+      x.kind !== y.kind ||
+      x.ref !== y.ref ||
+      x.label !== y.label ||
+      x.invokeText !== y.invokeText ||
+      x.gitStatus !== y.gitStatus
+    )
+      return false;
+  }
+  return true;
+}
+
 export function fileMentions(
   text: string,
   files: FileEntry[] | null,
