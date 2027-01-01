@@ -830,7 +830,7 @@ export const geminiConfig: AcpAgentConfig = {
         id: "gemini-oauth",
         stableIdentity: false,
         provider: "google",
-        source: env.GEMINI_CLI_HOME ? "isolated_profile" : "native_store",
+        source: "native_store",
         authKind: endpoint ? "custom_gateway" : "subscription_oauth",
         status: "active",
         email: activeEmail,

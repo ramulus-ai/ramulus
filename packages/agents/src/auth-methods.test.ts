@@ -99,6 +99,35 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     return adapter.probe();
   }
 
+  it("keeps Claude's configured CLI directory on the shared login and identifies shell keys separately", async () => {
+    const shared = await probeStatus("claude", {});
+    expect(shared.auth?.accounts).toMatchObject([{ source: "native_store", isActive: true }]);
+    const shell = await probeStatus("claude", { ANTHROPIC_API_KEY: "fixture-key" });
+    expect(shell.auth?.accounts).toMatchObject([{ source: "host_env", isActive: true }]);
+  }, 20_000);
+
+  it("keeps Pi's configured CLI directory on the shared login", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs");
+    temps.push(fx.dir);
+    const dir = fx.env.PI_CODING_AGENT_DIR!;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ prov: { type: "api_key", key: "fixture-key" } }));
+    const result = await createPiAdapter({ env: fx.env }).probe();
+    expect(result.auth?.accounts).toContainEqual(
+      expect.objectContaining({ provider: "prov", source: "native_store", isActive: true }),
+    );
+  }, 20_000);
+
+  it("keeps Gemini OAuth in a configured CLI home on the shared login", async () => {
+    const home = makeTempDir("gemini-shared-");
+    mkdirSync(join(home, ".gemini"));
+    writeFileSync(join(home, ".gemini", "oauth_creds.json"), "{}");
+    const result = await geminiConfig.probeLogin!("gemini", { GEMINI_CLI_HOME: home });
+    expect(result.auth?.accounts).toMatchObject([
+      { source: "native_store", authKind: "subscription_oauth", isActive: true },
+    ]);
+  });
+
   it.each(["claude", "codex"] as const)(
     "treats Windows logged-out exit 1 as a sign-in request for %s",
     async (id) => {

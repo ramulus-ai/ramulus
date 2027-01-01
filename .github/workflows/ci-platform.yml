@@ -78,7 +78,7 @@ jobs:
         env:
           RAMULUS_VAULT_FILE_ONLY: "1"
         run: |
-          pnpm --filter @ramulus/host test src/agents/profile-launch.test.ts src/profile-discovery-import.test.ts src/application/agents/auth-resolver.test.ts src/agents/magpie-quotas.test.ts src/account-handoff.test.ts src/account-pools-failover.test.ts src/runtime-auth-recovery.test.ts --maxWorkers=1 --reporter=verbose
+          pnpm --filter @ramulus/host test src/agents/profile-launch.test.ts src/profile-discovery-import.test.ts src/application/agents/auth-resolver.test.ts src/agents/magpie-quotas.test.ts src/account-handoff.test.ts src/account-pools-failover.test.ts src/conversation-page.test.ts src/runtime-auth-recovery.test.ts --maxWorkers=1 --reporter=verbose
       - name: Verify Agent install, update and recovery on Windows
         run: pnpm --filter @ramulus/host test src/agent-software-matrix.test.ts --maxWorkers=1 --reporter=verbose
       - name: Verify recovery after a lost terminal response
@@ -149,7 +149,7 @@ jobs:
         env:
           RAMULUS_VAULT_FILE_ONLY: "1"
         run: |
-          pnpm --filter @ramulus/host test src/agents/profile-launch.test.ts src/profile-discovery-import.test.ts src/application/agents/auth-resolver.test.ts src/agents/magpie-quotas.test.ts src/account-handoff.test.ts src/account-pools-failover.test.ts src/runtime-auth-recovery.test.ts --maxWorkers=1 --reporter=verbose
+          pnpm --filter @ramulus/host test src/agents/profile-launch.test.ts src/profile-discovery-import.test.ts src/application/agents/auth-resolver.test.ts src/agents/magpie-quotas.test.ts src/account-handoff.test.ts src/account-pools-failover.test.ts src/conversation-page.test.ts src/runtime-auth-recovery.test.ts --maxWorkers=1 --reporter=verbose
       - name: Exercise all built-in Agent CLI sessions and offline account flows
         env:
           RAMULUS_VAULT_FILE_ONLY: "1"

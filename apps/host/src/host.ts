@@ -122,6 +122,7 @@ import { PeerHostManager, type PeerHostManagerOptions } from "./connections/peer
 import { buildRedactedNotificationCopy, PushNotificationService } from "./connections/push.ts";
 import { RemoteAccessService, type RemoteAccessServiceOptions } from "./connections/remote-access.ts";
 import { allowsPeerDispatchWorkspace, workspaceInRepoFamily } from "./connections/scope.ts";
+import { closeCompactConversationReader } from "./conversation-page.ts";
 import { HostExtensions } from "./extensions/registry.ts";
 import { type MagpieBridgeOptions, MagpieBridgeService } from "./magpie-bridge.ts";
 import { createPluginMeasurements } from "./plugins/measurements.ts";
@@ -3713,6 +3714,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const results = [
         ...mediaShutdown,
         ...(await Promise.allSettled([
+          closeCompactConversationReader(db),
           voice.close(),
           companion.close(),
           authService.close(),

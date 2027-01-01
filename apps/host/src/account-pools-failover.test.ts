@@ -4748,10 +4748,9 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
     }
     const before = h.host.repo.lastSeq();
     await h.client.command("agent.rename", { agentId, title: "replayed rename" });
-    const stream = new AbortController();
     const events = await fetch(`${h.origin}${Routes.events}?since=${before}`, {
       headers: agentHeaders,
-      signal: AbortSignal.any([stream.signal, AbortSignal.timeout(5000)]),
+      signal: AbortSignal.timeout(5000),
     });
     expect(events.status).toBe(200);
     const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
@@ -4770,7 +4769,6 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
       }
     } finally {
       await reader.cancel();
-      stream.abort();
     }
     expect((await h.client.snapshot()).agents.find((a) => a.id === agentId)?.poolLease?.poolId).toBe(pool.id);
   });

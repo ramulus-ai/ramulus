@@ -32,7 +32,7 @@ const windowsRuntimeInputs = [
 // Profile discovery, account routing and native auth stores depend on the
 // runner's filesystem, environment and process launch semantics.
 const accountRuntimeInputs = [
-  /^apps\/host\/src\/(?:agents\/(?:profile|account-|magpie-quotas|usage-quota)|application\/agents\/(?:auth-|account-|library-account)|application\/usage\.|security\/vault\.|(?:profile-discovery-import|agent-auth-vault-profiles|account-handoff|account-pools-failover|runtime-auth-recovery)\.test\.)/,
+  /^apps\/host\/src\/(?:agents\/(?:profile|account-|magpie-quotas|usage-quota)|application\/agents\/(?:auth-|account-|library-account)|application\/usage\.|security\/vault\.|conversation-page(?:-worker)?\.|(?:profile-discovery-import|agent-auth-vault-profiles|account-handoff|account-pools-failover|runtime-auth-recovery)\.test\.)/,
   /^packages\/core\/src\/(?:accounts|account-routing)\./,
   /^packages\/agents\/src\/(?:(?:registry|cli-sessions|auth-methods|codex|claude|pi|acp|acp-agents|quotas)\.|internal\/(?:acp-discovery|native-gateways|session-env|probe)\.)/,
 ];

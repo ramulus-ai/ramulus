@@ -4,6 +4,8 @@
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)要求适配器区分稳定身份、共享登录切换与隔离启动。只有能独立于共享登录精确选定身份的适配器才能实现 `pinAccount`。
 
+用户可以用 `CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME` 或 `PI_CODING_AGENT_DIR` 指定平时登录的目录。适配器报告实际检测到的原生登录或环境变量凭据。只有明确检查某个单独配置的账号时，Host 才会把对应的原生登录标为独立账号。
+
 对于绑定到 Host 的 Codex Agent，Ramulus 通过线程级 Shell 设置传递 CLI 路径、会话身份、Agent 凭据、Host 连接与作用域信息。即使 Codex 仅继承核心变量，CLI 也能保持会话绑定。适配器保留用户配置文件和通用继承策略。
 
 Library 的目标来自已注册的外部执行器。Factory Droid 支持全局和项目 `.factory/droids` 目录中的原生子 Agent 角色。更新导入角色时，原生同步在原文件中保留专属元数据。

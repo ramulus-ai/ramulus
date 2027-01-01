@@ -192,6 +192,8 @@ test("account contracts, adapters and Host login changes select both native runn
     "apps/host/src/agents/profile-import.ts",
     "apps/host/src/agents/profile-launch.test.ts",
     "apps/host/src/profile-discovery-import.test.ts",
+    "apps/host/src/conversation-page-worker.ts",
+    "apps/host/src/conversation-page.test.ts",
     "apps/host/src/agents/magpie-quotas.ts",
     "apps/host/src/agents/account-pools.ts",
     "apps/host/src/application/agents/auth-service.ts",
@@ -935,6 +937,7 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
       "agents/magpie-quotas",
       "account-handoff",
       "account-pools-failover",
+      "conversation-page",
       "runtime-auth-recovery",
     ])
       assert.ok(accounts.includes(`src/${file}.test.ts`), `${os} missing ${file}`);

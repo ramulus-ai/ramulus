@@ -632,11 +632,10 @@ async function probePiLogin(
     const endpoint = configured.modelsJsonBaseUrls.get(provider) ?? null;
     const effectiveAuthKind: AccountSummary["authKind"] =
       endpoint && authKind === "api_key" ? "custom_gateway" : authKind;
-    const source: AccountSummary["source"] = env.PI_CODING_AGENT_DIR
-      ? "isolated_profile"
-      : configured.envProviders.has(provider) &&
-          !configured.authJson.has(provider) &&
-          !configured.modelsJson.has(provider)
+    const source: AccountSummary["source"] =
+      configured.envProviders.has(provider) &&
+      !configured.authJson.has(provider) &&
+      !configured.modelsJson.has(provider)
         ? "host_env"
         : "native_store";
     accounts.push({
