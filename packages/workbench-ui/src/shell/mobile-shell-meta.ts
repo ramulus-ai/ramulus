@@ -3,6 +3,8 @@
 import type { MessageKey } from "@ramulus/i18n";
 import type { DestId, MobileTabId, UiState } from "../state/ui-store.ts";
 
+import { isTeamConversation } from "../workbench/teams/keys.ts";
+
 export const PLAN_DESTS: { id: DestId; label: MessageKey; desc: MessageKey }[] = [
   { id: "plans", label: "rail.plans", desc: "mobile.destDesc.plans" },
   { id: "history", label: "rail.history", desc: "mobile.destDesc.history" },
@@ -42,6 +44,7 @@ export function mobileTopBarFloats(
   if (isMobileSplit || !activeKey) return false;
   return (
     activeKey.startsWith("agent:") ||
+    isTeamConversation(activeKey) ||
     activeKey.startsWith("new:") ||
     activeKey.startsWith("companion-talk:") ||
     activeKey.startsWith("companion-empty:")

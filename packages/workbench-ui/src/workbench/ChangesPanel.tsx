@@ -1,10 +1,11 @@
 // Workbench right sidebar: unified Changes (single clean file tree with optional partial-commit selection,
 // smart direct Commit dock) and inline Commits history (expandable recent commits with clickable file diffs).
 
-import { fileCopyItems } from "../model/entity-copy.ts";
+import { fileCopyItems, pathCopyItem } from "../model/entity-copy.ts";
 import { fileRevealItems } from "../model/file-reveal.ts";
 import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
+import type { SharedChanges } from "./teams/files.ts";
 import "./changes.css";
 import type {
   ChangedFile,
@@ -228,7 +229,10 @@ function splitDirAndName(path: string): { dirPath: string; name: string } {
   return { dirPath: path.slice(0, idx), name: path.slice(idx + 1) };
 }
 
-function buildChangeTree(workspaceId: string, files: readonly UnifiedChangeFile[]): ChangeTreeNode[] {
+function buildChangeTree(
+  keyOf: (file: UnifiedChangeFile) => string,
+  files: readonly UnifiedChangeFile[],
+): ChangeTreeNode[] {
   const root: Folder = { path: "", name: "", folders: new Map(), files: [] };
   for (const file of files) {
     let folder = root;
@@ -278,7 +282,7 @@ function buildChangeTree(workspaceId: string, files: readonly UnifiedChangeFile[
       const { dirPath, name } = splitDirAndName(file.path);
       out.push({
         kind: "file",
-        key: diffKey(workspaceId, file.primary.area, file.path),
+        key: keyOf(file),
         name,
         dirPath,
         depth,
@@ -375,12 +379,14 @@ function DiffCounts({ add, remove, bar }: { add: number; remove: number; bar?: b
 
 export const ChangesPanel = memo(function ChangesPanel({
   workspace,
+  shared,
   activeKey,
   overlay,
   visible = true,
   openDest = "workbench",
 }: {
-  workspace: Workspace;
+  workspace: Workspace | undefined;
+  shared?: SharedChanges | undefined;
   activeKey: string | null;
   overlay: boolean;
   visible?: boolean;
@@ -393,23 +399,31 @@ export const ChangesPanel = memo(function ChangesPanel({
   const splitCap = useStageSplitCapability();
   const env = useDeviceEnvironment();
   const pullEnabled = tier === "mobile" || env.input.primaryPointer === "coarse";
-  const ws = workspace.id;
-  const openChangePlugins = useChangePlugins(visible ? ws : null);
-  const readData = useHostTree((s) => s.changesByWorkspace[ws]?.data ?? null);
-  const readError = useHostTree((s) => s.changesByWorkspace[ws]?.error ?? null);
-  const readPending = useHostTree((s) => Boolean(s.changesByWorkspace[ws]?.pending));
-  const connection = useHostTree((s) => host.connectionForWorkspace?.(ws) ?? s.connection);
-  const live = connection === "live";
-  const hasActiveAgent = useHostTree((s) =>
-    s.agents.some((a) => a.workspaceId === ws && !a.archived && (a.state === "running" || a.state === "waiting")),
+  const access = shared?.access;
+  const ws = workspace?.id ?? access?.scope ?? "";
+  const openChangePlugins = useChangePlugins(visible && workspace ? ws : null);
+  const personal = useHostTree((s) => (workspace ? s.changesByWorkspace[ws] : null));
+  const readData = shared ? shared.read.data : personal?.data;
+  const readError = shared ? shared.read.error : personal?.error;
+  const readPending = shared ? shared.read.loading : !!personal?.pending;
+  const connection = useHostTree((s) => (workspace ? (host.connectionForWorkspace?.(ws) ?? s.connection) : null));
+  const live = shared?.live ?? connection === "live";
+  const hasActiveAgent = useHostTree(
+    (s) =>
+      workspace &&
+      s.agents.some((a) => a.workspaceId === ws && !a.archived && (a.state === "running" || a.state === "waiting")),
   );
-  const activeTab: PanelTab = useUi((s) => s.changeTab[ws] ?? "changes");
+  const activeTab: PanelTab = useUi((s) => (shared ? "changes" : (s.changeTab[ws] ?? "changes")));
   const commitDraftKey = `commit:${ws}`;
   const commitDraft = useUi((s) => s.drafts[commitDraftKey] ?? "");
   const folderPrefix = `changes:${ws}:`;
   const filterKey = `changes:${ws}`;
-  const open = useOpenPrefix(folderPrefix);
-  const query = useUi((s) => s.filter[filterKey] ?? "");
+  const savedOpen = useOpenPrefix(folderPrefix);
+  const [localOpen, setLocalOpen] = useState<Record<string, boolean>>({});
+  const open = shared ? localOpen : savedOpen;
+  const [localQuery, setLocalQuery] = useState("");
+  const savedQuery = useUi((s) => s.filter[filterKey] ?? "");
+  const query = shared ? localQuery : savedQuery;
   const search = useDeferredValue(useMemo(() => ({ ws, query }), [ws, query]));
   const [commitQuery, setCommitQuery] = useState("");
   const deferredCommitQuery = useDeferredValue(commitQuery);
@@ -463,15 +477,17 @@ export const ChangesPanel = memo(function ChangesPanel({
   }, [resetCommitPages, ws]);
 
   const canWrite =
-    !workspace.unavailable &&
-    !workspace.archived &&
+    !!workspace &&
+    !shared &&
+    !workspace?.unavailable &&
+    !workspace?.archived &&
     live &&
     (host.canWriteWorkspace ? host.canWriteWorkspace(ws) : true) &&
     Boolean(host.client.stageChanges);
 
   const rawFiles = readData?.files ?? noFiles;
   const branch = readData?.branch ?? null;
-  const pluginCatalog = usePluginList(visible && activeTab === "changes" && branch ? ws : null);
+  const pluginCatalog = usePluginList(!shared && visible && activeTab === "changes" && branch ? ws : null);
   const panelRef = useRef<HTMLDivElement>(null);
   const inlinePlugin = useInlineChangeView(pluginCatalog.target, panelRef);
   const needle = (search.ws === ws ? search.query : query).trim().toLowerCase();
@@ -490,7 +506,14 @@ export const ChangesPanel = memo(function ChangesPanel({
   );
   const totals = useMemo(() => sumDiffStats(filteredFiles), [filteredFiles]);
 
-  const changeTree = useMemo(() => buildChangeTree(ws, filteredFiles), [filteredFiles, ws]);
+  const keyOf = useCallback(
+    (file: UnifiedChangeFile) =>
+      access
+        ? access.tabKey(file.path, access.gitDiff ? file.primary.area : undefined)
+        : diffKey(ws, file.primary.area, file.path),
+    [access, ws],
+  );
+  const changeTree = useMemo(() => buildChangeTree(keyOf, filteredFiles), [filteredFiles, keyOf]);
   const flatItems = useMemo<FlatChangeItem[]>(() => {
     const out: FlatChangeItem[] = [];
     flattenChangeTree(changeTree, folderPrefix, open, out);
@@ -498,10 +521,10 @@ export const ChangesPanel = memo(function ChangesPanel({
   }, [changeTree, folderPrefix, open]);
 
   const commitsTags = useMemo(() => ["commits", `commits:${ws}`], [ws]);
-  const commitsAvailable = Boolean(host.client.workspaceCommits);
+  const commitsAvailable = !shared && Boolean(host.client.workspaceCommits);
   const commitsResource = useHostResource<WorkspaceCommits>(
     host,
-    commitsAvailable && !workspace.unavailable ? `commits:${ws}` : null,
+    commitsAvailable && !workspace?.unavailable ? `commits:${ws}` : null,
     (signal) => {
       const reader = host.client.workspaceCommits;
       if (!reader) return Promise.resolve({ branch: null, commits: [], hasMore: false });
@@ -510,7 +533,7 @@ export const ChangesPanel = memo(function ChangesPanel({
     {
       staleTimeMs: 15_000,
       tags: commitsTags,
-      enabled: visible && activeTab === "commits" && live && !workspace.unavailable && commitsAvailable,
+      enabled: visible && activeTab === "commits" && live && !workspace?.unavailable && commitsAvailable,
     },
   );
 
@@ -552,15 +575,19 @@ export const ChangesPanel = memo(function ChangesPanel({
   }, [allCommits, commitNeedle]);
 
   const activeTarget = useMemo(() => (activeKey ? diffTarget(activeKey) : null), [activeKey]);
-  const activeWorkingPath = activeTarget && !activeTarget.commit && activeTarget.ws === ws ? activeTarget.path : null;
+  const activeWorkingPath = shared
+    ? shared.activePath
+    : activeTarget && !activeTarget.commit && activeTarget.ws === ws
+      ? activeTarget.path
+      : null;
 
   const firstFocusKey = useMemo(() => {
     if (activeWorkingPath) {
       const hit = filteredFiles.find((f) => f.path === activeWorkingPath);
-      if (hit) return diffKey(ws, hit.primary.area, hit.path);
+      if (hit) return keyOf(hit);
     }
     return changeTree[0]?.key ?? null;
-  }, [activeWorkingPath, changeTree, filteredFiles, ws]);
+  }, [activeWorkingPath, changeTree, filteredFiles, keyOf]);
 
   useEffect(() => {
     if (visible) preloadDiffViewForPath();
@@ -574,16 +601,18 @@ export const ChangesPanel = memo(function ChangesPanel({
     };
   }, []);
 
+  const refreshShared = shared?.read.refresh;
   // Re-check disk state when returning to the window or tab (catches external editors & CLI).
   useEffect(() => {
-    if (!visible || !live || workspace.unavailable) return;
+    if (!visible || !live || workspace?.unavailable) return;
     lastAutoRefreshRef.current = Date.now();
     const triggerAutoRefresh = () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       const now = Date.now();
       if (now - lastAutoRefreshRef.current < FOCUS_THROTTLE_MS) return;
       lastAutoRefreshRef.current = now;
-      host.loadWorkspaceChanges(ws, { force: true, silent: true, whileObserved: true });
+      if (refreshShared) void refreshShared();
+      else host.loadWorkspaceChanges(ws, { force: true, silent: true, whileObserved: true });
       if (activeTab === "commits" && commitsAvailable) {
         void commitsResource.refresh(true);
       }
@@ -597,25 +626,36 @@ export const ChangesPanel = memo(function ChangesPanel({
       window.removeEventListener("focus", triggerAutoRefresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [activeTab, commitsAvailable, commitsResource.refresh, host, live, visible, workspace.unavailable, ws]);
+  }, [
+    activeTab,
+    commitsAvailable,
+    commitsResource.refresh,
+    refreshShared,
+    host,
+    live,
+    visible,
+    workspace?.unavailable,
+    ws,
+  ]);
 
   // Adaptive low-cost ETag/304 safety-net timer while Changes panel is visible and active.
   useEffect(() => {
-    if (!visible || !live || workspace.unavailable || activeTab !== "changes") return;
+    if (!visible || !live || workspace?.unavailable || activeTab !== "changes") return;
     const intervalMs = hasActiveAgent ? POLL_ACTIVE_MS : POLL_IDLE_MS;
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       if (committing) return;
       const now = Date.now();
-      const current = host.getState().changesByWorkspace[ws];
+      const current = refreshShared ? null : host.getState().changesByWorkspace[ws];
       if (current?.refreshing || (current?.updatedAt != null && now - current.updatedAt < intervalMs / 2)) {
         return;
       }
       lastAutoRefreshRef.current = now;
-      host.loadWorkspaceChanges(ws, { force: true, silent: true, whileObserved: true });
+      if (refreshShared) void refreshShared();
+      else host.loadWorkspaceChanges(ws, { force: true, silent: true, whileObserved: true });
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [activeTab, committing, hasActiveAgent, host, live, visible, workspace.unavailable, ws]);
+  }, [activeTab, committing, hasActiveAgent, refreshShared, host, live, visible, workspace?.unavailable, ws]);
 
   const savedTop = useSidebarScroll(
     scrollRef,
@@ -644,6 +684,7 @@ export const ChangesPanel = memo(function ChangesPanel({
 
   // Settle manual reload feedback once the active fetch completes without re-rendering on silent refreshes.
   useEffect(() => {
+    if (refreshShared) return;
     const sub = host.subscribeTree ?? host.subscribe;
     const checkSettled = () => {
       if (manualRefreshIdRef.current === null) return;
@@ -658,11 +699,12 @@ export const ChangesPanel = memo(function ChangesPanel({
     };
     checkSettled();
     return sub(checkSettled);
-  }, [host, reloadFeedback.finish, ws]);
+  }, [host, reloadFeedback.finish, refreshShared, ws]);
 
   const setQuery = useCallback(
-    (value: string) => api.ui.getState().set((s) => ({ filter: { ...s.filter, [filterKey]: value } })),
-    [api.ui, filterKey],
+    (value: string) =>
+      access ? setLocalQuery(value) : api.ui.getState().set((s) => ({ filter: { ...s.filter, [filterKey]: value } })),
+    [api.ui, filterKey, access],
   );
   const setActiveTab = useCallback(
     (value: PanelTab) => api.ui.getState().set((s) => ({ changeTab: { ...s.changeTab, [ws]: value } })),
@@ -699,10 +741,10 @@ export const ChangesPanel = memo(function ChangesPanel({
 
   const openCurrentFile = useCallback(
     (path: string) => {
-      api.openTab(fileKey(ws, path), { dest: openDest, beside: true });
+      api.openTab(access ? access.tabKey(path) : fileKey(ws, path), { dest: openDest, beside: true });
       closeOverlayFocus();
     },
-    [api, closeOverlayFocus, openDest, ws],
+    [api, closeOverlayFocus, openDest, ws, access],
   );
 
   const runMutation = useCallback(
@@ -840,21 +882,21 @@ export const ChangesPanel = memo(function ChangesPanel({
 
   const giveFileToAgent = useCallback(
     (file: UnifiedChangeFile) => {
-      if (workspace.archived) return;
+      if (!workspace || workspace.archived) return;
       const stats =
         file.additions !== null && file.deletions !== null ? ` (+${file.additions} −${file.deletions})` : "";
       openAgentDraftWithContext(api, ws, `${fileMentionToken(file.path)}${stats ? ` [${stats.trim()}]` : ""} `);
       closeOverlayFocus();
     },
-    [api, closeOverlayFocus, workspace.archived, ws],
+    [api, closeOverlayFocus, workspace, ws],
   );
 
   const buildFileMenuItems = useCallback(
     (file: UnifiedChangeFile, key: string): MenuItem[] => {
       const items: MenuItem[] = [
         {
-          label: t("tool.openDiff"),
-          icon: "compare",
+          label: t(access && !access.gitDiff ? "changes.openFile" : "tool.openDiff"),
+          icon: access && !access.gitDiff ? "file" : "compare",
           run: () => openDiff(key),
         },
         ...(splitCap.mode !== "single"
@@ -866,13 +908,27 @@ export const ChangesPanel = memo(function ChangesPanel({
               },
             ]
           : []),
-        {
+      ];
+      if (!access || access.gitDiff)
+        items.push({
           label: t("changes.openFile"),
           icon: "file",
           disabled: file.status === "D",
           run: () => openCurrentFile(file.path),
-        },
-      ];
+        });
+      if (shared) {
+        if (shared.add)
+          items.push({
+            label: t("sel.addToChat"),
+            icon: "agent",
+            run: () => {
+              shared.add?.(file.path);
+              closeOverlayFocus();
+            },
+          });
+        items.push(pathCopyItem(api, file.path, false));
+        return items;
+      }
       if (canWrite) {
         items.push({ sep: true });
         if (file.stageState !== "staged") {
@@ -898,7 +954,7 @@ export const ChangesPanel = memo(function ChangesPanel({
           });
         }
       }
-      if (!workspace.archived) {
+      if (!workspace?.archived) {
         items.push(
           { sep: true },
           {
@@ -913,7 +969,7 @@ export const ChangesPanel = memo(function ChangesPanel({
         ...fileCopyItems(
           api,
           { kind: "diff", workspaceId: ws, path: file.path, area: file.primary.area },
-          workspace.path,
+          workspace?.path ?? "",
         ),
       );
       if (openChangePlugins)
@@ -931,6 +987,9 @@ export const ChangesPanel = memo(function ChangesPanel({
       canWrite,
       confirmDiscardFile,
       giveFileToAgent,
+      access,
+      shared,
+      closeOverlayFocus,
       openChangePlugins,
       openCurrentFile,
       openDiff,
@@ -939,8 +998,8 @@ export const ChangesPanel = memo(function ChangesPanel({
       stagePaths,
       t,
       unstagePaths,
-      workspace.archived,
-      workspace.path,
+      workspace?.archived,
+      workspace?.path,
       ws,
     ],
   );
@@ -959,15 +1018,20 @@ export const ChangesPanel = memo(function ChangesPanel({
   const toggleDir = useCallback(
     (dirKey: string) => {
       const key = `${folderPrefix}${dirKey}`;
-      api.ui.getState().set((s) => ({ open: { ...s.open, [key]: !s.open[key] } }));
+      if (access) setLocalOpen((prev) => ({ ...prev, [key]: !prev[key] }));
+      else api.ui.getState().set((s) => ({ open: { ...s.open, [key]: !s.open[key] } }));
     },
-    [api.ui, folderPrefix],
+    [api.ui, folderPrefix, access],
   );
 
   const refresh = useCallback(() => {
     if (!live) return;
     triggerHaptic(api.platform, api.ui, "light");
     lastAutoRefreshRef.current = Date.now();
+    if (refreshShared) {
+      void reloadFeedback.run(() => refreshShared());
+      return;
+    }
     if (activeTab === "commits" && commitsAvailable) {
       resetCommitPages();
       void reloadFeedback.run(() => commitsResource.refresh(true));
@@ -985,12 +1049,17 @@ export const ChangesPanel = memo(function ChangesPanel({
     host,
     live,
     reloadFeedback,
+    refreshShared,
     resetCommitPages,
     ws,
   ]);
 
   const recheckHostAndRefresh = useCallback(async () => {
     if (recheckingHost) return;
+    if (access) {
+      refresh();
+      return;
+    }
     setRecheckingHost(true);
     try {
       const hostKey = host.directory?.sourceForWorkspace(ws)?.key;
@@ -1001,7 +1070,7 @@ export const ChangesPanel = memo(function ChangesPanel({
     } finally {
       if (mountedRef.current) setRecheckingHost(false);
     }
-  }, [host.directory, recheckingHost, refresh, ws]);
+  }, [host.directory, recheckingHost, refresh, ws, access]);
 
   const loadMoreCommits = useCallback(async () => {
     if (commitPage.current || !live || !host.client.workspaceCommits) return;
@@ -1053,7 +1122,7 @@ export const ChangesPanel = memo(function ChangesPanel({
   return (
     <div className="fpanel cpanel" ref={panelRef}>
       <div className="fhead chead">
-        {branch ? (
+        {branch && !shared ? (
           <fieldset ref={tabThumb.trackRef} className="seg cseg" aria-label={t("changes.scope")}>
             <span ref={tabThumb.thumbRef} className="rm-seg-thumb" aria-hidden="true" />
             {panelTabs.map((value) => {
@@ -1092,7 +1161,7 @@ export const ChangesPanel = memo(function ChangesPanel({
           </div>
           <div className="ftoolbar-acts">
             {!inlinePlugin && pluginCatalog.target ? <PinnedChanges catalog={pluginCatalog} compact /> : null}
-            {visible && activeTab === "changes" && branch && filteredFiles.length > 0 ? (
+            {!shared && visible && activeTab === "changes" && branch && filteredFiles.length > 0 ? (
               <ChangesPlugin
                 workspaceId={ws}
                 catalog={pluginCatalog}
@@ -1140,7 +1209,7 @@ export const ChangesPanel = memo(function ChangesPanel({
                     );
                     if (first) {
                       event.preventDefault();
-                      openDiff(diffKey(ws, first.primary.area, first.path));
+                      openDiff(keyOf(first));
                     }
                   }
                 }}
@@ -1234,7 +1303,7 @@ export const ChangesPanel = memo(function ChangesPanel({
       >
         <div ref={tree} className="ftree-inner">
           {!readData ? (
-            readError || workspace.unavailable || !live ? (
+            readError || workspace?.unavailable || !live ? (
               <EmptyState
                 surface="rail"
                 scene={readError ? "error" : "offline"}
@@ -1243,13 +1312,13 @@ export const ChangesPanel = memo(function ChangesPanel({
                 title={
                   readError
                     ? t("changes.refreshFailed")
-                    : workspace.unavailable
+                    : workspace?.unavailable
                       ? t("right.unavailableTitle")
                       : t("changes.offline")
                 }
-                body={readError ?? workspace.unavailable ?? undefined}
+                body={readError ?? workspace?.unavailable ?? undefined}
                 actions={
-                  !workspace.unavailable ? (
+                  !workspace?.unavailable ? (
                     <button
                       type="button"
                       className="btn sm"
@@ -1691,7 +1760,8 @@ const ChangeFileRow = memo(function ChangeFileRow({
   const rowRef = useRef<HTMLDivElement>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const visualDepth = Math.min(depth, MAX_VISUAL_DEPTH);
-  const rowWsId = diffTarget(rowKey).ws;
+  const shared = rowKey.startsWith("team:");
+  const rowWsId = shared ? "" : diffTarget(rowKey).ws;
 
   useEffect(
     () => () => {
@@ -1724,13 +1794,15 @@ const ChangeFileRow = memo(function ChangeFileRow({
       tabKey: rowKey,
       title: name,
       fromPaneId: null,
-      mention: {
-        kind: "file",
-        ref: file.path,
-        label: name,
-        token: fileMentionToken(file.path),
-        ...(file.status ? { gitStatus: file.status } : {}),
-      },
+      mention: shared
+        ? null
+        : {
+            kind: "file",
+            ref: file.path,
+            label: name,
+            token: fileMentionToken(file.path),
+            ...(file.status ? { gitStatus: file.status } : {}),
+          },
       origin: "right-sheet",
     }),
     onLongPress: ({ x, y }) => {
@@ -1759,10 +1831,10 @@ const ChangeFileRow = memo(function ChangeFileRow({
       draggable
       onDragStart={(event) => {
         event.dataTransfer.setData(TAB_DRAG_TYPE, rowKey);
-        event.dataTransfer.setData("text/plain", file.path);
+        if (!shared) event.dataTransfer.setData("text/plain", file.path);
       }}
       onPointerEnter={(event) => {
-        if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
+        if (shared || (event.pointerType !== "mouse" && event.pointerType !== "pen")) return;
         cancelHoverPrefetch();
         hoverTimerRef.current = setTimeout(() => {
           hoverTimerRef.current = null;
@@ -1800,7 +1872,7 @@ const ChangeFileRow = memo(function ChangeFileRow({
       onPointerDown={(event) => {
         if ((event.target as Element | null)?.closest(".frow-acts, .cfile-sel")) return;
         hoverCard.close(`chg-file-peek:${rowWsId}:${file.primary.area}:${file.path}`);
-        if (event.button === 0) {
+        if (!shared && event.button === 0) {
           cancelHoverPrefetch();
           prefetchWorkspaceDiff(api.host, rowWsId, file.primary.area, file.path, { priority: "commit" });
         }

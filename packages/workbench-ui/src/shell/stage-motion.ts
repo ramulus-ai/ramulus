@@ -4,7 +4,7 @@
 // Automatically disables under `prefers-reduced-motion: reduce`, active drag resize, or non-layout DOMs.
 import type { LayoutNode } from "../state/layout.ts";
 import type { MobileTabId } from "../state/ui-store.ts";
-import { motionTime } from "../ui/gesture-motion.ts";
+import { motionTime, releaseTiming } from "../ui/gesture-motion.ts";
 import type { Seats } from "./context.ts";
 
 const EASE_EXPO = "cubic-bezier(0.16, 1, 0.3, 1)";
@@ -40,7 +40,7 @@ interface MobileCreateOrigin {
 
 const mobileCreateHandoffs = new WeakMap<HTMLElement, string>();
 
-function prefersReducedMotion(): boolean {
+export function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 }
 
@@ -548,6 +548,81 @@ function revealMobilePage(el: HTMLElement, x: number) {
         { opacity: 1, transform: "translate3d(0, 0, 0)" },
       ];
   return runAnimation(el, frames, { duration, easing });
+}
+
+/** Bind once after the preview mounts. Inherited properties on .app would invalidate
+ * the conversation and Hub subtrees on every frame of the drag. */
+export function createMobileBackMotion(app: HTMLElement, stage: HTMLElement, width: number, zoom: number) {
+  const detail = app.querySelectorAll<HTMLElement>(':scope > :is(.stage, .mob-top[data-mode="detail"], .mob-substrip)');
+  const title = app.querySelector<HTMLElement>(':scope > .mob-top[data-mode="hub"]');
+  const shadow = app.querySelector<HTMLElement>(":scope > .mob-swipe-shadow");
+  const hub = app.querySelector<HTMLElement>(":scope > .mob-hub");
+  const list = hub?.querySelector<HTMLElement>(":scope > .mob-hub-scroll");
+  app.classList.add("is-swiping-back");
+  cancelStageMotion(hub);
+  let frame: number | null = null;
+  let pending = 0;
+  const cancelFrame = () => {
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+  };
+  const paint = (distance: number) => {
+    const offset = clamp(distance, 0, width);
+    const progress = offset / width;
+    const x = `${offset / zoom}px`;
+    for (const el of detail) el.style.translate = x;
+    if (shadow) {
+      shadow.style.translate = x;
+      shadow.style.opacity = String(Math.min(1, progress / 0.08) * (1 - progress));
+    }
+    // The list travels less than the leading edge and slows as it comes into focus.
+    const depth = (1 - progress) ** 1.28;
+    if (title) title.style.translate = `${-24 * depth}% 0`;
+    if (hub) hub.style.transform = `translate3d(${-24 * depth}%, 0, 0)`;
+    if (list) list.style.transform = `scale(${1 - 0.015 * depth})`;
+    return offset;
+  };
+  return {
+    paint,
+    cancelFrame,
+    schedule(distance: number) {
+      pending = distance;
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        paint(pending);
+      });
+    },
+    settle(commit: boolean, distance: number, velocity: number) {
+      cancelFrame();
+      if (!hub) return null;
+      // Release can precede the next frame. Start the transition at the finger.
+      const offset = paint(distance);
+      const style = getComputedStyle(stage);
+      void style.translate;
+      const target = commit ? width : 0;
+      const remaining = target - offset;
+      const timing = releaseTiming(style, remaining / zoom, width / zoom, velocity / zoom, !commit);
+      app.style.setProperty("--swipe-time", `${timing.duration}ms`);
+      app.style.setProperty("--swipe-ease", timing.easing);
+      app.dataset.swipeSettle = commit ? "commit" : "return";
+      paint(target);
+      return stage.getAnimations?.().find((a) => "transitionProperty" in a && a.transitionProperty === "translate");
+    },
+    clear() {
+      cancelFrame();
+      app.classList.remove("is-swiping-back");
+      delete app.dataset.swipeSettle;
+      app.style.removeProperty("--swipe-time");
+      app.style.removeProperty("--swipe-ease");
+      for (const el of detail) el.style.removeProperty("translate");
+      title?.style.removeProperty("translate");
+      shadow?.style.removeProperty("translate");
+      shadow?.style.removeProperty("opacity");
+      hub?.style.removeProperty("transform");
+      list?.style.removeProperty("transform");
+    },
+  };
 }
 
 /** Cancels any in-flight WAAPI motion registered on `el`. */

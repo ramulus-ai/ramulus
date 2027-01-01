@@ -9,10 +9,12 @@ import { useDeviceEnvironment } from "../shell/environment.ts";
 import { type DraftMaterial, revokeDraftMaterialUrls } from "../state/draft-store.ts";
 import { useDialogDismiss } from "../ui/overlays.tsx";
 import { writeClipboardText } from "./actions.tsx";
-import { AttachChip } from "./Composer.tsx";
+import { useAttachmentMenu } from "./Composer.tsx";
 import { ComposerModeBar } from "./ComposerModeBar.tsx";
+import { ComposerAddButton } from "./ComposerSurface.tsx";
 import { DraftMaterials } from "./DraftMaterials.tsx";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
+import { restoreWithdrawnText } from "./message-draft.ts";
 import { composerGates } from "./model/composer.ts";
 import { sameMentionTokens } from "./model/mentions.ts";
 import { ReferenceText } from "./ReferenceText.tsx";
@@ -29,7 +31,7 @@ import { useQueueCompletions } from "./use-queue-completions.tsx";
 type Entry = ItemOf<"follow_up">;
 type Upload = Extract<DraftMaterial, { kind: "image" | "file" }>;
 
-function restoredMaterials(savedAttachments: AttachmentRef[], workspaceId: string): Upload[] {
+export function restoredMaterials(savedAttachments: AttachmentRef[], workspaceId: string): Upload[] {
   return savedAttachments.map((att, index) =>
     att.kind === "image" || att.kind === "browser_capture"
       ? {
@@ -70,7 +72,7 @@ export function appendQueuedDraft(
 ) {
   ui.getState().set((state) => {
     const before = state.drafts[target] ?? "";
-    const next = before.trim() && text ? `${before}\n${text}` : text || before;
+    const next = restoreWithdrawnText(before, text);
     const materials = state.draftMaterials[target] ?? [];
     const ids = new Set(materials.map((m) => ("ref" in m && m.ref ? m.ref.id : m.id)));
     const additions = restoredMaterials(
@@ -211,7 +213,14 @@ export function EditFollowUp({
   );
   const running = agent?.state === "running";
   const gates = composerGates(exec, { running });
-  const completion = useQueueCompletions(editor, workspaceId, item.agentId, exec, !compact && !locked && !preview);
+  const trigger = (kind: "@" | "/" | "#") => {
+    if (!preview) return editor.current?.triggerSymbol(kind);
+    setPreview(false);
+    requestAnimationFrame(() => editor.current?.triggerSymbol(kind));
+  };
+  const completion = useQueueCompletions(editor, workspaceId, item.agentId, exec, !compact && !locked && !preview, () =>
+    trigger("@"),
+  );
   const { live } = completion;
   const { ingestFiles, uploadMaterial, removeMaterial, attachmentInputs, pickers } = useComposerUploads({
     target: item.id,
@@ -308,13 +317,17 @@ export function EditFollowUp({
     }
     setError(code === "follow_up_gone" ? null : result.error);
   }
-  const trigger = (kind: "@" | "/" | "#") => {
-    if (!preview) return editor.current?.triggerSymbol(kind);
-    setPreview(false);
-    requestAnimationFrame(() => editor.current?.triggerSymbol(kind));
-  };
+  const attachments = useAttachmentMenu({
+    workspaceId,
+    gates,
+    materialCount: uploads.length,
+    ...pickers,
+    insertSlash: () => trigger("/"),
+    insertHash: completion.git ? () => trigger("#") : undefined,
+  });
   return (
     <form
+      ref={completion.box}
       className="q-edit-form"
       onSubmit={(event) => {
         event.preventDefault();
@@ -383,12 +396,18 @@ export function EditFollowUp({
               setTokens(mentions);
               setError(null);
             }}
-            triggerOpen={!!completion.popup}
-            onTriggerChange={completion.onTriggerChange}
+            {...completion.input}
             {...(!compact && !locked ? { onPasteFiles: ingestFiles } : {})}
             onKeyDown={(event) => {
               if (event.isComposing || event.keyCode === 229) return false;
-              if (completion.onKeyDown(event)) return true;
+              if (
+                !event.metaKey &&
+                !event.ctrlKey &&
+                !event.shiftKey &&
+                !event.altKey &&
+                completion.input.onKeyDown(event)
+              )
+                return true;
               if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                 event.preventDefault();
                 if (pending && !unresolved) void save();
@@ -417,26 +436,8 @@ export function EditFollowUp({
           {!compact && !locked ? (
             <>
               {attachmentInputs}
-              <AttachChip
-                workspaceId={workspaceId}
-                gates={gates}
-                materialCount={uploads.length}
-                {...pickers}
-                insertAt={() => trigger("@")}
-                insertSlash={() => trigger("/")}
-                insertHash={completion.git ? () => trigger("#") : undefined}
-              />
-              <button
-                className="ibtn"
-                data-composer-mention=""
-                type="button"
-                data-tip={t("composer.mentionBtnTip")}
-                aria-label={t("composer.mentionBtn")}
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => trigger("@")}
-              >
-                <Icon name="at" />
-              </button>
+              <ComposerAddButton attachments={attachments} mention={completion.menuItem} />
+              {completion.mention}
             </>
           ) : null}
           <div className="sp">

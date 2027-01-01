@@ -26,6 +26,7 @@ import {
   buildRamulusEntityIndex,
   createEntityCandidateScanner,
   extractRamulusEntityCandidates,
+  PersonalEntityLookup,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
   useScopedRamulusEntityIndex,
@@ -206,6 +207,9 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(listeners.size).toBe(0);
     rerender(view(false, linked));
     expect(listeners.size).toBe(1);
+    rerender(view(false, <PersonalEntityLookup value={false}>{linked}</PersonalEntityLookup>));
+    expect(listeners.size).toBe(0);
+    expect(renders.mock.calls.at(-1)?.[0]).toBe(renders.mock.calls[0]?.[0]);
     rerender(view(false, plain));
     expect(listeners.size).toBe(0);
   });

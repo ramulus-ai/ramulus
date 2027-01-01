@@ -1033,6 +1033,21 @@ describe("SwipeableRow", () => {
 // ── 4. PullToRefresh ─────────────────────────────────────────────────────────
 
 describe("PullToRefresh", () => {
+  it("keeps the file tree visible when switching from touch to mouse input", () => {
+    const files = (disabled: boolean) => (
+      <PullToRefresh disabled={disabled} onRefresh={vi.fn()}>
+        <div role="tree">README.md</div>
+      </PullToRefresh>
+    );
+    const { rerender } = render(files(false));
+    const scroll = screen.getByRole("tree").closest(".ptr-root");
+    rerender(files(true));
+    const tree = screen.getByRole("tree");
+    expect(tree.parentElement).toBe(scroll);
+    expect(tree.style.opacity).toBe("");
+    expect(tree.style.transform).toBe("");
+  });
+
   it("lets a list own a downward pull inside an inspector, and cancels on a second finger", () => {
     const close = vi.fn();
     const refresh = vi.fn();

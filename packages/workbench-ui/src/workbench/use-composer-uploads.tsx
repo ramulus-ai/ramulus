@@ -34,6 +34,7 @@ export function useComposerUploads({
   updateMaterials,
   temporary,
   locked = false,
+  shared,
 }: {
   target: string;
   workspaceId: string;
@@ -43,6 +44,11 @@ export function useComposerUploads({
   updateMaterials: (fn: (list: DraftMaterial[]) => DraftMaterial[]) => void;
   temporary?: RefObject<DraftMaterial[]>;
   locked?: boolean;
+  shared?: {
+    client: Pick<import("@ramulus/client").HostClient, "uploadAttachment">;
+    files: Map<string, File>;
+    connected: () => boolean;
+  };
 }) {
   const api = useShell();
   const env = useDeviceEnvironment();
@@ -53,7 +59,9 @@ export function useComposerUploads({
   const mounted = useRef(true);
   const disabled = useRef(locked);
   disabled.current = locked;
-  const localFiles = useRef(new Map<string, File>());
+  const pendingFiles = useRef(new Map<string, File>());
+  const localFiles = shared?.files ?? pendingFiles.current;
+  const scoped = !!shared;
   const getMaterials = useCallback(
     () => temporary?.current ?? ui.getState().draftMaterials[target],
     [temporary, ui, target],
@@ -74,7 +82,7 @@ export function useComposerUploads({
     const retried = autoRetriedRef.current;
     return () => {
       mounted.current = false;
-      localFiles.current.clear();
+      if (!scoped) localFiles.clear();
       retried.clear();
       if (controllers.size === 0) return;
       for (const ctrl of controllers.values()) ctrl.abort();
@@ -91,7 +99,7 @@ export function useComposerUploads({
       }
       controllers.clear();
     };
-  }, [getMaterials, temporary, updateMaterials]);
+  }, [getMaterials, temporary, updateMaterials, localFiles, scoped]);
 
   type UploadMaterial = Extract<DraftMaterial, { kind: "image" | "file" | "capture" }>;
   const uploadMaterial = useCallback(
@@ -101,8 +109,10 @@ export function useComposerUploads({
         getMaterials()?.some(
           (m) => m.id === matId && (m.kind === "capture" || m.kind === "image" || m.kind === "file") && !m.ref,
         );
-      const connected = () =>
-        (api.host.connectionForWorkspace?.(workspaceId) ?? api.host.getState().connection) === "live";
+      const client = shared?.client ?? api.host.client;
+      const connected =
+        shared?.connected ??
+        (() => (api.host.connectionForWorkspace?.(workspaceId) ?? api.host.getState().connection) === "live");
       if (!live || !connected() || !current() || uploadControllersRef.current.has(matId)) return;
       const controller = new AbortController();
       uploadControllersRef.current.set(matId, controller);
@@ -125,7 +135,7 @@ export function useComposerUploads({
         // converting a data URL, probing a hash or decoding an image.
         releaseTransfer = await attachmentTransfers.acquire(signal);
         if (!active()) return;
-        let file = picked ?? localFiles.current.get(matId);
+        let file = picked ?? localFiles.get(matId);
         if (!file && mat.kind !== "capture" && mat.blobKey) {
           const stored = await draftBlobStore.get(mat.blobKey);
           if (!active()) return;
@@ -145,7 +155,7 @@ export function useComposerUploads({
         if (mat.kind === "file") {
           if (file.size > MAX_FILE_UPLOAD_BYTES) throw new Error(t("err.payloadTooLarge"));
           if (!connected()) return;
-          const ref = await api.host.client.uploadAttachment?.(
+          const ref = await client.uploadAttachment?.(
             workspaceId,
             {
               data: file,
@@ -158,7 +168,7 @@ export function useComposerUploads({
           if (!active()) return;
           if (!ref) throw new Error(t("media.loadFailed"));
           autoRetriedRef.current.delete(matId);
-          localFiles.current.delete(matId);
+          localFiles.delete(matId);
           updateMaterials((list) =>
             list.map((m) =>
               m.id === matId && m.kind === "file" ? { ...m, status: "ready", ref, refWorkspaceId: workspaceId } : m,
@@ -167,7 +177,7 @@ export function useComposerUploads({
           return;
         }
 
-        const isLocal = isLocalMediaHost(api.host, workspaceId);
+        const isLocal = !shared && isLocalMediaHost(api.host, workspaceId);
         const releaseProcessing = await reserveImageProcessing(
           file,
           tier === "mobile" || api.platform.kind === "mobile",
@@ -219,12 +229,12 @@ export function useComposerUploads({
         if (!connected()) return;
         let ref: AttachmentRef | null = null;
         // POST verifies and deduplicates the bytes. Only probe first to avoid a remote transfer.
-        if (mat.kind === "image" && !isLocal && api.host.client.checkAttachmentByHash) {
+        if (mat.kind === "image" && !shared && !isLocal && api.host.client.checkAttachmentByHash) {
           ref = await api.host.client.checkAttachmentByHash(workspaceId, processed.sha256, signal).catch(() => null);
         }
         if (!active() || !connected()) return;
-        if (!ref && api.host.client.uploadAttachment) {
-          ref = await api.host.client.uploadAttachment(
+        if (!ref && client.uploadAttachment) {
+          ref = await client.uploadAttachment(
             workspaceId,
             {
               data: processed.blob,
@@ -243,7 +253,7 @@ export function useComposerUploads({
         if (!active()) return;
         if (!ref) throw new Error(t("media.loadFailed"));
         autoRetriedRef.current.delete(matId);
-        localFiles.current.delete(matId);
+        localFiles.delete(matId);
         const uploaded = ref;
         updateMaterials((list) =>
           list.map((m) => {
@@ -273,6 +283,8 @@ export function useComposerUploads({
     },
     [
       api.host,
+      shared,
+      localFiles,
       api.platform.kind,
       blobPrefix,
       target,
@@ -316,7 +328,7 @@ export function useComposerUploads({
         const blobKey = `${blobPrefix}${target}:${id}`;
         // The source must already be recoverable when the user switches tabs
         // while this file is still waiting for its first slot.
-        if (temporary) localFiles.current.set(id, file);
+        if (temporary) localFiles.set(id, file);
         else void draftBlobStore.put(target, blobKey, file);
         picked.push(file);
         if (isImg) {
@@ -349,6 +361,7 @@ export function useComposerUploads({
     },
     [
       api.overlays,
+      localFiles,
       gates.fileAttachment.enabled,
       gates.fileAttachment.reason,
       gates.imageInput.enabled,
@@ -416,7 +429,7 @@ export function useComposerUploads({
 
   const removeMaterial = useCallback(
     (mat: DraftMaterial) => {
-      localFiles.current.delete(mat.id);
+      localFiles.delete(mat.id);
       const ctrl = uploadControllersRef.current.get(mat.id);
       if (ctrl) {
         ctrl.abort();
@@ -427,7 +440,7 @@ export function useComposerUploads({
       }
       updateMaterials((list) => list.filter((m) => m.id !== mat.id));
     },
-    [updateMaterials],
+    [updateMaterials, localFiles],
   );
 
   useEffect(() => {
@@ -449,7 +462,7 @@ export function useComposerUploads({
     if (recovered) autoRetriedRef.current.clear();
     if (!live) return;
     for (const mat of materials) {
-      if ((mat.kind !== "image" && mat.kind !== "file") || mat.ref || (!mat.blobKey && !localFiles.current.has(mat.id)))
+      if ((mat.kind !== "image" && mat.kind !== "file") || mat.ref || (!mat.blobKey && !localFiles.has(mat.id)))
         continue;
       // Stashed and moved drafts can arrive while a file was queued on a different composer.
       if (uploadControllersRef.current.has(mat.id)) continue;
@@ -458,7 +471,7 @@ export function useComposerUploads({
       autoRetriedRef.current.add(mat.id);
       void uploadMaterial(mat);
     }
-  }, [materials, uploadMaterial, live]);
+  }, [materials, uploadMaterial, live, localFiles]);
 
   const pickers = {
     touchSplit: isTouchOrMobile,

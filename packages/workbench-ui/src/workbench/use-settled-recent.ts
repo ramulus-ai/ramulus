@@ -35,14 +35,14 @@ interface SettledSnapshot {
   map: Map<string, number>;
 }
 
-function snapshotTimestamps(agents: readonly Agent[]): Map<string, number> {
+function snapshotTimestamps(agents: readonly Pick<Agent, "id" | "updatedAt">[]): Map<string, number> {
   const map = new Map<string, number>();
   for (const a of agents) map.set(a.id, a.updatedAt);
   return map;
 }
 
 export function useSettledRecentTimestamps(
-  agents: readonly Agent[],
+  agents: readonly Pick<Agent, "id" | "updatedAt">[],
   active: boolean,
   options?: SettledRecentOptions,
 ): SettledRecentResult {

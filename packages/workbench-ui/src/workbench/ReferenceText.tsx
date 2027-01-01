@@ -4,6 +4,7 @@ import { handleRenderedMarkdownCopy } from "../model/reference-clipboard.ts";
 import { renderInlineTokenPreview } from "./inline-token-icons.tsx";
 
 interface ReferenceTextProps {
+  inert?: boolean | undefined;
   text: string;
   /** Original offsets let search keep its highlights even when a URI becomes a much shorter label. */
   renderText?: (text: string, offset: number) => ReactNode;
@@ -16,8 +17,8 @@ export function ReferenceText(props: ReferenceTextProps) {
   return <LinkedText {...props} />;
 }
 
-function LinkedText({ text, renderText, highlight }: ReferenceTextProps) {
-  const index = useScopedRamulusEntityIndex(text);
+function LinkedText({ text, renderText, highlight, inert }: ReferenceTextProps) {
+  const index = useScopedRamulusEntityIndex(inert ? null : text);
   const nodes: ReactNode[] = [];
   let last = 0;
   const appendText = (end: number) => {

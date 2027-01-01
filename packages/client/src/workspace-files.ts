@@ -40,6 +40,26 @@ export type WorkspaceFilesInvalidatedListener = (
   pathIndexChanged?: boolean,
 ) => void;
 
+export function projectWorkspaceTree(tree: WorkspaceTree): WorkspaceFileIndex {
+  const prior = treeProjections.get(tree);
+  if (prior) return prior;
+  const index: WorkspaceFileIndex = {
+    files: tree.files.map((filePath) => {
+      const slash = filePath.lastIndexOf("/");
+      return {
+        name: slash >= 0 ? filePath.slice(slash + 1) : filePath,
+        path: filePath,
+        kind: "file" as const,
+        size: null,
+      };
+    }),
+    limited: tree.truncated,
+  };
+  treeProjections.set(tree, index);
+  treePaths.set(index, new Set(tree.files));
+  return index;
+}
+
 async function scanViaTree(
   client: HostClient,
   workspaceId: string,
@@ -49,23 +69,7 @@ async function scanViaTree(
   try {
     const tree = await client.workspaceTree(workspaceId, signal);
     signal.throwIfAborted();
-    const prior = treeProjections.get(tree);
-    if (prior) return prior;
-    const index: WorkspaceFileIndex = {
-      files: tree.files.map((filePath) => {
-        const slash = filePath.lastIndexOf("/");
-        return {
-          name: slash >= 0 ? filePath.slice(slash + 1) : filePath,
-          path: filePath,
-          kind: "file" as const,
-          size: null,
-        };
-      }),
-      limited: tree.truncated,
-    };
-    treeProjections.set(tree, index);
-    treePaths.set(index, new Set(tree.files));
-    return index;
+    return projectWorkspaceTree(tree);
   } catch (error) {
     if (signal.aborted) throw error;
     if (error instanceof HostRequestError && error.status === 404) return null;

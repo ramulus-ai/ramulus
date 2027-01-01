@@ -153,6 +153,8 @@ describe("queued message editor", () => {
     const { queue, open, entry, edits } = await setup();
     await queue();
     const input = await open();
+    fireEvent.click($(".queue-editor .rich-seg button:last-child")!);
+    await find(".q-preview");
     fireEvent.click($(".queue-edit-footer [data-composer-mention]")!);
     await find('.queue-editor .tp-body [role="option"]');
     fireEvent.keyDown(input, { key: "Enter" });

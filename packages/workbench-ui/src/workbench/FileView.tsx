@@ -35,15 +35,13 @@ import { editCompanionDraft } from "../companion/companion-draft.ts";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { FileIcon, Icon } from "../icons.tsx";
+import { Icon } from "../icons.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import type { SaveClientFileMode } from "../platform.ts";
-import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
+import { useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
-import { useShortcutChord, useUi } from "../state/ui-store.ts";
+import { useUi } from "../state/ui-store.ts";
 import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
@@ -91,20 +89,12 @@ import {
   formatSelectionCopyRef,
   resolveHandoffTargets,
 } from "./model/selection-handoff.ts";
-import {
-  FileNameCopyButton,
-  type PreviewSkeletonKind,
-  PreviewSplit,
-  PreviewStatus,
-  useCopyFeedback,
-} from "./preview/Controls.tsx";
-import { PreviewHeaderProvider, usePreviewHeaderHost } from "./preview/header-slot.tsx";
+import { type PreviewSkeletonKind, PreviewStatus } from "./preview/Controls.tsx";
+import { usePreviewHeaderHost } from "./preview/header-slot.tsx";
 import { formatParsedJson, type JsonValidation, validateJson } from "./preview/json-model.ts";
 import {
-  CsvPreview,
   DocumentPreview,
   HtmlPreview,
-  JsonPreview,
   MediaPreview,
   OfficePreview,
   PdfPreview,
@@ -117,6 +107,14 @@ import { OpenHtmlButton } from "./preview/OpenHtmlButton.tsx";
 import { PreviewFileContext } from "./preview/preview-position.ts";
 import { buildSelectionTargetMenuItems } from "./preview/SelectionHandoffBar.tsx";
 import type { SourceSelection } from "./preview/SourcePreview.tsx";
+import {
+  FilePage,
+  fileReaderItems,
+  initialTextMode,
+  TextFileBody,
+  useFileSaveControls,
+  useTextFileLayout,
+} from "./preview/TextFile.tsx";
 import { useTextPreview } from "./preview/use-text-preview.tsx";
 import { useVideoTransfer, VideoDownload } from "./preview/VideoDownload.tsx";
 import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
@@ -189,13 +187,11 @@ export function FileView({
 }) {
   const api = useShell();
   const hidden = useTabHidden();
-  const tier = useFormTier();
   const splitCap = useStageSplitCapability();
   const env = useDeviceEnvironment();
   const t = useT();
   const host = useHostStore();
   const isVirtualKb = env.input.keyboardMode === "virtual";
-  const [narrowContainer, setNarrowContainer] = useState(false);
   const allWorkspaces = useHostTree((s) => s.workspaces);
   const companionId = parseCompanionFsWorkspaceId(ws);
   const specId = parseSpecFsWorkspaceId(ws);
@@ -225,15 +221,13 @@ export function FileView({
   const jsonFile = textKind === "json";
   const svg = textKind === "svg";
   const supportsSplit = markdown || markup || svg;
-  const supportsPreviewSwitch = textKind !== null;
 
-  const defaultMode: FileViewMode = jsonFile ? "source" : supportsPreviewSwitch ? "preview" : "source";
+  const defaultMode: FileViewMode = initialTextMode(textKind);
   // Each mounted view can read or edit independently; new views inherit the last choice for this file.
   const [rawMode, setViewMode] = useState<FileViewMode>(
     () => getFileViewMode(ws, path) ?? (api.ui.getState().fileSrc[fileKey(ws, path)] ? "source" : defaultMode),
   );
-  const allowSplit = supportsSplit && tier !== "mobile" && !narrowContainer;
-  const mode: FileViewMode = rawMode === "split" && !allowSplit ? "source" : rawMode;
+  const { rootRef, mode, allowSplit } = useTextFileLayout(supportsSplit, rawMode);
 
   const session = useFileSession(ws, path);
   const [reloadError, setReloadError] = useState<{
@@ -248,9 +242,7 @@ export function FileView({
   const [allowLargeOverRelay, setAllowLargeOverRelay] = useState(false);
   const [streamRead, setStreamRead] = useState<Read | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [savedToast, setSavedToast] = useState(false);
   const previewScrollSyncRef = useRef<((ratio: number) => void) | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
   const reloadCtrlRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const lastImageRef = useRef<{ ws: string; path: string; blob: Blob; mime: string } | null>(null);
@@ -266,7 +258,6 @@ export function FileView({
     setTooLarge(false);
     setRelayLargeMedia(false);
     setAllowLargeOverRelay(false);
-    setSavedToast(false);
     setViewMode(getFileViewMode(ws, path) ?? (api.ui.getState().fileSrc[fileKey(ws, path)] ? "source" : defaultMode));
   }
 
@@ -314,38 +305,6 @@ export function FileView({
       reloadCtrlRef.current = null;
     };
   }, [targetKey]);
-
-  useLayoutEffect(() => {
-    const el = rootRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let pendingWidth: number | null = null;
-    const sync = (w: number) => {
-      if (w <= 0) return;
-      // 24px hysteresis deadband around 640px prevents divider-drag mode oscillation.
-      setNarrowContainer((prev) => (prev ? w < 652 : w < 628));
-    };
-    if (el.clientWidth > 0) setNarrowContainer(el.clientWidth < 640);
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? el.clientWidth;
-      if (isShellResizing()) {
-        pendingWidth = w;
-        return;
-      }
-      sync(w);
-    });
-    const stopShellResize = subscribeShellResizing((resizing) => {
-      if (!resizing && pendingWidth !== null) {
-        const w = pendingWidth;
-        pendingWidth = null;
-        sync(w);
-      }
-    });
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      stopShellResize();
-    };
-  }, []);
 
   const setMode = useCallback(
     (next: FileViewMode) => {
@@ -826,14 +785,6 @@ export function FileView({
     }
   }, [pending, mode, setMode, markdown]);
 
-  // Brief "Saved" badge animation after save completes.
-  useEffect(() => {
-    if (!session?.savedAt) return;
-    setSavedToast(true);
-    const timer = setTimeout(() => setSavedToast(false), 1800);
-    return () => clearTimeout(timer);
-  }, [session?.savedAt]);
-
   // Keep local CodeMirror editing available offline/reconnecting so unsaved drafts are never locked out.
   // Also infer initial writability from already-loaded text content before the first session hydration commits
   // so SourcePreview never flashes a 1-frame Read-Only -> Editable toolbar layout shift on cold open.
@@ -872,15 +823,13 @@ export function FileView({
   );
 
   // Intercept configurable editor save shortcut (default ⌘S / Ctrl+S) inside this FileView.
-  const saveKbd = useShortcutChord("file-save");
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["editor"] }) === "file-save") {
-      e.preventDefault();
-      e.stopPropagation();
-      if (editable && session?.dirty) void handleSave(false);
-    }
-  };
-
+  const { handleKeyDown, saveButton, saveBanner } = useFileSaveControls(
+    session,
+    editable,
+    disconnected,
+    handleSave,
+    (content) => reloadFileSession(ws, content),
+  );
   const name = path.split("/").at(-1) ?? path;
   const dir = path.slice(0, -name.length);
   const fullPath = absoluteFilePath(ws, rootPath, path) ?? path;
@@ -888,18 +837,16 @@ export function FileView({
   const localFilePath = original.localPath;
   const reveal = localFilePath && api.platform.revealPath ? () => api.platform.revealPath?.(localFilePath) : undefined;
   const tabKey = fileKey(ws, path);
-  const nameCopy = useCopyFeedback(tabKey);
   const reloadFeedback = useReloadFeedback(tabKey, {
     onDone: () => api.overlays.toast(t("file.reloadedToast", { name }), { kind: "ok", ms: 1800 }),
   });
 
   const copyText = useCallback(
-    (text: string, okMessage: string, onCopied?: () => void) => {
+    (text: string, okMessage: string) => {
       void writeClipboardText(text).then((ok) => {
         if (!mountedRef.current) return;
         if (ok) {
           triggerHaptic(api.platform, api.ui, "light");
-          onCopied?.();
           api.overlays.toast(okMessage, { kind: "ok" });
         } else {
           api.overlays.toast(t("common.copyFailed"), { kind: "err" });
@@ -1336,19 +1283,7 @@ export function FileView({
       );
     }
 
-    const viewerItems = headerHost.getMenuItems();
     const extraViewItems: MenuItem[] = [];
-    if (allowSplit) {
-      extraViewItems.push({
-        label: t("file.split"),
-        icon: "splitR",
-        checked: mode === "split",
-        run: () => {
-          warmMode(mode === "split" ? "preview" : "split");
-          setMode(mode === "split" ? "preview" : "split");
-        },
-      });
-    }
     if (jsonFile && mode === "source" && editable && activeText !== null) {
       extraViewItems.push(
         {
@@ -1375,39 +1310,26 @@ export function FileView({
     }
 
     items.push(
-      {
-        label: companionId ? t("companion.talk") : t("file.giveToAgent"),
-        icon: companionId ? "comment" : "agent",
-        disabled: !canGiveToAgent,
-        run: () => giveToAgent(),
-      },
-      {
-        label: t("file.reload"),
-        icon: "reload",
-        disabled: disconnected || reloading,
-        run: () => void reloadFromDisk(false),
-      },
+      ...fileReaderItems({
+        api,
+        header: headerHost,
+        allowSplit,
+        mode,
+        setMode,
+        warmMode,
+        extraViewItems,
+        add: {
+          label: companionId ? t("companion.talk") : t("file.giveToAgent"),
+          icon: companionId ? "comment" : "agent",
+          disabled: !canGiveToAgent,
+          run: () => giveToAgent(),
+        },
+        reload: () => void reloadFromDisk(false),
+        reloadDisabled: disconnected || reloading,
+        copy: fileCopyItems(api, { kind: "file", workspaceId: ws, path }, rootPath),
+        copyContent: session ? () => copyText(session.draftText, t("preview.copied")) : undefined,
+      }),
     );
-
-    items.push(
-      { sep: true },
-      ...fileCopyItems(api, { kind: "file", workspaceId: ws, path }, rootPath),
-      ...(session
-        ? [
-            {
-              label: t("file.copyContent"),
-              icon: "copy" as const,
-              run: () => copyText(session.draftText, t("preview.copied")),
-            },
-          ]
-        : []),
-    );
-
-    if (viewerItems.length > 0 || extraViewItems.length > 0) {
-      items.push({ sep: true }, ...extraViewItems);
-      if (extraViewItems.length > 0 && viewerItems.length > 0) items.push({ sep: true });
-      items.push(...viewerItems);
-    }
 
     const canSplit = splitCap.mode === "full" || api.group().root.kind === "pane";
     if (canSplit) {
@@ -1572,56 +1494,54 @@ export function FileView({
   const pathTitle = hostFs ? fullPath : `${wsName}${workspace?.branch ? ` (${workspace.branch})` : ""} · ${path}`;
 
   return (
-    <PreviewHeaderProvider value={headerHost.contextValue}>
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: handles scoped ⌘S save inside active file pane */}
-      <div ref={rootRef} className="file-preview" onKeyDown={handleKeyDown}>
-        {resource.refreshing || reloading ? <div className="swr-bar" aria-hidden="true" /> : null}
-        <div className={`fv-head${embedded ? " is-embedded" : ""}`}>
+    <FilePage
+      rootRef={rootRef}
+      handleKeyDown={handleKeyDown}
+      refreshing={resource.refreshing || reloading}
+      controls={{ kind: textKind, mode, onChange: setMode, warm: warmMode, moreMenu }}
+      saveButton={saveButton}
+      header={headerHost}
+      name={name}
+      dir={hostFs ? `${rootPath}${dir}` : dir}
+      title={pathTitle}
+      resetKey={tabKey}
+      embedded={!!embedded}
+      hidePath={embedded?.hidePath}
+      leading={
+        <>
           {session?.snapshot && <span className="fv-wt-pill">{t("window.snapshot")}</span>}
           {embedded?.headerLeading ? <div className="fv-embedded-lead">{embedded.headerLeading}</div> : null}
-          {!embedded?.hidePath ? (
-            <>
-              <span className="fv-icon" aria-hidden="true">
-                <FileIcon name={name} />
-              </span>
-              {showWorkspaceBadge ? (
-                siblings.length > 0 || isCrossWorkspace ? (
-                  <button
-                    type="button"
-                    className={`fv-wt-pill${isCrossWorkspace ? " is-cross" : ""}`}
-                    aria-haspopup="menu"
-                    data-tip={
-                      siblings.length > 0
-                        ? `${wsName} (${wsBadgeLabel}) · ${t("wt.familyCount", { n: wtFamily.length })}`
-                        : t("file.crossWorkspace", { ws: wsName })
-                    }
-                    onClick={(e) => openWorktreeContextMenu(e.currentTarget)}
-                  >
-                    <Icon name={workspace?.git || workspace?.branch ? "branch" : "folder"} cls="xs" />
-                    <span className="fv-wt-lbl">{wsBadgeLabel}</span>
-                    {wtFamily.length > 1 ? <span className="fv-wt-n num">{wtFamily.length}</span> : null}
-                    <Icon name="down" cls="xs" />
-                  </button>
-                ) : (
-                  <span className="fv-wt-pill" title={wsName}>
-                    <Icon name="branch" cls="xs" />
-                    <span className="fv-wt-lbl">{wsBadgeLabel}</span>
-                  </span>
-                )
-              ) : null}
-              <span className="fv-path" title={pathTitle}>
-                {hostFs || dir ? <span className="fv-dir">{hostFs ? `${rootPath}${dir}` : dir}</span> : null}
-                <FileNameCopyButton
-                  name={name}
-                  resetKey={tabKey}
-                  copied={nameCopy.copied}
-                  onClick={() => copyText(name, t("file.nameCopied"), nameCopy.markCopied)}
-                />
-              </span>
-            </>
-          ) : null}
-
-          <div className="fv-slot" ref={headerHost.slotRef} />
+        </>
+      }
+      badge={
+        showWorkspaceBadge ? (
+          siblings.length > 0 || isCrossWorkspace ? (
+            <button
+              type="button"
+              className={`fv-wt-pill${isCrossWorkspace ? " is-cross" : ""}`}
+              aria-haspopup="menu"
+              data-tip={
+                siblings.length > 0
+                  ? `${wsName} (${wsBadgeLabel}) · ${t("wt.familyCount", { n: wtFamily.length })}`
+                  : t("file.crossWorkspace", { ws: wsName })
+              }
+              onClick={(e) => openWorktreeContextMenu(e.currentTarget)}
+            >
+              <Icon name={workspace?.git || workspace?.branch ? "branch" : "folder"} cls="xs" />
+              <span className="fv-wt-lbl">{wsBadgeLabel}</span>
+              {wtFamily.length > 1 ? <span className="fv-wt-n num">{wtFamily.length}</span> : null}
+              <Icon name="down" cls="xs" />
+            </button>
+          ) : (
+            <span className="fv-wt-pill" title={wsName}>
+              <Icon name="branch" cls="xs" />
+              <span className="fv-wt-lbl">{wsBadgeLabel}</span>
+            </span>
+          )
+        ) : null
+      }
+      actions={
+        <>
           {markup && read?.kind === "text" && activeText !== null ? (
             <OpenHtmlButton
               key={`open-html:${targetKey}`}
@@ -1636,422 +1556,293 @@ export function FileView({
           ) : !noPreview && !unauthorized ? (
             <FileActions key={targetKey} source={downloadSource} revealPath={localFilePath} canDownload={canDownload} />
           ) : null}
+        </>
+      }
+    >
+      {disconnected ? (
+        <div className="preview-notice" role="status">
+          {isTextBacked && session ? t("file.offlineDraft") : t("changes.offline")}
+        </div>
+      ) : null}
 
-          {session?.dirty ? (
-            <button
-              type="button"
-              className="btn sm primary fv-save"
-              disabled={!editable || session.saving || disconnected}
-              data-tip={disconnected ? t("file.offlineSaveHint") : undefined}
-              data-kbd={isVirtualKb ? undefined : saveKbd}
-              onClick={() => void handleSave(false)}
-            >
-              {session.saving ? <span className="spin" /> : <Icon name="check" cls="sm" />}
-              {session.saving ? t("file.saving") : t("file.save")}
-            </button>
-          ) : savedToast ? (
-            <span className="fv-saved-pill" role="status">
-              <Icon name="check" cls="sm" />
-              {t("file.saved")}
-            </span>
-          ) : null}
-
-          {supportsPreviewSwitch ? (
-            <fieldset className="seg preview-mode" aria-label={t("file.view")}>
-              {jsonFile ? (
-                <>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "source"}
-                    onPointerEnter={() => warmMode("source")}
-                    onFocus={() => warmMode("source")}
-                    onClick={() => setMode("source")}
-                  >
-                    {t("file.source")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "preview"}
-                    onPointerEnter={() => warmMode("preview")}
-                    onFocus={() => warmMode("preview")}
-                    onClick={() => setMode("preview")}
-                  >
-                    {t("preview.tree")}
-                  </button>
-                </>
-              ) : delimited ? (
-                <>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "preview"}
-                    onPointerEnter={() => warmMode("preview")}
-                    onFocus={() => warmMode("preview")}
-                    onClick={() => setMode("preview")}
-                  >
-                    {t("preview.table")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "source"}
-                    onPointerEnter={() => warmMode("source")}
-                    onFocus={() => warmMode("source")}
-                    onClick={() => setMode("source")}
-                  >
-                    {t("file.source")}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "preview"}
-                    onPointerEnter={() => warmMode("preview")}
-                    onFocus={() => warmMode("preview")}
-                    onClick={() => setMode("preview")}
-                  >
-                    {t("file.preview")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "source"}
-                    onPointerEnter={() => warmMode("source")}
-                    onFocus={() => warmMode("source")}
-                    onClick={() => setMode("source")}
-                  >
-                    {t("file.source")}
-                  </button>
-                </>
-              )}
-            </fieldset>
-          ) : null}
-
+      {saveBanner ? (
+        saveBanner
+      ) : staleRefreshError ? (
+        <div className="preview-banner preview-error-bar" role="alert">
+          <Icon name="info" cls="sm" />
+          <span className="preview-banner-text">{t("file.reloadFailed", { message: staleRefreshError })}</span>
           <button
             type="button"
-            className="ibtn"
-            data-tip={t("common.more")}
-            aria-label={t("file.actions")}
-            aria-haspopup="menu"
-            onClick={(e) => moreMenu(e.currentTarget)}
+            className="btn xs ghost"
+            disabled={disconnected || reloading}
+            onClick={() => void reloadFromDisk(true)}
           >
-            <Icon name="more" cls="sm" />
+            {reloading ? <span className="spin" /> : null}
+            {t("common.retry")}
           </button>
         </div>
+      ) : null}
 
-        {disconnected ? (
-          <div className="preview-notice" role="status">
-            {isTextBacked && session ? t("file.offlineDraft") : t("changes.offline")}
-          </div>
-        ) : null}
-
-        {session?.conflict ? (
-          <div className="preview-banner preview-conflict" role="alert">
-            <Icon name="info" cls="sm" />
-            <span className="preview-banner-text">{t("file.conflictNotice")}</span>
-            <div className="preview-banner-acts">
-              <button
-                type="button"
-                className="btn xs ghost"
-                onClick={() => {
-                  if (session.conflict) reloadFileSession(ws, session.conflict);
-                }}
-              >
-                {t("file.conflictReload")}
-              </button>
-              <button type="button" className="btn xs primary" onClick={() => void handleSave(true)}>
-                {t("file.conflictOverwrite")}
-              </button>
-            </div>
-          </div>
-        ) : session?.saveError ? (
-          <div className="preview-banner preview-error-bar" role="alert">
-            <Icon name="info" cls="sm" />
-            <span className="preview-banner-text">{session.saveError}</span>
-            <button
-              type="button"
-              className="btn xs ghost"
-              disabled={disconnected}
-              onClick={() => void handleSave(false)}
-            >
-              {t("common.retry")}
-            </button>
-          </div>
-        ) : staleRefreshError ? (
-          <div className="preview-banner preview-error-bar" role="alert">
-            <Icon name="info" cls="sm" />
-            <span className="preview-banner-text">{t("file.reloadFailed", { message: staleRefreshError })}</span>
-            <button
-              type="button"
-              className="btn xs ghost"
-              disabled={disconnected || reloading}
-              onClick={() => void reloadFromDisk(true)}
-            >
-              {reloading ? <span className="spin" /> : null}
-              {t("common.retry")}
-            </button>
-          </div>
-        ) : null}
-
-        {!unauthorized ? (
-          <Suspense fallback={<PreviewStatus skeletonKind={skeletonKind} />}>
-            {directImagePreview ? (
-              <MediaPreview
-                key={attempt}
-                blob={directImagePreview.blob}
-                rawBlob={imageOriginal}
-                onDownload={downloadFile}
-                localPath={useDraft ? null : localFilePath}
-                onReveal={reveal}
-                mime={directImagePreview.mime}
-                kind="image"
-                name={name}
-                retry={availableRetry}
-                loading={directImagePreview.loading || !imageReady}
-                cacheKey={directImagePreview.cacheKey}
-                siblingImages={siblingImages}
-                currentPath={path}
-                onSelectSibling={handleSelectSiblingImage}
-                onPrefetchSibling={handlePrefetchSiblingImage}
-                onOpenLightbox={handleOpenImageLightbox}
-                keyboardActive={previewKeyboardActive}
-              />
-            ) : !read ? (
-              disconnected ? null : (
-                <PreviewStatus skeletonKind={skeletonKind} />
-              )
-            ) : read.kind === "error" ? (
-              <PreviewStatus
-                title={read.relayLargeMedia ? t("preview.relayLargeMediaTitle") : undefined}
-                tone={read.relayLargeMedia ? "info" : "error"}
-                error={
-                  read.relayLargeMedia
-                    ? t("preview.relayLargeMediaBody")
-                    : read.tooLarge && format
-                      ? t("preview.fileLimit", { size: formatSize(format.maxBytes) })
-                      : read.message
-                }
-                retry={read.relayLargeMedia ? undefined : availableRetry}
-                extraActions={
-                  transfer || read.relayLargeMedia || colonRecovery || siblings.length > 0 ? (
-                    <>
-                      {transfer ? <VideoDownload transfer={transfer} inline /> : null}
-                      {read.relayLargeMedia ? (
-                        <button
-                          type="button"
-                          className="btn sm primary"
-                          onClick={() => {
-                            setRelayLargeMedia(false);
-                            setReloadError(null);
-                            setStreamRead(null);
-                            setAllowLargeOverRelay(true);
-                          }}
-                        >
-                          {t("preview.relayLargeMediaLoad")}
-                        </button>
-                      ) : null}
-                      {colonRecovery ? (
-                        <button
-                          type="button"
-                          className="btn sm primary"
-                          onClick={() =>
-                            openWorkspaceFile(api, {
-                              workspaceId: ws,
-                              path: colonRecovery.path,
-                              line: colonRecovery.location.line,
-                              col: colonRecovery.location.col,
-                              endLine: colonRecovery.location.endLine,
-                              replaceKey: fileKey(ws, path),
-                            })
-                          }
-                        >
-                          {t("file.recoverLineLink", {
+      {!unauthorized ? (
+        <Suspense fallback={<PreviewStatus skeletonKind={skeletonKind} />}>
+          {directImagePreview ? (
+            <MediaPreview
+              key={attempt}
+              blob={directImagePreview.blob}
+              rawBlob={imageOriginal}
+              onDownload={downloadFile}
+              localPath={useDraft ? null : localFilePath}
+              onReveal={reveal}
+              mime={directImagePreview.mime}
+              kind="image"
+              name={name}
+              retry={availableRetry}
+              loading={directImagePreview.loading || !imageReady}
+              cacheKey={directImagePreview.cacheKey}
+              siblingImages={siblingImages}
+              currentPath={path}
+              onSelectSibling={handleSelectSiblingImage}
+              onPrefetchSibling={handlePrefetchSiblingImage}
+              onOpenLightbox={handleOpenImageLightbox}
+              keyboardActive={previewKeyboardActive}
+            />
+          ) : !read ? (
+            disconnected ? null : (
+              <PreviewStatus skeletonKind={skeletonKind} />
+            )
+          ) : read.kind === "error" ? (
+            <PreviewStatus
+              title={read.relayLargeMedia ? t("preview.relayLargeMediaTitle") : undefined}
+              tone={read.relayLargeMedia ? "info" : "error"}
+              error={
+                read.relayLargeMedia
+                  ? t("preview.relayLargeMediaBody")
+                  : read.tooLarge && format
+                    ? t("preview.fileLimit", { size: formatSize(format.maxBytes) })
+                    : read.message
+              }
+              retry={read.relayLargeMedia ? undefined : availableRetry}
+              extraActions={
+                transfer || read.relayLargeMedia || colonRecovery || siblings.length > 0 ? (
+                  <>
+                    {transfer ? <VideoDownload transfer={transfer} inline /> : null}
+                    {read.relayLargeMedia ? (
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={() => {
+                          setRelayLargeMedia(false);
+                          setReloadError(null);
+                          setStreamRead(null);
+                          setAllowLargeOverRelay(true);
+                        }}
+                      >
+                        {t("preview.relayLargeMediaLoad")}
+                      </button>
+                    ) : null}
+                    {colonRecovery ? (
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={() =>
+                          openWorkspaceFile(api, {
+                            workspaceId: ws,
                             path: colonRecovery.path,
-                            line: colonRecovery.location.line ?? 1,
-                          })}
-                        </button>
-                      ) : null}
-                      {siblings.slice(0, 3).map((sib) => (
-                        <button
-                          key={sib.id}
-                          type="button"
-                          className="btn sm"
-                          onClick={() =>
-                            openWorkspaceFile(api, {
-                              workspaceId: sib.id,
-                              path,
-                              replaceKey: fileKey(ws, path),
-                            })
-                          }
-                        >
-                          <Icon name="branch" cls="xs" />
-                          <span>{t("wt.openFileIn", { branch: sib.branch || sib.name })}</span>
-                        </button>
-                      ))}
-                    </>
-                  ) : undefined
-                }
-              />
-            ) : read.kind === "text" && noPreview ? (
-              <PreviewStatus
-                tone="info"
-                title={name}
-                error={formatSize(read.content.size)}
-                extraActions={
-                  <FileActions
-                    key={targetKey}
-                    source={downloadSource}
-                    revealPath={localFilePath}
-                    canDownload={canDownload}
-                    labeled
-                  />
-                }
-              />
-            ) : read.kind === "text" ? (
-              <TextSurface
-                file={textFile ?? read.content}
-                previewText={previewText}
-                previewStatus={preview.status}
-                rawSvgBlob={rawSvgBlob}
-                ws={ws}
-                path={path}
-                paneId={paneId}
-                name={name}
-                mode={mode}
-                markdown={markdown}
-                markup={markup}
-                delimited={delimited}
-                jsonValidation={currentJson}
-                svg={svg}
-                svgLiveBlob={svgLiveBlob}
-                debouncedText={debouncedText}
-                activeText={activeText}
-                editable={editable}
-                dirty={!!session?.dirty}
-                saving={!!session?.saving}
-                syncSeq={session?.syncSeq ?? 0}
-                pendingLine={pending}
-                initialViewState={initialViewState}
-                onUnmountViewState={handleSaveViewState}
-                previewScrollSyncRef={previewScrollSyncRef}
-                jsonTools={jsonTools}
-                siblingImages={siblingImages}
-                onSelectSiblingImage={handleSelectSiblingImage}
-                onPrefetchSiblingImage={handlePrefetchSiblingImage}
-                imageLoading={svg && !imageReady}
-                onOpenImageLightbox={handleOpenImageLightbox}
-                keyboardActive={previewKeyboardActive}
-                onScrollRatio={handleEditorScrollRatio}
-                onCursorLine={handleCursorLine}
-                onLineConsumed={handleLineConsumed}
-                onChange={handleDraftChange}
-                onChangeSync={handleDraftSync}
-                onSave={handleSaveShortcut}
-                localPath={localFilePath}
-                onDownload={downloadFile}
-                fullPath={fullPath}
-                sourceBranch={workspace?.branch ?? null}
-                canSendSelection={canGiveToAgent}
-                onSendSelection={canGiveToAgent ? giveToAgent : undefined}
-                onSendJsonNode={canGiveToAgent ? handleSendJsonNode : undefined}
-                onJumpToLine={handleJumpToLine}
-                retry={availableRetry}
-              />
-            ) : read.kind === "stream" || read.kind === "playback" ? (
-              format?.kind === "pdf" && read.kind === "stream" ? (
-                <PdfPreview
-                  key={attempt}
-                  workspaceFile={{ ws, path }}
-                  streamUrl={read.url}
-                  streamSize={read.size}
-                  streamEtag={read.etag}
-                  name={name}
-                  retry={availableRetry}
-                  onDownload={downloadFile}
-                  keyboardActive={previewKeyboardActive}
+                            line: colonRecovery.location.line,
+                            col: colonRecovery.location.col,
+                            endLine: colonRecovery.location.endLine,
+                            replaceKey: fileKey(ws, path),
+                          })
+                        }
+                      >
+                        {t("file.recoverLineLink", {
+                          path: colonRecovery.path,
+                          line: colonRecovery.location.line ?? 1,
+                        })}
+                      </button>
+                    ) : null}
+                    {siblings.slice(0, 3).map((sib) => (
+                      <button
+                        key={sib.id}
+                        type="button"
+                        className="btn sm"
+                        onClick={() =>
+                          openWorkspaceFile(api, {
+                            workspaceId: sib.id,
+                            path,
+                            replaceKey: fileKey(ws, path),
+                          })
+                        }
+                      >
+                        <Icon name="branch" cls="xs" />
+                        <span>{t("wt.openFileIn", { branch: sib.branch || sib.name })}</span>
+                      </button>
+                    ))}
+                  </>
+                ) : undefined
+              }
+            />
+          ) : read.kind === "text" && noPreview ? (
+            <PreviewStatus
+              tone="info"
+              title={name}
+              error={formatSize(read.content.size)}
+              extraActions={
+                <FileActions
+                  key={targetKey}
+                  source={downloadSource}
+                  revealPath={localFilePath}
+                  canDownload={canDownload}
+                  labeled
                 />
-              ) : format?.kind === "video" || format?.kind === "audio" ? (
-                <MediaPreview
-                  key={attempt}
-                  streamUrl={read.kind === "stream" ? read.url : undefined}
-                  streamSize={read.kind === "stream" ? read.size : read.playback.size}
-                  playback={read.kind === "playback" ? read.playback : undefined}
-                  transfer={transfer}
-                  hasAudioHint={read.kind === "playback" ? read.playback.hasAudio : undefined}
-                  onDownload={downloadFile}
-                  recoverPlayback={read.kind === "stream" ? recoverPlayback : undefined}
-                  localPath={localFilePath}
-                  onReveal={reveal}
-                  mime={format.mime}
-                  kind={format.kind}
-                  name={name}
-                  retry={availableRetry}
-                  keyboardActive={previewKeyboardActive}
-                />
-              ) : null
-            ) : read.kind === "range" ? (
-              format?.kind === "pdf" ? (
-                <PdfPreview
-                  key={attempt}
-                  workspaceFile={{ ws, path }}
-                  streamSize={read.size}
-                  streamEtag={read.etag}
-                  readRange={readPdfRange}
-                  name={name}
-                  retry={availableRetry}
-                  onDownload={downloadFile}
-                  keyboardActive={previewKeyboardActive}
-                />
-              ) : null
-            ) : format?.kind === "pdf" ? (
+              }
+            />
+          ) : read.kind === "text" ? (
+            <TextSurface
+              file={textFile ?? read.content}
+              previewText={previewText}
+              previewStatus={preview.status}
+              rawSvgBlob={rawSvgBlob}
+              ws={ws}
+              path={path}
+              paneId={paneId}
+              name={name}
+              mode={mode}
+              markdown={markdown}
+              markup={markup}
+              delimited={delimited}
+              jsonValidation={currentJson}
+              svg={svg}
+              svgLiveBlob={svgLiveBlob}
+              debouncedText={debouncedText}
+              activeText={activeText}
+              editable={editable}
+              dirty={!!session?.dirty}
+              saving={!!session?.saving}
+              syncSeq={session?.syncSeq ?? 0}
+              pendingLine={pending}
+              initialViewState={initialViewState}
+              onUnmountViewState={handleSaveViewState}
+              previewScrollSyncRef={previewScrollSyncRef}
+              jsonTools={jsonTools}
+              siblingImages={siblingImages}
+              onSelectSiblingImage={handleSelectSiblingImage}
+              onPrefetchSiblingImage={handlePrefetchSiblingImage}
+              imageLoading={svg && !imageReady}
+              onOpenImageLightbox={handleOpenImageLightbox}
+              keyboardActive={previewKeyboardActive}
+              onScrollRatio={handleEditorScrollRatio}
+              onCursorLine={handleCursorLine}
+              onLineConsumed={handleLineConsumed}
+              onChange={handleDraftChange}
+              onChangeSync={handleDraftSync}
+              onSave={handleSaveShortcut}
+              localPath={localFilePath}
+              onDownload={downloadFile}
+              fullPath={fullPath}
+              sourceBranch={workspace?.branch ?? null}
+              canSendSelection={canGiveToAgent}
+              onSendSelection={canGiveToAgent ? giveToAgent : undefined}
+              onSendJsonNode={canGiveToAgent ? handleSendJsonNode : undefined}
+              onJumpToLine={handleJumpToLine}
+              retry={availableRetry}
+            />
+          ) : read.kind === "stream" || read.kind === "playback" ? (
+            format?.kind === "pdf" && read.kind === "stream" ? (
               <PdfPreview
                 key={attempt}
                 workspaceFile={{ ws, path }}
-                file={read.content}
+                streamUrl={read.url}
+                streamSize={read.size}
+                streamEtag={read.etag}
                 name={name}
                 retry={availableRetry}
                 onDownload={downloadFile}
                 keyboardActive={previewKeyboardActive}
               />
-            ) : format?.kind === "docx" || format?.kind === "xlsx" || format?.kind === "pptx" ? (
-              <OfficePreview
-                key={attempt}
-                file={read.content}
-                kind={format.kind}
-                ws={ws}
-                path={path}
-                paneId={paneId}
-                fullPath={fullPath}
-                sourceBranch={workspace?.branch ?? null}
-                canSendSelection={canGiveToAgent}
-                retry={availableRetry}
-                keyboardActive={previewKeyboardActive}
-              />
-            ) : format ? (
+            ) : format?.kind === "video" || format?.kind === "audio" ? (
               <MediaPreview
                 key={attempt}
-                blob={read.content}
-                rawBlob={read.content}
+                streamUrl={read.kind === "stream" ? read.url : undefined}
+                streamSize={read.kind === "stream" ? read.size : read.playback.size}
+                playback={read.kind === "playback" ? read.playback : undefined}
                 transfer={transfer}
+                hasAudioHint={read.kind === "playback" ? read.playback.hasAudio : undefined}
                 onDownload={downloadFile}
-                recoverPlayback={recoverPlayback}
+                recoverPlayback={read.kind === "stream" ? recoverPlayback : undefined}
                 localPath={localFilePath}
                 onReveal={reveal}
                 mime={format.mime}
                 kind={format.kind}
                 name={name}
                 retry={availableRetry}
-                cacheKey={format.kind === "image" ? `${ws}:${path}` : undefined}
-                siblingImages={format.kind === "image" ? siblingImages : undefined}
-                currentPath={format.kind === "image" ? path : undefined}
-                onSelectSibling={format.kind === "image" ? handleSelectSiblingImage : undefined}
-                onPrefetchSibling={format.kind === "image" ? handlePrefetchSiblingImage : undefined}
-                onOpenLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
               />
-            ) : null}
-          </Suspense>
-        ) : null}
-      </div>
-    </PreviewHeaderProvider>
+            ) : null
+          ) : read.kind === "range" ? (
+            format?.kind === "pdf" ? (
+              <PdfPreview
+                key={attempt}
+                workspaceFile={{ ws, path }}
+                streamSize={read.size}
+                streamEtag={read.etag}
+                readRange={readPdfRange}
+                name={name}
+                retry={availableRetry}
+                onDownload={downloadFile}
+                keyboardActive={previewKeyboardActive}
+              />
+            ) : null
+          ) : format?.kind === "pdf" ? (
+            <PdfPreview
+              key={attempt}
+              workspaceFile={{ ws, path }}
+              file={read.content}
+              name={name}
+              retry={availableRetry}
+              onDownload={downloadFile}
+              keyboardActive={previewKeyboardActive}
+            />
+          ) : format?.kind === "docx" || format?.kind === "xlsx" || format?.kind === "pptx" ? (
+            <OfficePreview
+              key={attempt}
+              file={read.content}
+              kind={format.kind}
+              ws={ws}
+              path={path}
+              paneId={paneId}
+              fullPath={fullPath}
+              sourceBranch={workspace?.branch ?? null}
+              canSendSelection={canGiveToAgent}
+              retry={availableRetry}
+              keyboardActive={previewKeyboardActive}
+            />
+          ) : format ? (
+            <MediaPreview
+              key={attempt}
+              blob={read.content}
+              rawBlob={read.content}
+              transfer={transfer}
+              onDownload={downloadFile}
+              recoverPlayback={recoverPlayback}
+              localPath={localFilePath}
+              onReveal={reveal}
+              mime={format.mime}
+              kind={format.kind}
+              name={name}
+              retry={availableRetry}
+              cacheKey={format.kind === "image" ? `${ws}:${path}` : undefined}
+              siblingImages={format.kind === "image" ? siblingImages : undefined}
+              currentPath={format.kind === "image" ? path : undefined}
+              onSelectSibling={format.kind === "image" ? handleSelectSiblingImage : undefined}
+              onPrefetchSibling={format.kind === "image" ? handlePrefetchSiblingImage : undefined}
+              onOpenLightbox={handleOpenImageLightbox}
+              keyboardActive={previewKeyboardActive}
+            />
+          ) : null}
+        </Suspense>
+      ) : null}
+    </FilePage>
   );
 }
 
@@ -2158,29 +1949,7 @@ function TextSurface({
   const previewFile = useMemo(() => ({ ws, path, version: file.version }), [ws, path, file.version]);
   const supportsSplit = markdown || markup || svg;
 
-  // Keep Source and live Preview mounted across mode switches once visited so CodeMirror undo/scroll/folds
-  // and rendered Mermaid/KaTeX/DOM preview state survive Preview <-> Split <-> Source transitions cleanly.
   const visitKey = `${ws}\0${path}\0${supportsSplit ? 1 : 0}`;
-  const [visited, setVisited] = useState(() => ({
-    key: visitKey,
-    source: !supportsSplit || mode !== "preview",
-    preview: supportsSplit && mode !== "source",
-  }));
-  const visitedSource =
-    visited.key === visitKey
-      ? visited.source || !supportsSplit || mode !== "preview"
-      : !supportsSplit || mode !== "preview";
-  const visitedPreview =
-    visited.key === visitKey
-      ? visited.preview || (supportsSplit && mode !== "source")
-      : supportsSplit && mode !== "source";
-
-  useEffect(() => {
-    if (visited.key !== visitKey || visited.source !== visitedSource || visited.preview !== visitedPreview) {
-      setVisited({ key: visitKey, source: visitedSource, preview: visitedPreview });
-    }
-  }, [visitKey, visited.key, visited.preview, visited.source, visitedPreview, visitedSource]);
-
   // Freeze secondary preview inputs while hidden in pure Source mode so keystrokes never re-parse hidden DOM.
   const lastPreviewRef = useRef<string | null>(null);
   const livePreview = mode === "source" ? lastPreviewRef.current : mode === "split" ? debouncedText : previewText;
@@ -2273,7 +2042,6 @@ function TextSurface({
       />
     ) : markup ? (
       <HtmlPreview
-        key={visitKey}
         html={livePreview ?? ""}
         status={previewStatus}
         ws={ws}
@@ -2313,35 +2081,27 @@ function TextSurface({
 
   return (
     <PreviewFileContext.Provider value={previewFile}>
-      {supportsSplit ? (
-        <PreviewSplit
-          layout={mode === "split" ? "split" : mode === "source" ? "primary" : "secondary"}
-          primary={
-            visitedSource ? (
-              <>
-                {truncatedNotice}
-                {editorNode(mode === "split")}
-              </>
-            ) : null
-          }
-          secondary={visitedPreview ? secondaryPreviewNode : null}
-        />
-      ) : mode === "preview" && previewStatus ? (
-        previewStatus
-      ) : delimited && mode === "preview" && previewText !== null ? (
-        <CsvPreview text={previewText} path={path} editable={editable} onChange={onChangeSync} />
-      ) : jsonValidation && mode === "preview" ? (
-        <JsonPreview
-          validation={jsonValidation}
-          onJumpToLine={file.truncated ? undefined : onJumpToLine}
-          onSendNode={onSendJsonNode}
-        />
-      ) : (
-        <>
-          {truncatedNotice}
-          {editorNode(false)}
-        </>
-      )}
+      <TextFileBody
+        key={visitKey}
+        path={path}
+        mode={mode}
+        split={supportsSplit}
+        previewStatus={previewStatus}
+        previewText={previewText}
+        delimited={delimited}
+        json={jsonValidation}
+        editable={editable}
+        onChange={onChangeSync}
+        onJumpToLine={file.truncated ? undefined : onJumpToLine}
+        onSendNode={onSendJsonNode}
+        source={
+          <>
+            {truncatedNotice}
+            {editorNode(mode === "split")}
+          </>
+        }
+        preview={secondaryPreviewNode}
+      />
     </PreviewFileContext.Provider>
   );
 }

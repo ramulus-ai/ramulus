@@ -2546,3 +2546,29 @@ export function useLiveArrivals(
 ): Set<string> {
   return useThreadArrivals(agentId, ready, entryIds, isCached).freshIds;
 }
+
+// Count each new reply once. Streaming edits, tools and history prepends are not new messages.
+export function useUnseenReplies(
+  agentId: string,
+  replies: readonly string[],
+  fresh: ReadonlySet<string>,
+  reading: boolean,
+) {
+  const [count, setCount] = useState(0);
+  const previous = useRef({ agentId, fresh, reading });
+  useEffect(() => {
+    const prev = previous.current;
+    previous.current = { agentId, fresh, reading };
+    if (!reading || !prev.reading || prev.agentId !== agentId) {
+      setCount(0);
+      return;
+    }
+    if (fresh === prev.fresh || !fresh.size) return;
+    let added = 0;
+    for (const id of replies) {
+      if (fresh.has(id) && !prev.fresh.has(id)) added++;
+    }
+    if (added) setCount((n) => n + added);
+  }, [agentId, replies, fresh, reading]);
+  return reading ? count : 0;
+}

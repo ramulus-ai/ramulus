@@ -31,6 +31,7 @@ import {
   type FileOpenTargetOptions,
   handleRenderedMarkdownCopy,
   type InlineFileContext,
+  Markdown,
   openEntityChipContextMenu,
   sanitizeInlineMarkdownHtml,
   sanitizeMarkdownHtml,
@@ -579,6 +580,8 @@ export function compactUserPreviewText(text: string): string {
 }
 
 export interface UserMessageContentProps {
+  /** Render only formatting without private entity lookup, active links or embeds. */
+  inert?: boolean;
   text: string;
   mentions?: readonly Mention[] | undefined;
   /** When true, displays exact raw source text with clickable mentions instead of Markdown rendering. */
@@ -606,6 +609,7 @@ export interface UserMessageContentProps {
 export const UserMessageContent = memo(function UserMessageContent({
   text,
   mentions = [],
+  inert = false,
   rawMode = false,
   foldable = true,
   forceExpanded = false,
@@ -629,7 +633,7 @@ export const UserMessageContent = memo(function UserMessageContent({
     const agents = mentions.filter((m) => m.kind === "agent").map((m) => m.ref);
     return agents.length ? [...extractRamulusEntityCandidates(text), ...agents] : text;
   }, [text, mentions]);
-  const entityIndex = useScopedRamulusEntityIndex(candidates);
+  const entityIndex = useScopedRamulusEntityIndex(inert ? null : candidates);
   const requestFiles = useContext(WorkspaceFileLookupContext);
   const knownFiles = explicitKnownFiles;
   const rootRef = useRef<HTMLDivElement>(null);
@@ -777,7 +781,7 @@ export const UserMessageContent = memo(function UserMessageContent({
     [],
   );
 
-  const goalCmd = extractGoalCommand(text, mentions, rawMode);
+  const goalCmd = !inert && extractGoalCommand(text, mentions, rawMode);
   const strippedGoal = goalCmd && !goalCmd.isControl ? goalCmd : null;
   const body = strippedGoal ? strippedGoal.body : text;
   const { protectedText, slots } = useMemo(() => {
@@ -786,19 +790,24 @@ export const UserMessageContent = memo(function UserMessageContent({
   }, [body, entityIndex, mentions, workspaces]);
 
   const envelopeSplit = useMemo(() => {
-    if (rawMode || !protectedText || (!protectedText.includes("<") && !protectedText.includes("ramulus:human:"))) {
+    if (
+      inert ||
+      rawMode ||
+      !protectedText ||
+      (!protectedText.includes("<") && !protectedText.includes("ramulus:human:"))
+    ) {
       return null;
     }
     const segs = extractProtocolEnvelopes(protectedText);
     return segs.some((s) => s.kind === "envelope") ? segs : null;
-  }, [protectedText, rawMode]);
+  }, [inert, protectedText, rawMode]);
 
   const parsed = useMemo(() => {
-    if (rawMode || !protectedText || envelopeSplit) {
+    if (inert || rawMode || !protectedText || envelopeSplit) {
       return { blocks: [] as ParsedUserBlock[], links: EMPTY_LINKS, linksKey: "" };
     }
     return parseUserPromptCached(protectedText);
-  }, [envelopeSplit, protectedText, rawMode]);
+  }, [inert, envelopeSplit, protectedText, rawMode]);
 
   const fileCtx = useMemo<InlineFileContext | undefined>(
     () => (workspaceId || workspacePath || workspaces?.length ? { workspaceId, workspacePath, workspaces } : undefined),
@@ -945,6 +954,8 @@ export const UserMessageContent = memo(function UserMessageContent({
               onOpenWorkspace={onOpenWorkspace}
             />
           </div>
+        ) : inert ? (
+          <Markdown inert text={text} cls={modeChanged ? "prose-u user-mode-in" : "prose-u"} onCopy={onCopy} />
         ) : (
           /* biome-ignore lint/a11y/noStaticElementInteractions: delegates anchor & mention clicks inside rendered user markdown */
           /* biome-ignore lint/a11y/useKeyWithClickEvents: inner anchors and buttons receive native keyboard activation */

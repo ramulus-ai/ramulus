@@ -1,6 +1,6 @@
 import { computeHighlightRanges } from "@ramulus/core";
 import { type RefObject, useEffect } from "react";
-import { threadScrollScale } from "./use-thread-scroll.ts";
+import { type ThreadReadingAnchor, threadReadingInset, threadScrollScale } from "./use-thread-scroll.ts";
 
 const CSS_HIGHLIGHT_ALL = "ramulus-find";
 const CSS_HIGHLIGHT_ACTIVE = "ramulus-find-active";
@@ -23,6 +23,17 @@ function getCssHighlightApi(): { registry: CssHighlightRegistryLike; HighlightCl
   const HighlightClass = (globalThis as { Highlight?: HighlightCtor }).Highlight;
   if (!cssObj?.highlights || typeof HighlightClass !== "function") return null;
   return { registry: cssObj.highlights, HighlightClass };
+}
+
+export function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
+  const row = scroller.querySelector<HTMLElement>(`[data-find-entry="${escapeFindAttr(anchor.entryId)}"]`);
+  if (!row) return undefined;
+  const rect = row.getBoundingClientRect();
+  if (rect.height <= 0) return undefined;
+  const viewport = scroller.getBoundingClientRect();
+  const scale = threadScrollScale(scroller, viewport.height);
+  const offset = Math.max(anchor.offset, 1 - rect.height / scale);
+  return scroller.scrollTop + (rect.top - viewport.top) / scale - threadReadingInset(scroller) - offset;
 }
 
 export function firstFindRange(entry: HTMLElement, needles: readonly string[]): Range | undefined {

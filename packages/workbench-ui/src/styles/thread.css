@@ -4699,9 +4699,9 @@ section[data-activity="closing"] {
   pointer-events: none;
   z-index: 4;
 }
-/* The touch quote toolbar uses the same bottom edge. Give it sole
-   ownership of the hit area until the user dismisses the selection. */
-.conv .jump-dock:has(+ .sel-handoff-dock) {
+/* The quote toolbar and composer suggestions share the jump button's hit area. */
+.conv .jump-dock:has(+ .sel-handoff-dock),
+.conv > .scroll-stage:has(+ .dock .trigger-pop) > .jump-dock {
   display: none;
 }
 .jump-target {

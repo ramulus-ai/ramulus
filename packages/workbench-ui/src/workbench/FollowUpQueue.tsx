@@ -15,6 +15,7 @@ import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { formatCompactToast } from "./ContextRing.tsx";
 import { appendQueuedDraft, EditFollowUp } from "./EditFollowUp.tsx";
+import { offerWithdrawnMessage } from "./message-draft.ts";
 import { CompactInlineText, compactUserPreviewText } from "./UserMessageContent.tsx";
 
 type Entry = ItemOf<"follow_up">;
@@ -208,12 +209,8 @@ export function FollowUpQueue({
             api.overlays.toast(t("composer.ctx.compactCancelled"), { kind: "info" });
             return;
           }
-          api.overlays.toast(t("queue.withdrawn"), {
-            action: {
-              label: t("queue.putBack"),
-              run: () =>
-                appendQueuedDraft(api.ui, targetKey, workspaceId, item.text, item.mentions, item.attachments ?? []),
-            },
+          offerWithdrawnMessage(api, () => {
+            appendQueuedDraft(api.ui, targetKey, workspaceId, item.text, item.mentions, item.attachments ?? []);
           });
         },
       },

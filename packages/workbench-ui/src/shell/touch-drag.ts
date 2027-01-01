@@ -57,6 +57,8 @@ export interface StageDropSink {
 export interface ComposerDropSink {
   target: string;
   getElement: () => HTMLElement | null;
+  /** A scoped editor resolves its own references and rejects all other sources. */
+  resolveMention?: ((key: string) => InlineTokenSpec | null) | undefined;
   getDropLabel?: (mention: InlineTokenSpec) => string;
   onDrop: (mention: InlineTokenSpec, payload?: TouchDragPayload) => boolean;
   previewMention?: (active: boolean) => void;
@@ -214,7 +216,7 @@ export function previewTabMention(element: Element | null) {
 
 export function dropTabMention(element: Element | null, key: string, host: HostState) {
   const sink = tabComposer(element);
-  const mention = sink && parseTabKeyMention(key, host);
+  const mention = sink?.resolveMention ? sink.resolveMention(key) : sink && parseTabKeyMention(key, host);
   return !!(sink && mention && sink.onDrop(mention));
 }
 
@@ -261,7 +263,8 @@ function setDocumentDragClasses(on: boolean): void {
   else delete document.documentElement.dataset.touchDragging;
 }
 
-function resolveMentionForPayload(payload: TouchDragPayload): InlineTokenSpec | null {
+function resolveMentionForPayload(payload: TouchDragPayload, sink: ComposerDropSink): InlineTokenSpec | null {
+  if (sink.resolveMention) return sink.resolveMention(payload.tabKey);
   return payload.mention ?? parseTabKeyMention(payload.tabKey);
 }
 
@@ -270,8 +273,8 @@ function evaluatePointerTarget(
   y: number,
   payload: TouchDragPayload,
 ): { overComposerTarget: string | null; dropLabel: string | null } {
-  const mention = resolveMentionForPayload(payload);
-  const composer = mention ? hitComposerSink(x, y) : null;
+  const composer = hitComposerSink(x, y);
+  const mention = composer && resolveMentionForPayload(payload, composer);
   const stage = activeStageSink();
   if (composer && mention) {
     stage?.onCancel();
@@ -314,8 +317,8 @@ function finishActiveSession(commit: boolean, finalX?: number, finalY?: number):
     return;
   }
 
-  const mention = resolveMentionForPayload(payload);
-  const composer = mention ? hitComposerSink(x, y) : null;
+  const composer = hitComposerSink(x, y);
+  const mention = composer && resolveMentionForPayload(payload, composer);
   if (composer && mention) {
     stage?.onCancel();
     if (!composer.onDrop(mention, payload)) restore?.();

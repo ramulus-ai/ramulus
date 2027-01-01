@@ -16,10 +16,10 @@ import {
 } from "@ramulus/core";
 import createDOMPurify from "dompurify";
 import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useHostStore, useHostTree } from "../../host.tsx";
+import { useOptionalHostStore, useOptionalHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
-import { enhanceRenderedHtml, openEntityChipContextMenu } from "../../markdown.tsx";
+import { enhanceRenderedHtml, openEntityChipContextMenu, renderInertMarkdown } from "../../markdown.tsx";
 import { useScopedRamulusEntityIndex } from "../../model/ramulus-entities.ts";
 import { useResolvedTheme } from "../../model/use-resolved-theme.ts";
 import { useShell } from "../../shell/context.ts";
@@ -313,12 +313,13 @@ function clearCssHighlights() {
 export default function DocumentPreview({
   html,
   ws,
+  inertMarkdown,
   path,
   paneId,
   rawSource,
   fullPath,
   sourceBranch,
-  canSendSelection = true,
+  canSendSelection = !!ws,
   frontmatter,
   headings: suppliedHeadings,
   words: suppliedWords,
@@ -329,9 +330,18 @@ export default function DocumentPreview({
   pendingAnchor,
   onAnchorConsumed,
   compactToolbar = false,
-}: {
-  html: string;
-  ws: string;
+}: (
+  | {
+      html: string;
+      ws: string;
+      inertMarkdown?: never;
+    }
+  | {
+      html?: never;
+      ws?: never;
+      inertMarkdown: string;
+    }
+) & {
   path: string;
   paneId?: string | undefined;
   rawSource?: string | undefined;
@@ -350,28 +360,33 @@ export default function DocumentPreview({
   compactToolbar?: boolean | undefined;
 }) {
   const api = useShell();
-  const host = useHostStore();
+  const host = useOptionalHostStore();
   const lightbox = useImageLightbox();
   const lightboxRef = useRef(lightbox);
   lightboxRef.current = lightbox;
   const resolvedTheme = useResolvedTheme();
   const themeKey = `${resolvedTheme.theme}:${resolvedTheme.appearance}`;
-  const workspaces = useHostTree((s) => s.workspaces);
-  const hostFs = parseHostFsWorkspaceId(ws);
-  const companionId = parseCompanionFsWorkspaceId(ws);
-  const specId = parseSpecFsWorkspaceId(ws);
-  const companionOwner = useHostTree((s) =>
-    companionId ? (s.allCompanions ?? s.companions ?? []).find((p) => p.companionId === companionId) : undefined,
+  const workspaces = useOptionalHostTree((s) => (ws ? s.workspaces : null), null);
+  const hostFs = ws && parseHostFsWorkspaceId(ws);
+  const companionId = ws && parseCompanionFsWorkspaceId(ws);
+  const specId = ws && parseSpecFsWorkspaceId(ws);
+  const companionOwner = useOptionalHostTree(
+    (s) =>
+      companionId ? (s.allCompanions ?? s.companions ?? []).find((p) => p.companionId === companionId) : undefined,
+    undefined,
   );
-  const specOwner = useHostTree((s) => (specId ? (s.specs ?? []).find((sp) => sp.id === specId) : undefined));
+  const specOwner = useOptionalHostTree(
+    (s) => (specId ? (s.specs ?? []).find((sp) => sp.id === specId) : undefined),
+    undefined,
+  );
   const wsPath = hostFs
     ? hostFsRootPath(hostFs.root)
     : companionId
       ? companionOwner?.workspacePath
       : specId
         ? specOwner?.rootPath
-        : workspaces.find((w) => w.id === ws)?.path;
-  const workspaceCandidates = useMemo(() => toWorkspaceCandidates(workspaces), [workspaces]);
+        : workspaces?.find((w) => w.id === ws)?.path;
+  const workspaceCandidates = useMemo(() => toWorkspaceCandidates(workspaces ?? []), [workspaces]);
   const workspaceCandidatesKey = useMemo(
     () => workspaceCandidates.map((w) => `${w.id}:${w.path}`).join("\0"),
     [workspaceCandidates],
@@ -498,8 +513,11 @@ export default function DocumentPreview({
 
   const entityIndex = useScopedRamulusEntityIndex(html);
   const safeHtml = useMemo(
-    () => enhanceRenderedHtml(sanitizeDocumentHtml(html), false, null, undefined, entityIndex),
-    [entityIndex, html],
+    () =>
+      inertMarkdown !== undefined
+        ? renderInertMarkdown(inertMarkdown)
+        : enhanceRenderedHtml(sanitizeDocumentHtml(html), false, null, undefined, entityIndex),
+    [entityIndex, html, inertMarkdown],
   );
   const headings = suppliedHeadings ?? domHeadings;
   const stats = useMemo(
@@ -563,22 +581,6 @@ export default function DocumentPreview({
     if (!container) return;
     let cancelled = false;
     const translate = tRef.current;
-    const scope = host.scopeForResource?.(ws);
-    const hostSnap = host.getState().host;
-    const scopeKey = scope
-      ? cacheScopeKey(scope)
-      : hostSnap?.id
-        ? cacheScopeKey({ hostId: hostSnap.id, dataEpoch: hostSnap.dataEpoch ?? "", grantId: null })
-        : "anon";
-    const acquiredUrls = new Map<string, string>();
-    const acquireLatest = (imgKey: string, blob: Blob): string => {
-      const previous = acquiredUrls.get(imgKey);
-      const url = mediaUrlPool.acquire(scopeKey, imgKey, blob);
-      if (previous) mediaUrlPool.release(previous);
-      acquiredUrls.set(imgKey, url);
-      return url;
-    };
-
     // 1. Collect & cache headings for TOC tracking without per-scroll DOM queries.
     const headingNodes: Array<{ id: string; el: HTMLElement }> = [];
     const found: TocHeading[] = [];
@@ -619,6 +621,25 @@ export default function DocumentPreview({
       table.parentNode?.insertBefore(wrap, table);
       wrap.append(table);
     }
+
+    // Text grants get the same outline, layout, tables and find controls. They
+    // never resolve workspace assets, interactive diagrams or entity links.
+    if (!ws || !host) return;
+    const scope = host.scopeForResource?.(ws);
+    const hostSnap = host.getState().host;
+    const scopeKey = scope
+      ? cacheScopeKey(scope)
+      : hostSnap?.id
+        ? cacheScopeKey({ hostId: hostSnap.id, dataEpoch: hostSnap.dataEpoch ?? "", grantId: null })
+        : "anon";
+    const acquiredUrls = new Map<string, string>();
+    const acquireLatest = (imgKey: string, blob: Blob): string => {
+      const previous = acquiredUrls.get(imgKey);
+      const url = mediaUrlPool.acquire(scopeKey, imgKey, blob);
+      if (previous) mediaUrlPool.release(previous);
+      acquiredUrls.set(imgKey, url);
+      return url;
+    };
 
     // 3. Upgrade GitHub alert titles with semantic icons and localized labels.
     for (const alertEl of container.querySelectorAll<HTMLElement>(".md-alert[data-alert]")) {
@@ -1536,11 +1557,11 @@ export default function DocumentPreview({
             <div
               ref={docRef}
               className="doc-content-body"
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: safeHtml is produced by sanitizeDocumentHtml
+              // biome-ignore lint/security/noDangerouslySetInnerHtml: both document renderers sanitize their output
               dangerouslySetInnerHTML={{ __html: safeHtml }}
               onMouseUp={syncDocumentSelection}
               onContextMenu={(event) => {
-                if (openEntityChipContextMenu(event, api, ws, t, path)) return;
+                if (!ws || openEntityChipContextMenu(event, api, ws, t, path)) return;
                 const targetEl = event.target instanceof Element ? event.target : null;
                 const imgEl = targetEl?.closest<HTMLImageElement>('img[data-lightbox-ready="true"]');
                 if (imgEl && !docSelection?.payload) {
@@ -1738,6 +1759,7 @@ export default function DocumentPreview({
                 api.overlays.menu(event.currentTarget, items, { point: { x: event.clientX, y: event.clientY } });
               }}
               onClick={(event) => {
+                if (!ws) return;
                 const target = event.target as Element;
                 const checkbox = target.closest<HTMLInputElement>('input[type="checkbox"][data-task-index]');
                 if (checkbox && onToggleTaskRef.current) {

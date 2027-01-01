@@ -24,6 +24,7 @@ import {
   type VirtualItem,
 } from "@tanstack/react-virtual";
 import {
+  type ComponentProps,
   createContext,
   Fragment,
   forwardRef,
@@ -57,7 +58,6 @@ import {
 import type { ReplyAction } from "../plugins/ReplyPlugins.tsx";
 import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
-import { triggerHaptic } from "../shell/environment.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { UiContext, useOptionalUi, useUi } from "../state/ui-store.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
@@ -78,7 +78,7 @@ import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { writeClipboardText } from "./actions.tsx";
 import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
 import { CodemodeRow } from "./CodemodeRow.tsx";
-import { extractGoalCommand, formatGoalDuration } from "./GoalDock.tsx";
+import { formatGoalDuration } from "./GoalDock.tsx";
 import {
   extractExecuteInput,
   hasShellInput,
@@ -88,22 +88,17 @@ import {
 } from "./HoverPeeks.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
-import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
+
 import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
 import {
-  AnswerActions,
   AssistantMessage,
   CopyButton,
   LiveActivity,
-  MessageBubble,
+  MessageMoreButton,
   TurnFooter,
+  UserMessage,
 } from "./MessageParts.tsx";
-import {
-  approvalGuidanceKey,
-  approvalReason,
-  approvalSummary,
-  localizePermissionOption,
-} from "./model/approval-guidance.ts";
+import { approvalReason, approvalSummary, localizePermissionOption } from "./model/approval-guidance.ts";
 import { isCodemodeToolCall } from "./model/codemode.ts";
 import {
   buildEntries,
@@ -132,7 +127,7 @@ import {
 import type { ThreadTasks } from "./model/native-tasks.ts";
 import { toolOutputPage } from "./model/tool-output.ts";
 import { PlanChecklist } from "./PlanDock.tsx";
-import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
+
 import { useItemDetailHydration } from "./use-item-detail-hydration.ts";
 
 const orchestrationCardsMod = lazyModule(() => import("./OrchestrationCards.tsx"));
@@ -169,7 +164,7 @@ import { formatQuestionAnswerValue } from "./model/question-format.ts";
 import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
 import { FileActions } from "./rich/FileActions.tsx";
 import type { OpenDiffHandler } from "./rich/InlineGenui.tsx";
-import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
+import { ImageGallery, type InlineImageSource, type ScopedAttachmentReader } from "./rich/InlineImage.tsx";
 import { formatImageBytes } from "./rich/image-format.ts";
 import { buildAttachmentMediaPreviewRequest, useMediaPreview } from "./rich/MediaPreviewOverlay.tsx";
 import {
@@ -184,6 +179,7 @@ import {
 } from "./rich/media-actions.ts";
 import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
+import { escapeFindAttr, mountedEntryOffset } from "./thread-find.ts";
 import { useNow, useStreamHidden } from "./use-now.ts";
 import { LIVE_MIN_DWELL_MS, useSettledActivity } from "./use-settled-activity.ts";
 import { snapCodePointEnd } from "./use-smooth-stream.ts";
@@ -198,7 +194,6 @@ import {
   THREAD_SETTLE_MS,
   type ThreadReadingAnchor,
   threadReadingInset,
-  threadScrollScale,
   useWorkFoldReady,
 } from "./use-thread-scroll.ts";
 import {
@@ -303,6 +298,22 @@ export interface ThreadActions {
   knownFiles?: ReadonlySet<string> | null | undefined;
 }
 
+// A snapshot can supply attribution and commands, but cannot enable any
+// Host-backed message features or resolve Markdown against a personal workspace.
+export interface SnapshotActions {
+  attachmentReader?: ScopedAttachmentReader;
+  threadId: string;
+  paneId?: string | undefined;
+  copy: ThreadActions["copy"];
+  more: (text: string) => MenuItem[];
+  user: (
+    turnId: string,
+  ) => Pick<ComponentProps<typeof UserMessage>, "byline" | "label" | "time" | "receipt" | "edit" | "withdraw">;
+  reply: (turnId: string) => { label: string; status: ReactNode; requests: ReactNode };
+}
+type ViewActions = ThreadActions | SnapshotActions;
+const threadIdOf = (actions: ViewActions) => ("threadId" in actions ? actions.threadId : actions.agent.id);
+
 interface ThreadEntryScrollOptions {
   instant?: boolean;
   align?: "start" | "center";
@@ -320,12 +331,12 @@ export interface ThreadViewHandle {
 export interface ThreadMeta {
   nativeTasks?: ThreadTasks | undefined;
   reconnecting?: boolean;
-  unresolvedTurnId: string | null;
-  checkingTurn: string | null;
-  restorableTurnId: string | null;
+  unresolvedTurnId?: string | null;
+  checkingTurn?: string | null;
+  restorableTurnId?: string | null;
   recoveredAuthTurns?: Set<string>;
-  requestErrors: Record<string, string>;
-  pendingRequests: Set<string>;
+  requestErrors?: Record<string, string>;
+  pendingRequests?: Set<string>;
   pendingApprovalCount?: number;
   hasPendingNativeFork?: boolean;
   forkingTurnId?: string | null;
@@ -390,11 +401,6 @@ function BranchSwitcher({
       </button>
     </nav>
   );
-}
-
-function escapeFindAttr(value: string): string {
-  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value);
-  return value.replace(/["\\]/g, "\\$&");
 }
 
 function entryContainsId(entry: Entry, targetId: string): boolean {
@@ -573,17 +579,28 @@ type UserBubbleActions = Pick<
   agent?: Pick<ThreadAgentIdentity, "workspaceId" | "workspacePath"> | undefined;
 };
 
+type OpeningSource = { workspaceId: string; reader?: never } | { workspaceId?: never; reader: ScopedAttachmentReader };
+type UserSnapshot = Pick<SnapshotActions, "threadId" | "attachmentReader" | "copy" | "user" | "more">;
+
 export function OpeningPrompt({
   prompt,
   workspaceId,
+  reader,
   sending,
-}: {
+}: OpeningSource & {
   prompt: OptimisticSend;
-  workspaceId: string;
   sending: boolean;
 }) {
   const api = useShell();
-  const actions = useMemo<UserBubbleActions>(() => {
+  const actions = useMemo<UserBubbleActions | UserSnapshot>(() => {
+    if (reader)
+      return {
+        threadId: prompt.agentId,
+        attachmentReader: reader,
+        copy: (text) => void writeClipboardText(text),
+        user: () => ({}),
+        more: () => [],
+      };
     const allWorkspaces = api.host.getState().workspaces;
     const ws = allWorkspaces.find((w) => w.id === workspaceId);
     return {
@@ -602,7 +619,7 @@ export function OpeningPrompt({
       openWorkspace: (id) => api.setWs(id),
       restoreInput: () => {},
     };
-  }, [api, workspaceId]);
+  }, [api, workspaceId, reader, prompt.agentId]);
   const entries = buildEntries([], [], { optimisticSend: prompt, showOptimisticLive: sending });
   return (
     <div className="scroll-stage">
@@ -628,10 +645,12 @@ function attachmentImageSources(
   attachments: readonly AttachmentRef[],
   quoteAttachment: UserBubbleActions["quoteAttachment"],
   workspaceId: string | undefined,
+  reader?: ScopedAttachmentReader,
 ): InlineImageSource[] {
   return attachments.filter(isImageAttachment).map((ref) => ({
     kind: "attachment",
     ref,
+    reader,
     workspaceId,
     ...(quoteAttachment ? { onQuote: (image: AttachmentRef = ref) => quoteAttachment(image) } : {}),
   }));
@@ -639,7 +658,7 @@ function attachmentImageSources(
 
 const ThreadEntriesContext = createContext<RefObject<Entry[]> | null>(null);
 
-function MessageMoreButton({
+function PersonalMessageMenu({
   entry,
   actions,
   canRestore,
@@ -665,7 +684,7 @@ function MessageMoreButton({
   const textForReply = entry.k === "prose" && entry.foot?.status === "completed" ? actions.textForReply : undefined;
   if (!quoteMessage && !device?.share && !copyContext && !restore && !fork && !liveUsage && !textForReply) return null;
 
-  const open = (ev: React.MouseEvent<HTMLButtonElement>) => {
+  const menuItems = () => {
     const items: MenuItem[] = [];
     if (quoteMessage) items.push({ label: t("msg.quoteReply"), icon: "reply", run: () => quoteMessage(text) });
     const run = textForReply?.(entry.item);
@@ -688,21 +707,9 @@ function MessageMoreButton({
     const agent = committed && api.host.getState().agents.find((a) => a.id === entry.item.agentId);
     if (liveUsage) items.unshift({ group: usageLabels(t, liveUsage, locale).join(" · ") }, { sep: true });
     if (agent) items.push({ sep: true }, ...agentCopyItems(api, agent));
-    api.overlays.menu(ev.currentTarget, items, { align: entry.k === "user" ? "end" : "start" });
+    return items;
   };
-
-  return (
-    <button
-      type="button"
-      className="ibtn"
-      aria-label={t("common.more")}
-      aria-haspopup="menu"
-      data-tip={t("common.more")}
-      onClick={open}
-    >
-      <Icon name="more" />
-    </button>
-  );
+  return <MessageMoreButton side={entry.k === "user" ? "user" : "assistant"} items={menuItems} />;
 }
 
 function UserBubble({
@@ -717,7 +724,7 @@ function UserBubble({
   forkingTurn,
 }: {
   e: Extract<Entry, { k: "user" }>;
-  actions: UserBubbleActions;
+  actions: UserBubbleActions | UserSnapshot;
   fresh: boolean;
   canRestore: boolean;
   findState?: "active" | "match" | undefined;
@@ -726,13 +733,75 @@ function UserBubble({
   showBranch?: boolean | undefined;
   forkingTurn?: boolean | undefined;
 }) {
-  const api = useShell();
   const t = useT();
-  const mediaPreview = useMediaPreview();
-  const sendKeyPref = useUi((s) => s.prefs.sendKey);
-  const threadEntries = useContext(ThreadEntriesContext);
-  const rowRef = useRef<HTMLDivElement>(null);
-  const editEditorRef = useRef<ComposerEditorHandle>(null);
+  if (e.turnOrigin === "auto_resume") return <ResumePrompt e={e} fresh={fresh} findState={findState} />;
+  const details =
+    "threadId" in actions
+      ? {
+          inert: true,
+          ...actions.user(e.item.turnId),
+          children:
+            actions.attachmentReader && e.item.attachments?.length ? (
+              <UserMaterials e={e} actions={{}} reader={actions.attachmentReader} />
+            ) : null,
+          more: !e.optimistic && <MessageMoreButton side="user" items={() => actions.more(e.item.text)} />,
+        }
+      : {
+          workspaceId: actions.agent?.workspaceId,
+          workspacePath: actions.agent?.workspacePath,
+          workspaces: actions.workspaces,
+          knownFiles: actions.knownFiles,
+          onOpenFile: actions.openFile,
+          onOpenAgent: actions.openAgent,
+          onOpenWorkspace: actions.openWorkspace,
+          onLink: actions.onLink,
+          edit:
+            !e.optimistic && actions.editAndResend && e.item.text
+              ? {
+                  label: t("chat.editResend"),
+                  placeholder: t("chat.editResendPlaceholder"),
+                  cancelLabel: t("common.cancel"),
+                  submitLabel: t("chat.editResendSubmit"),
+                  onSubmit: async (text: string) => {
+                    await actions.editAndResend?.(e.item.turnId, text);
+                    return true;
+                  },
+                }
+              : undefined,
+          branch:
+            showBranch && branch && branch.total >= 2 ? (
+              <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
+            ) : null,
+          more: <PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />,
+
+          children: e.item.attachments?.length ? <UserMaterials e={e} actions={actions} /> : null,
+        };
+  return (
+    <UserMessage
+      entryId={e.id}
+      turnId={e.optimistic ? undefined : e.item.turnId}
+      findState={findState}
+      fresh={!!(fresh && !e.optimistic && !e.reconciledKey)}
+      optimistic={!!e.optimistic}
+      forking={forkingTurn}
+      text={e.item.text}
+      mentions={e.item.mentions}
+      forceExpanded={revealMatch}
+      onCopy={actions.copy}
+      {...details}
+    />
+  );
+}
+function ResumePrompt({
+  e,
+  fresh,
+  findState,
+}: {
+  e: Extract<Entry, { k: "user" }>;
+  fresh: boolean;
+  findState: "match" | "active" | undefined;
+}) {
+  const t = useT();
   const [expanded = false, setExpanded] = useMessageFold("resume");
   const [capsuleBodyMounted, setCapsuleBodyMounted] = useState(false);
   if (expanded && !capsuleBodyMounted) setCapsuleBodyMounted(true);
@@ -741,48 +810,70 @@ function UserBubble({
     const timer = setTimeout(() => setCapsuleBodyMounted(false), 240);
     return () => clearTimeout(timer);
   }, [capsuleBodyMounted, expanded]);
-  const [rawMode, setRawMode] = useState(false);
-  const [actsOpen, setActsOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [editText, setEditText] = useState(e.item.text);
-  const [submittingEdit, setSubmittingEdit] = useState(false);
+
+  return (
+    <div
+      className="m auto-resume-row"
+      data-turn-anchor={e.id}
+      data-msg-turn-id={e.item.turnId}
+      data-msg-entry-id={e.id}
+      data-msg-role="auto_resume"
+      data-find-entry={e.id}
+      data-find-hit={findState}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <div className="auto-resume-capsule" data-expanded={expanded ? "true" : undefined}>
+        <button
+          type="button"
+          className="auto-resume-capsule-head"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <span className="auto-resume-capsule-ic" aria-hidden="true">
+            <Icon name="reload" cls="xs" />
+          </span>
+          <span className="auto-resume-capsule-title">{t("autoResume.capsule.title")}</span>
+          {e.autoResumeAttempt ? (
+            <span className="auto-resume-capsule-attempt num">
+              {t("autoResume.capsule.attempt", { n: e.autoResumeAttempt })}
+            </span>
+          ) : null}
+          <span className="auto-resume-capsule-toggle">
+            <span>{t(expanded ? "autoResume.capsule.hidePrompt" : "autoResume.capsule.showPrompt")}</span>
+            <Icon name="chev" cls="chv xs" />
+          </span>
+        </button>
+        <div className="auto-resume-capsule-collapse" data-open={expanded ? "true" : undefined}>
+          <div className="auto-resume-capsule-collapse-in" aria-hidden={!expanded}>
+            {capsuleBodyMounted ? <div className="auto-resume-capsule-body">{e.item.text}</div> : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+function UserMaterials({
+  e,
+  actions,
+  reader,
+}: {
+  e: Extract<Entry, { k: "user" }>;
+  actions: Partial<UserBubbleActions>;
+  reader?: ScopedAttachmentReader;
+}) {
+  const api = useShell(),
+    t = useT();
+  const mediaPreview = useMediaPreview();
+  const threadEntries = useContext(ThreadEntriesContext);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentRef | null>(null);
-  const hasRichMd = useMemo(() => hasRichUserMarkdown(e.item.text), [e.item.text]);
-
-  useEffect(() => {
-    const el = rowRef.current;
-    if (!el || !hasRichMd) return;
-    const onToggleRaw = () => setRawMode((v) => !v);
-    el.addEventListener("ramulus:toggle-user-raw", onToggleRaw);
-    return () => el.removeEventListener("ramulus:toggle-user-raw", onToggleRaw);
-  }, [hasRichMd]);
-
-  const startEdit = useCallback(() => {
-    setEditText(e.item.text);
-    setEditing(true);
-    requestAnimationFrame(() => {
-      editEditorRef.current?.focus();
-    });
-  }, [e.item.text]);
-
-  const submitEdit = useCallback(async () => {
-    const trimmed = editText.trim();
-    if (!trimmed || submittingEdit || !actions.editAndResend) return;
-    setSubmittingEdit(true);
-    try {
-      await Promise.resolve(actions.editAndResend(e.item.turnId, trimmed));
-      setEditing(false);
-    } finally {
-      setSubmittingEdit(false);
-    }
-  }, [actions, e.item.turnId, editText, submittingEdit]);
-
+  const client: Pick<
+    typeof api.host.client,
+    "readAttachment" | "createAttachmentStreamTicket" | "readAttachmentRange" | "probeAttachment"
+  > = reader ?? api.host.client;
   const attachments = e.item.attachments ?? [];
-  const goalCmd = extractGoalCommand(e.item.text, e.item.mentions, rawMode);
-  const strippedGoal = goalCmd && !goalCmd.isControl ? goalCmd : null;
   const imageSources = useMemo(
-    () => attachmentImageSources(attachments, actions.quoteAttachment, actions.agent?.workspaceId),
-    [actions.quoteAttachment, actions.agent?.workspaceId, attachments],
+    () => attachmentImageSources(attachments, actions.quoteAttachment, actions.agent?.workspaceId, reader),
+    [actions.quoteAttachment, actions.agent?.workspaceId, attachments, reader],
   );
   const materialChips = useMemo(() => attachments.filter((a) => !isImageAttachment(a)), [attachments]);
   const getGallery = (clickedIndex: number) => {
@@ -796,398 +887,226 @@ function UserBubble({
         sources.push(...imageSources);
       } else if (entry.item.attachments?.length) {
         sources.push(
-          ...attachmentImageSources(entry.item.attachments, actions.quoteAttachment, actions.agent?.workspaceId),
+          ...attachmentImageSources(
+            entry.item.attachments,
+            actions.quoteAttachment,
+            actions.agent?.workspaceId,
+            reader,
+          ),
         );
       }
     }
     return index < 0 ? { sources: imageSources, index: clickedIndex } : { sources, index };
   };
 
-  if (e.turnOrigin === "auto_resume") {
-    return (
-      <div
-        className="m auto-resume-row"
-        data-turn-anchor={e.id}
-        data-msg-turn-id={e.item.turnId}
-        data-msg-entry-id={e.id}
-        data-msg-role="auto_resume"
-        data-find-entry={e.id}
-        data-find-hit={findState}
-        data-fresh={fresh ? "true" : undefined}
-      >
-        <div className="auto-resume-capsule" data-expanded={expanded ? "true" : undefined}>
-          <button
-            type="button"
-            className="auto-resume-capsule-head"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            <span className="auto-resume-capsule-ic" aria-hidden="true">
-              <Icon name="reload" cls="xs" />
-            </span>
-            <span className="auto-resume-capsule-title">{t("autoResume.capsule.title")}</span>
-            {e.autoResumeAttempt ? (
-              <span className="auto-resume-capsule-attempt num">
-                {t("autoResume.capsule.attempt", { n: e.autoResumeAttempt })}
-              </span>
-            ) : null}
-            <span className="auto-resume-capsule-toggle">
-              <span>{t(expanded ? "autoResume.capsule.hidePrompt" : "autoResume.capsule.showPrompt")}</span>
-              <Icon name="chev" cls="chv xs" />
-            </span>
-          </button>
-          <div className="auto-resume-capsule-collapse" data-open={expanded ? "true" : undefined}>
-            <div className="auto-resume-capsule-collapse-in" aria-hidden={!expanded}>
-              {capsuleBodyMounted ? <div className="auto-resume-capsule-body">{e.item.text}</div> : null}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div
-      ref={rowRef}
-      className="m user"
-      data-turn-anchor={e.id}
-      data-msg-turn-id={e.optimistic ? undefined : e.item.turnId}
-      data-msg-entry-id={e.id}
-      data-msg-role="user"
-      data-user-raw={rawMode ? "true" : undefined}
-      data-find-entry={e.id}
-      data-find-hit={findState}
-      data-fresh={fresh && !e.optimistic && !e.reconciledKey ? "true" : undefined}
-      data-optimistic={e.optimistic ? "true" : undefined}
-      data-editing={editing ? "true" : undefined}
-      data-forking-turn={forkingTurn ? "true" : undefined}
-      data-acts={actsOpen ? "open" : undefined}
-    >
-      {editing ? (
-        <div className="user-edit-box">
-          <ComposerEditor
-            ref={editEditorRef}
-            value={editText}
-            tokens={e.item.mentions}
-            placeholder={t("chat.editResendPlaceholder")}
-            ariaLabel={t("chat.editResend")}
-            disabled={submittingEdit}
-            autoFocus
-            onChange={(nextText) => setEditText(nextText)}
-            onKeyDown={(ev) => {
-              if (ev.key === "Escape" && !submittingEdit) {
-                ev.preventDefault();
-                setEditing(false);
-                return true;
-              }
-              if (ev.key === "Enter") {
-                const mod = ev.metaKey || ev.ctrlKey;
-                if (sendKeyPref === "mod-enter") {
-                  if (!mod) return false;
-                  ev.preventDefault();
-                  void submitEdit();
-                  return true;
-                }
-                if (ev.shiftKey) return false;
-                ev.preventDefault();
-                void submitEdit();
-                return true;
-              }
-              return false;
-            }}
-          />
-          <div className="user-edit-acts">
-            <button type="button" className="btn xs ghost" disabled={submittingEdit} onClick={() => setEditing(false)}>
-              {t("common.cancel")}
-            </button>
-            <button
-              type="button"
-              className="btn xs primary"
-              disabled={submittingEdit || !editText.trim()}
-              aria-busy={submittingEdit || undefined}
-              onClick={() => void submitEdit()}
-            >
-              {submittingEdit ? <span className="spin" /> : null}
-              <span>{t("chat.editResendSubmit")}</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <>
-          {e.item.text ? (
-            <MessageBubble
-              rich={hasRichMd && !rawMode}
-              onToggleActions={() => setActsOpen((v) => !v)}
-              text={e.item.text}
-              mentions={e.item.mentions}
-              rawMode={rawMode}
-              forceExpanded={revealMatch}
-              workspaceId={actions.agent?.workspaceId}
-              workspacePath={actions.agent?.workspacePath}
-              workspaces={actions.workspaces}
-              knownFiles={actions.knownFiles}
-              onOpenFile={actions.openFile}
-              onOpenAgent={actions.openAgent}
-              onOpenWorkspace={actions.openWorkspace}
-              onLink={actions.onLink}
-              onCopy={actions.copy}
-            />
+    <>
+      {imageSources.length > 0 || materialChips.length > 0 ? (
+        <div className="message-materials">
+          {imageSources.length > 0 ? (
+            <div className="message-images">
+              <ImageGallery sources={imageSources} getGallery={getGallery} />
+            </div>
           ) : null}
-          {imageSources.length > 0 || materialChips.length > 0 ? (
-            <div className="message-materials">
-              {imageSources.length > 0 ? (
-                <div className="message-images">
-                  <ImageGallery sources={imageSources} getGallery={getGallery} />
-                </div>
-              ) : null}
-              {materialChips.length > 0 ? (
-                <div className="message-material-chips">
-                  {materialChips.map((att) => {
-                    const mediaKind = attachmentPreviewKind(att);
-                    const downloadName = resolveDownloadFilename({
-                      fileName: att.name,
-                      sourcePath: att.sourcePath,
-                      mime: att.mime,
-                      fallbackBase: "attachment",
+          {materialChips.length > 0 ? (
+            <div className="message-material-chips">
+              {materialChips.map((att) => {
+                const mediaKind = attachmentPreviewKind(att);
+                const downloadName = resolveDownloadFilename({
+                  fileName: att.name,
+                  sourcePath: att.sourcePath,
+                  mime: att.mime,
+                  fallbackBase: "attachment",
+                });
+                const localPath =
+                  att.sourcePath && actions.agent?.workspaceId
+                    ? resolveLocalWorkspaceFilePath(api.host, actions.agent.workspaceId, att.sourcePath)
+                    : null;
+                const createAttTicket = client.createAttachmentStreamTicket;
+                const loadStreamUrl =
+                  typeof createAttTicket === "function"
+                    ? () =>
+                        createAttTicket(att.id, { download: true })
+                          .then((ticket) => ticket?.url ?? null)
+                          .catch(() => null)
+                    : undefined;
+                const readAtt = client.readAttachment;
+                const loadBlob = typeof readAtt === "function" ? () => readAtt(att.id, { variant: "full" }) : undefined;
+                const canReadAtt = Boolean(loadStreamUrl || loadBlob || localPath);
+                const source = {
+                  filename: downloadName,
+                  mimeType: att.mime,
+                  localPath: loadBlob || loadStreamUrl ? null : localPath,
+                  loadStreamUrl,
+                  loadBlob,
+                  platform: api.platform,
+                  overlays: api.overlays,
+                  t,
+                };
+                const isTextAtt = isTextLikeAttachment(att.mime, downloadName);
+                const openMediaAttachment = () => {
+                  const req = mediaPreview
+                    ? buildAttachmentMediaPreviewRequest(att, client, {
+                        platform: api.platform,
+                        revealPath: localPath,
+                        onOpenFile: actions.openFile,
+                        onDownloadError: (err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }),
+                      })
+                    : null;
+                  if (mediaPreview && req) mediaPreview.open(req);
+                  else setPreviewAttachment(att);
+                };
+                const buildAttachmentMenu = (): MenuItem[] => {
+                  const items: MenuItem[] = [];
+                  if (att.selector && actions.focusPin) {
+                    items.push({
+                      label: t("media.lightbox.locate"),
+                      icon: "pin",
+                      run: () => actions.focusPin?.(att),
                     });
-                    const localPath =
-                      att.sourcePath && actions.agent?.workspaceId
-                        ? resolveLocalWorkspaceFilePath(api.host, actions.agent.workspaceId, att.sourcePath)
-                        : null;
-                    const createAttTicket = api.host.client.createAttachmentStreamTicket;
-                    const loadStreamUrl =
-                      typeof createAttTicket === "function"
-                        ? () =>
-                            createAttTicket(att.id, { download: true })
-                              .then((ticket) => ticket?.url ?? null)
-                              .catch(() => null)
-                        : undefined;
-                    const readAtt = api.host.client.readAttachment;
-                    const loadBlob =
-                      typeof readAtt === "function" ? () => readAtt(att.id, { variant: "full" }) : undefined;
-                    const canReadAtt = Boolean(loadStreamUrl || loadBlob || localPath);
-                    const source = {
-                      filename: downloadName,
-                      mimeType: att.mime,
-                      localPath: loadBlob || loadStreamUrl ? null : localPath,
-                      loadStreamUrl,
-                      loadBlob,
-                      platform: api.platform,
-                      overlays: api.overlays,
-                      t,
-                    };
-                    const isTextAtt = isTextLikeAttachment(att.mime, downloadName);
-                    const openMediaAttachment = () => {
-                      const req = mediaPreview
-                        ? buildAttachmentMediaPreviewRequest(att, api.host.client, {
+                  }
+                  if (mediaKind) {
+                    items.push({
+                      label: t("media.previewAttachment"),
+                      icon: "read",
+                      run: openMediaAttachment,
+                    });
+                  }
+                  if (att.sourcePath) {
+                    const sourcePath = att.sourcePath;
+                    items.push({
+                      label: t("file.view"),
+                      icon: "file",
+                      run: () => actions.openFile?.(sourcePath, att.lineStart ?? undefined),
+                    });
+                  }
+                  if (items.length > 0 && canReadAtt) {
+                    items.push({ sep: true });
+                  }
+                  if (canReadAtt) {
+                    if (canCopyFileNatively(api.platform)) {
+                      items.push({
+                        label: t("media.copyFile"),
+                        icon: "copy",
+                        run: () => void copyMediaFile(source),
+                      });
+                    }
+                    if (isTextAtt && loadBlob) {
+                      items.push({
+                        label: t("media.copyFileText"),
+                        icon: "copy",
+                        run: () =>
+                          void copyMediaFileText({
+                            loadBlob,
                             platform: api.platform,
-                            revealPath: localPath,
-                            onOpenFile: actions.openFile,
-                            onDownloadError: (err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }),
-                          })
-                        : null;
-                      if (mediaPreview && req) mediaPreview.open(req);
-                      else setPreviewAttachment(att);
-                    };
-                    const buildAttachmentMenu = (): MenuItem[] => {
-                      const items: MenuItem[] = [];
-                      if (att.selector && actions.focusPin) {
-                        items.push({
-                          label: t("media.lightbox.locate"),
-                          icon: "pin",
-                          run: () => actions.focusPin?.(att),
-                        });
+                            overlays: api.overlays,
+                            t,
+                          }),
+                      });
+                    }
+                    items.push({
+                      label: t("media.downloadAttachment"),
+                      icon: "download",
+                      run: () => void saveMediaFile(source),
+                    });
+                    if (canSaveAsNatively(api.platform)) {
+                      items.push({
+                        label: t("media.saveAs"),
+                        icon: "download",
+                        run: () => void saveMediaFile({ ...source, mode: "save-as" }),
+                      });
+                    }
+                  }
+                  if (localPath && api.platform.revealPath) {
+                    items.push({
+                      label: t("ws.reveal"),
+                      icon: "folder",
+                      run: () => api.platform.revealPath?.(localPath),
+                    });
+                  }
+                  if (actions.quoteAttachment) {
+                    const quoteAttachment = actions.quoteAttachment;
+                    if (items.length > 0) items.push({ sep: true });
+                    items.push({
+                      label: t("media.lightbox.quote"),
+                      icon: "reply",
+                      run: () => quoteAttachment(att),
+                    });
+                  }
+                  return items;
+                };
+                return (
+                  <span className="message-attachment" key={att.id}>
+                    <button
+                      type="button"
+                      className={`inline-material ${att.selector ? "is-pin" : mediaKind ? `is-media is-${mediaKind}` : "is-file"}`}
+                      title={
+                        att.selector
+                          ? `${att.name} (${att.selector})`
+                          : mediaKind
+                            ? `${t("media.previewAttachment")}: ${att.name}`
+                            : (att.sourcePath ?? `${att.name}${att.size ? ` · ${formatImageBytes(att.size)}` : ""}`)
                       }
-                      if (mediaKind) {
-                        items.push({
-                          label: t("media.previewAttachment"),
-                          icon: "read",
-                          run: openMediaAttachment,
-                        });
-                      }
-                      if (att.sourcePath) {
-                        const sourcePath = att.sourcePath;
-                        items.push({
-                          label: t("file.view"),
-                          icon: "file",
-                          run: () => actions.openFile(sourcePath, att.lineStart ?? undefined),
-                        });
-                      }
-                      if (items.length > 0 && canReadAtt) {
-                        items.push({ sep: true });
-                      }
-                      if (canReadAtt) {
-                        if (canCopyFileNatively(api.platform)) {
-                          items.push({
-                            label: t("media.copyFile"),
-                            icon: "copy",
-                            run: () => void copyMediaFile(source),
-                          });
-                        }
-                        if (isTextAtt && loadBlob) {
-                          items.push({
-                            label: t("media.copyFileText"),
-                            icon: "copy",
-                            run: () =>
-                              void copyMediaFileText({
-                                loadBlob,
-                                platform: api.platform,
-                                overlays: api.overlays,
-                                t,
-                              }),
-                          });
-                        }
-                        items.push({
-                          label: t("media.downloadAttachment"),
-                          icon: "download",
-                          run: () => void saveMediaFile(source),
-                        });
-                        if (canSaveAsNatively(api.platform)) {
-                          items.push({
-                            label: t("media.saveAs"),
-                            icon: "download",
-                            run: () => void saveMediaFile({ ...source, mode: "save-as" }),
-                          });
-                        }
-                      }
-                      if (localPath && api.platform.revealPath) {
-                        items.push({
-                          label: t("ws.reveal"),
-                          icon: "folder",
-                          run: () => api.platform.revealPath?.(localPath),
-                        });
-                      }
-                      if (actions.quoteAttachment) {
-                        const quoteAttachment = actions.quoteAttachment;
-                        if (items.length > 0) items.push({ sep: true });
-                        items.push({
-                          label: t("media.lightbox.quote"),
-                          icon: "reply",
-                          run: () => quoteAttachment(att),
-                        });
-                      }
-                      return items;
-                    };
-                    return (
-                      <span className="message-attachment" key={att.id}>
-                        <button
-                          type="button"
-                          className={`inline-material ${att.selector ? "is-pin" : mediaKind ? `is-media is-${mediaKind}` : "is-file"}`}
-                          title={
-                            att.selector
-                              ? `${att.name} (${att.selector})`
-                              : mediaKind
-                                ? `${t("media.previewAttachment")}: ${att.name}`
-                                : (att.sourcePath ?? `${att.name}${att.size ? ` · ${formatImageBytes(att.size)}` : ""}`)
+                      onClick={(ev) => {
+                        if (att.selector && actions.focusPin) actions.focusPin(att);
+                        else if (mediaKind) {
+                          openMediaAttachment();
+                        } else if (att.sourcePath) actions.openFile?.(att.sourcePath, att.lineStart ?? undefined);
+                        else {
+                          const items = buildAttachmentMenu();
+                          if (items.length > 0) {
+                            api.overlays.menu(ev.currentTarget, items, { align: "start" });
                           }
-                          onClick={(ev) => {
-                            if (att.selector && actions.focusPin) actions.focusPin(att);
-                            else if (mediaKind) {
-                              openMediaAttachment();
-                            } else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
-                            else {
-                              const items = buildAttachmentMenu();
-                              if (items.length > 0) {
-                                api.overlays.menu(ev.currentTarget, items, { align: "start" });
-                              }
-                            }
-                          }}
-                          onContextMenu={(ev) => {
-                            const items = buildAttachmentMenu();
-                            if (items.length === 0) return;
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            api.overlays.menu(ev.currentTarget, items, { point: { x: ev.clientX, y: ev.clientY } });
-                          }}
-                        >
-                          {att.selector ? (
-                            <Icon name="pin" />
-                          ) : att.kind === "snippet" && !att.sourcePath ? (
-                            <Icon name="code" />
-                          ) : (
-                            <InlineFileIcon path={att.sourcePath || downloadName} />
-                          )}
-                          <span className="ell">
-                            {att.name}
-                            {att.lineStart != null
-                              ? att.lineEnd != null && att.lineEnd !== att.lineStart
-                                ? `:${att.lineStart}-${att.lineEnd}`
-                                : `:${att.lineStart}`
-                              : att.lineCount
-                                ? ` · ${att.lineCount}L`
-                                : mediaKind || (!att.sourcePath && att.size > 0)
-                                  ? ` · ${formatImageBytes(att.size)}`
-                                  : ""}
-                          </span>
-                        </button>
-                        {canReadAtt && !att.selector && att.kind !== "snippet" ? (
-                          <FileActions source={source} revealPath={localPath} />
-                        ) : null}
+                        }
+                      }}
+                      onContextMenu={(ev) => {
+                        const items = buildAttachmentMenu();
+                        if (items.length === 0) return;
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        api.overlays.menu(ev.currentTarget, items, { point: { x: ev.clientX, y: ev.clientY } });
+                      }}
+                    >
+                      {att.selector ? (
+                        <Icon name="pin" />
+                      ) : att.kind === "snippet" && !att.sourcePath ? (
+                        <Icon name="code" />
+                      ) : (
+                        <InlineFileIcon path={att.sourcePath || downloadName} />
+                      )}
+                      <span className="ell">
+                        {att.name}
+                        {att.lineStart != null
+                          ? att.lineEnd != null && att.lineEnd !== att.lineStart
+                            ? `:${att.lineStart}-${att.lineEnd}`
+                            : `:${att.lineStart}`
+                          : att.lineCount
+                            ? ` · ${att.lineCount}L`
+                            : mediaKind || (!att.sourcePath && att.size > 0)
+                              ? ` · ${formatImageBytes(att.size)}`
+                              : ""}
                       </span>
-                    );
-                  })}
-                </div>
-              ) : null}
+                    </button>
+                    {canReadAtt && !att.selector && att.kind !== "snippet" ? (
+                      <FileActions source={source} revealPath={localPath} />
+                    ) : null}
+                  </span>
+                );
+              })}
             </div>
           ) : null}
-          {previewAttachment ? (
-            <AttachmentPreviewModal
-              attachment={previewAttachment}
-              workspaceId={actions.agent?.workspaceId}
-              onClose={() => setPreviewAttachment(null)}
-              onOpenFile={actions.openFile}
-            />
-          ) : null}
-          {strippedGoal ? (
-            <div className="user-goal-caption">
-              <Icon name="goal" cls="xs" />
-              <span>
-                {strippedGoal.name === "goal" ? t("goal.sentAs") : t("goal.sentAsCommand", { cmd: strippedGoal.token })}
-              </span>
-            </div>
-          ) : null}
-          <div className="user-foot">
-            {showBranch && branch && branch.total >= 2 ? (
-              <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
-            ) : null}
-            <fieldset className="msg-acts" aria-label={t("msg.actions")}>
-              {hasRichMd ? (
-                <button
-                  type="button"
-                  className={`ibtn${rawMode ? " on" : ""}`}
-                  aria-pressed={rawMode}
-                  data-tip={t(rawMode ? "msg.viewRendered" : "msg.viewRaw")}
-                  aria-label={t(rawMode ? "msg.viewRendered" : "msg.viewRaw")}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    triggerHaptic(api.platform, api.ui, "selection");
-                    setRawMode((v) => !v);
-                  }}
-                >
-                  <Icon name={rawMode ? "read" : "code"} />
-                </button>
-              ) : null}
-              {!e.optimistic && actions.editAndResend && e.item.text ? (
-                <button
-                  type="button"
-                  className="ibtn"
-                  data-tip={t("chat.editResend")}
-                  aria-label={t("chat.editResend")}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    startEdit();
-                  }}
-                >
-                  <Icon name="edit" />
-                </button>
-              ) : null}
-              <CopyButton text={e.item.text} label={t("msg.copyText")} onCopy={actions.copy} />
-              <MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />
-            </fieldset>
-          </div>
-        </>
-      )}
-    </div>
+        </div>
+      ) : null}
+      {previewAttachment ? (
+        <AttachmentPreviewModal
+          attachment={previewAttachment}
+          reader={reader}
+          workspaceId={actions.agent?.workspaceId}
+          onClose={() => setPreviewAttachment(null)}
+          onOpenFile={actions.openFile}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -2622,6 +2541,71 @@ function Approval({
   findState?: "active" | "match" | undefined;
 }) {
   const t = useT();
+  if (item.status !== "pending") return null;
+  const handleOpenTargetFile = (targetPath: string) => {
+    const resolved = resolveToolPathTarget(targetPath, undefined, actions.agent.workspaceId, actions.workspaces);
+    if (resolved) {
+      if (resolved.crossWorkspace) {
+        actions.openFile(resolved.path, undefined, { workspaceId: resolved.workspaceId });
+      } else {
+        actions.openFile(resolved.path);
+      }
+      return;
+    }
+    actions.openFile(targetPath);
+  };
+
+  return (
+    <ThreadApproval
+      item={item}
+      onAnswer={(id) => actions.answerPermission(item, id)}
+      onUpgrade={
+        actions.upgradeAndApprovePermission && ((target) => actions.upgradeAndApprovePermission?.(item, target))
+      }
+      upgradeTarget={actions.upgradeApprovalTarget}
+      disabledReason={actions.canAnswer === false ? t("approval.disabledOffline") : undefined}
+      onOpenFile={handleOpenTargetFile}
+      onCopy={actions.copy}
+      fresh={fresh}
+      err={err}
+      busy={busy}
+      pendingCount={pendingCount}
+      findState={findState}
+    />
+  );
+}
+
+// Only the originating conversation can supply workspace access or permission upgrades.
+export function ThreadApproval({
+  item,
+  onAnswer,
+  onUpgrade,
+  upgradeTarget,
+  disabledReason,
+  onOpenFile,
+  onCopy,
+  fresh,
+  err,
+  busy,
+  pendingCount,
+  findState,
+}: {
+  item: Pick<ItemOf<"permission_request">, "id" | "title" | "detail" | "createdAt" | "options"> &
+    Partial<Pick<ItemOf<"permission_request">, "riskView">>;
+  onAnswer: (optionId: string) => void;
+  onUpgrade?: ((mode: "full" | "auto") => void) | undefined;
+  upgradeTarget?: ThreadActions["upgradeApprovalTarget"];
+  disabledReason?: string | undefined;
+  onOpenFile?: ((path: string) => void) | undefined;
+  onCopy?: ThreadActions["copy"] | undefined;
+  fresh?: boolean;
+  err?: string | undefined;
+  busy: boolean;
+  pendingCount?: number | undefined;
+  findState?: "active" | "match" | undefined;
+}) {
+  const t = useT();
+  const canAnswer = !disabledReason;
   const [pickedOptionId, setPickedOptionId] = useState<string | null>(null);
   useEffect(() => {
     if (!busy) setPickedOptionId(null);
@@ -2634,16 +2618,12 @@ function Approval({
   const summaryText = approvalSummary(riskView, item.title, t);
   const technicalDetail = riskView.technicalDetail ?? item.detail;
 
-  if (item.status !== "pending") return null;
-
   const isHighRisk = riskView.riskTier === "high_risk";
-  const canAnswer = actions.canAnswer !== false;
-  const upgradeTarget = actions.upgradeApprovalTarget ?? null;
 
   const triggerOption = (optionId: string) => {
     if (busy || !canAnswer) return;
     setPickedOptionId(optionId);
-    actions.answerPermission(item, optionId);
+    onAnswer(optionId);
   };
 
   const presentedOpts = item.options.map((optItem) => ({
@@ -2701,7 +2681,7 @@ function Approval({
     }
   }
 
-  if (upgradeTarget && actions.upgradeAndApprovePermission && canAnswer && automaticApprovalOption(item.options)) {
+  if (upgradeTarget && onUpgrade && canAnswer && automaticApprovalOption(item.options)) {
     const upgradeId = `__upgrade_${upgradeTarget}`;
     const upgradeLabel = t(upgradeTarget === "full" ? "set.perm.preset.unrestricted" : "approval.upgradeAuto");
     const upgradeHint = t(
@@ -2711,7 +2691,7 @@ function Approval({
     const runUpgrade = () => {
       if (busy) return;
       setPickedOptionId(upgradeId);
-      actions.upgradeAndApprovePermission?.(item, upgradeTarget);
+      onUpgrade(upgradeTarget);
     };
     // Full autopilot always confirms the Host-wide scope.
     if (isHighRisk && upgradeTarget !== "full") {
@@ -2751,35 +2731,22 @@ function Approval({
     });
   }
 
-  const handleOpenTargetFile = (targetPath: string) => {
-    const resolved = resolveToolPathTarget(targetPath, undefined, actions.agent.workspaceId, actions.workspaces);
-    if (resolved) {
-      if (resolved.crossWorkspace) {
-        actions.openFile(resolved.path, undefined, { workspaceId: resolved.workspaceId });
-      } else {
-        actions.openFile(resolved.path);
-      }
-      return;
-    }
-    actions.openFile(targetPath);
-  };
-
   return (
     <ApprovalRequestCard
       riskTier={riskView.riskTier}
       summary={summaryText}
       reason={approvalReason(item.detail, riskView.command)}
-      guide={t(approvalGuidanceKey(riskView.riskTier))}
+      actionKind={riskView.actionKind}
       when={clock(t, item.createdAt)}
       command={riskView.command}
       targetPaths={riskView.targetPaths}
       cwd={riskView.cwd}
       technicalDetail={technicalDetail}
       technicalDefaultOpen={findState === "active"}
-      disabledReason={!canAnswer ? t("approval.disabledOffline") : undefined}
+      disabledReason={disabledReason}
       pendingCount={pendingCount}
-      onOpenFile={handleOpenTargetFile}
-      onCopy={actions.copy}
+      onOpenFile={onOpenFile}
+      onCopy={onCopy}
       findEntryId={item.id}
       findHit={findState}
       fresh={fresh}
@@ -3088,24 +3055,18 @@ function Live({
   const hasDiff = e.stats.diffStats.add > 0 || e.stats.diffStats.del > 0;
 
   return (
-    <div
-      ref={waiting ? undefined : trackMotionVisibility}
-      className="live"
-      data-s={waiting ? "waiting" : "running"}
-      data-kind={showReconnect ? "reconnecting" : a.kind}
-      data-optimistic={e.optimistic ? "true" : undefined}
-      role="status"
-      aria-label={ariaLabel}
-      {...liveHoverProps}
+    <LiveActivity
+      label={ariaLabel}
+      kind={showReconnect ? "reconnecting" : a.kind}
+      optimistic={e.optimistic}
+      hover={liveHoverProps}
+      phaseIcon={phaseIcon}
+      waiting={waiting}
+      active={!waiting && !replying && !e.optimistic}
+      verbLabel={verbLabel}
+      detailText={detailText}
+      detailMono={detailMono}
     >
-      <LiveActivity
-        phaseIcon={phaseIcon}
-        waiting={waiting}
-        active={!waiting && !replying && !e.optimistic}
-        verbLabel={verbLabel}
-        detailText={detailText}
-        detailMono={detailMono}
-      />
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
@@ -3119,7 +3080,7 @@ function Live({
         </span>
       ) : null}
       {showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
-    </div>
+    </LiveActivity>
   );
 }
 
@@ -3901,6 +3862,69 @@ function UnknownTurnCard({
   );
 }
 
+function Reply({
+  e,
+  fresh,
+  findState,
+  copy,
+  copyRich,
+  markdown,
+  followLines,
+  forkingTurn,
+  beforeFoot,
+  actions,
+  status,
+  label,
+  requests,
+}: Pick<ProseEntryProps, "e" | "fresh" | "findState" | "forkingTurn"> & {
+  copy: ThreadActions["copy"];
+  copyRich?: ThreadActions["copyRich"];
+  markdown: ComponentProps<typeof AssistantMessage>["markdown"];
+  followLines?: boolean | undefined;
+  beforeFoot?: ReactNode;
+  actions: ReactNode;
+  status: ReactNode;
+  label?: string;
+  requests?: ReactNode;
+}) {
+  const wasStreamingRef = useRef(e.item.streaming);
+  if (e.item.streaming) wasStreamingRef.current = true;
+  return (
+    <AssistantMessage
+      role={label ? "article" : undefined}
+      aria-label={label}
+      ref={followLines ? followReplyLines : undefined}
+      turnId={e.item.turnId}
+      entryId={e.id}
+      findState={findState}
+      text={e.item.text}
+      onCopy={copy}
+      markdown={markdown}
+      hasFoot={!!e.foot}
+      streaming={e.item.streaming}
+      data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
+      data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
+      data-forking-turn={forkingTurn ? "true" : undefined}
+    >
+      {beforeFoot}
+      {e.foot ? (
+        <TurnFooter
+          latest={e.foot.latest}
+          fresh={fresh || (e.foot.latest && wasStreamingRef.current)}
+          text={e.item.text}
+          onCopy={copyRich ?? copy}
+          actions={actions}
+        >
+          {status}
+        </TurnFooter>
+      ) : (
+        status
+      )}
+      {requests}
+    </AssistantMessage>
+  );
+}
+
 type ProseEntryProps = {
   e: Extract<Entry, { k: "prose" }>;
   actions: ThreadActions;
@@ -3944,8 +3968,6 @@ const ProseEntryBody = memo(function ProseEntryBody({
   const api = useShell();
   const t = useT();
   const locale = useLocale();
-  const wasStreamingRef = useRef(e.item.streaming);
-  if (e.item.streaming) wasStreamingRef.current = true;
   const usage = !e.foot?.computerLive && e.foot?.usage;
   const goalDuration = completedGoal?.timeUsedSeconds ?? 0;
   const [localForking, setLocalForking] = useState(false);
@@ -3981,130 +4003,129 @@ const ProseEntryBody = memo(function ProseEntryBody({
   }, [api.host?.client, api.overlays, speechId, e.item.text, t]);
 
   return (
-    <AssistantMessage
-      ref={followLines ? followReplyLines : undefined}
-      turnId={e.item.turnId}
-      data-msg-entry-id={e.id}
-      data-find-entry={e.id}
-      data-find-hit={findState}
-      hasFoot={!!e.foot}
-      streaming={e.item.streaming}
-      data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
-      data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
-      data-forking-turn={forkingTurn ? "true" : undefined}
-    >
-      <Markdown
-        text={e.item.text}
-        cls="prose-a"
-        renderVisualizations
-        streaming={e.item.streaming}
-        animateInitial={fresh && e.item.streaming}
-        agentId={actions.agent.id}
-        hostScopeId={snapshot?.hostScopeId}
-        workspaceId={actions.agent.workspaceId}
-        workspacePath={actions.agent.workspacePath}
-        workspaces={actions.workspaces}
-        knownFiles={actions.knownFiles}
-        onLink={actions.onLink}
-        onOpenFile={actions.openFile}
-        onOpenDiff={actions.openDiff}
-        onFillComposer={actions.fillComposer}
-        onSendComposer={actions.sendComposer}
-        onCopy={actions.copy}
-      />
-      {!snapshot && !e.item.streaming && e.item.text.includes("composio.dev") ? (
-        <Suspense fallback={null}>
-          <LazyComposioConnectCards text={e.item.text} onContinue={actions.fillComposer} />
-        </Suspense>
-      ) : null}
-      {e.foot ? (
-        <TurnFooter latest={e.foot.latest} fresh={fresh || (e.foot.latest && wasStreamingRef.current)}>
-          <AnswerActions text={e.item.text} onCopy={actions.copyRich ?? actions.copy}>
-            {ttsEnabled ? (
-              <button
-                type="button"
-                className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
-                aria-pressed={speaking}
-                aria-busy={speechLoading || undefined}
-                data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
-                aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
-                onClick={toggleReadAloud}
-              >
-                {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
-              </button>
-            ) : null}
-            {actions.forkFromTurn ? (
-              <button
-                type="button"
-                className="ibtn"
-                data-tip={
-                  actions.forkSubtitleForTurn ? actions.forkSubtitleForTurn(e.item.turnId) : t("flow.forkConversation")
-                }
-                aria-label={t("flow.forkConversation")}
-                disabled={forking}
-                aria-busy={forking || undefined}
-                onClick={() => {
-                  if (forking) return;
-                  setLocalForking(true);
-                  void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
-                }}
-              >
-                {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
-              </button>
-            ) : null}
-            <MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />
-            {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
-              checkpoint.revertedAt ? (
-                <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn sm ghost"
-                  disabled={reverting}
-                  aria-busy={reverting || undefined}
-                  onClick={() => {
-                    if (reverting) return;
-                    setReverting(true);
-                    void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
-                  }}
-                >
-                  <Icon name="reset" cls="xs" />
-                  {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
-                </button>
-              )
-            ) : null}
-          </AnswerActions>
-          {completedGoal ? (
+    <Reply
+      e={e}
+      fresh={fresh}
+      findState={findState}
+      copy={actions.copy}
+      copyRich={actions.copyRich}
+      followLines={followLines}
+      forkingTurn={forkingTurn}
+      markdown={{
+        renderVisualizations: true,
+        animateInitial: fresh && e.item.streaming,
+        agentId: actions.agent.id,
+        hostScopeId: snapshot?.hostScopeId,
+        workspaceId: actions.agent.workspaceId,
+        workspacePath: actions.agent.workspacePath,
+        workspaces: actions.workspaces,
+        knownFiles: actions.knownFiles,
+        onLink: actions.onLink,
+        onOpenFile: actions.openFile,
+        onOpenDiff: actions.openDiff,
+        onFillComposer: actions.fillComposer,
+        onSendComposer: actions.sendComposer,
+      }}
+      beforeFoot={
+        !snapshot && !e.item.streaming && e.item.text.includes("composio.dev") ? (
+          <Suspense fallback={null}>
+            <LazyComposioConnectCards text={e.item.text} onContinue={actions.fillComposer} />
+          </Suspense>
+        ) : null
+      }
+      actions={
+        <>
+          {ttsEnabled ? (
             <button
               type="button"
-              className="goal-achieved-receipt"
-              aria-label={
-                goalDuration > 0
-                  ? t("goal.achievedIn", { duration: formatGoalDuration(goalDuration, locale) })
-                  : undefined
-              }
-              disabled={!actions.openGoalEditor}
-              onClick={() => actions.openGoalEditor?.()}
+              className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
+              aria-pressed={speaking}
+              aria-busy={speechLoading || undefined}
+              data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+              aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+              onClick={toggleReadAloud}
             >
-              <Icon name="check" cls="xs" />
-              <span>{t("goal.achieved")}</span>
-              {goalDuration > 0 ? <span className="num">{formatCompactDuration(goalDuration)}</span> : null}
+              {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
             </button>
           ) : null}
-          {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
-          {usage ? (
-            <span className="turn-usage-line">
-              {usageLabels(t, usage, locale).map((label) => (
-                <span key={label}>{label}</span>
-              ))}
-            </span>
+          {actions.forkFromTurn ? (
+            <button
+              type="button"
+              className="ibtn"
+              data-tip={
+                actions.forkSubtitleForTurn ? actions.forkSubtitleForTurn(e.item.turnId) : t("flow.forkConversation")
+              }
+              aria-label={t("flow.forkConversation")}
+              disabled={forking}
+              aria-busy={forking || undefined}
+              onClick={() => {
+                if (forking) return;
+                setLocalForking(true);
+                void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
+              }}
+            >
+              {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
+            </button>
           ) : null}
-          {!e.foot.suppressStatus ? (
-            <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
+          <PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />
+          {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
+            checkpoint.revertedAt ? (
+              <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
+            ) : (
+              <button
+                type="button"
+                className="btn sm ghost"
+                disabled={reverting}
+                aria-busy={reverting || undefined}
+                onClick={() => {
+                  if (reverting) return;
+                  setReverting(true);
+                  void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
+                }}
+              >
+                <Icon name="reset" cls="xs" />
+                {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
+              </button>
+            )
           ) : null}
-        </TurnFooter>
-      ) : null}
-    </AssistantMessage>
+        </>
+      }
+      status={
+        e.foot ? (
+          <>
+            {" "}
+            {completedGoal ? (
+              <button
+                type="button"
+                className="goal-achieved-receipt"
+                aria-label={
+                  goalDuration > 0
+                    ? t("goal.achievedIn", { duration: formatGoalDuration(goalDuration, locale) })
+                    : undefined
+                }
+                disabled={!actions.openGoalEditor}
+                onClick={() => actions.openGoalEditor?.()}
+              >
+                <Icon name="check" cls="xs" />
+                <span>{t("goal.achieved")}</span>
+                {goalDuration > 0 ? <span className="num">{formatCompactDuration(goalDuration)}</span> : null}
+              </button>
+            ) : null}
+            {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
+            {usage ? (
+              <span className="turn-usage-line">
+                {usageLabels(t, usage, locale).map((label) => (
+                  <span key={label}>{label}</span>
+                ))}
+              </span>
+            ) : null}
+            {!e.foot.suppressStatus ? (
+              <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
+            ) : null}
+          </>
+        ) : null
+      }
+    />
   );
 });
 
@@ -4149,7 +4170,7 @@ function TurnStatus({
 
 interface EntryViewProps {
   e: Entry;
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   fresh: boolean;
   canRestore: boolean;
@@ -4191,21 +4212,37 @@ const EntryView = memo(
     completedGoal,
   }: EntryViewProps) {
     const t = useT();
+    if (e.k === "user") {
+      return (
+        <UserBubble
+          e={e}
+          actions={actions}
+          fresh={fresh}
+          canRestore={canRestore}
+          findState={findState}
+          revealMatch={findAutoExpandKey !== null}
+          branch={branch}
+          showBranch={showBranchOnUser}
+          forkingTurn={forkingTurn}
+        />
+      );
+    }
+    if ("threadId" in actions) {
+      if (e.k !== "prose") return null;
+      return (
+        <Reply
+          e={e}
+          fresh={fresh}
+          findState={findState}
+          copy={actions.copy}
+          markdown="inert"
+          followLines={e.item.streaming}
+          {...actions.reply(e.item.turnId)}
+          actions={<MessageMoreButton side="assistant" items={() => actions.more(e.item.text)} />}
+        />
+      );
+    }
     switch (e.k) {
-      case "user":
-        return (
-          <UserBubble
-            e={e}
-            actions={actions}
-            fresh={fresh}
-            canRestore={canRestore}
-            findState={findState}
-            revealMatch={findAutoExpandKey !== null}
-            branch={branch}
-            showBranch={showBranchOnUser}
-            forkingTurn={forkingTurn}
-          />
-        );
       case "prose":
         return (
           <ProseEntry
@@ -4386,7 +4423,7 @@ const EntryView = memo(
             turn={e.turn}
             actions={actions}
             checking={checking}
-            anyChecking={meta.checkingTurn !== null}
+            anyChecking={meta.checkingTurn != null}
             unresolvedRun={unresolvedRun}
             fresh={fresh}
           />
@@ -4416,7 +4453,7 @@ const EntryView = memo(
       prev.meta.checkpointsByTurn?.get(next.e.item.turnId) === next.meta.checkpointsByTurn?.get(next.e.item.turnId)) &&
     (next.e.k !== "approval" || prev.meta.pendingApprovalCount === next.meta.pendingApprovalCount) &&
     (next.e.k !== "live" || prev.meta.reconnecting === next.meta.reconnecting) &&
-    (next.e.k !== "unknownTurn" || (prev.meta.checkingTurn !== null) === (next.meta.checkingTurn !== null)) &&
+    (next.e.k !== "unknownTurn" || (prev.meta.checkingTurn != null) === (next.meta.checkingTurn != null)) &&
     sameEntry(prev.e, next.e) &&
     sameTaskStatus(next.e, prev.meta.nativeTasks, next.meta.nativeTasks),
 );
@@ -4464,8 +4501,8 @@ function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): bo
     if (goalForEntry(entry, previous) !== goalForEntry(entry, next)) return false;
   }
   if (entry.k === "approval") {
-    if (previous.requestErrors[entry.item.requestId] !== next.requestErrors[entry.item.requestId]) return false;
-    if (previous.pendingRequests.has(entry.item.requestId) !== next.pendingRequests.has(entry.item.requestId))
+    if (previous.requestErrors?.[entry.item.requestId] !== next.requestErrors?.[entry.item.requestId]) return false;
+    if (previous.pendingRequests?.has(entry.item.requestId) !== next.pendingRequests?.has(entry.item.requestId))
       return false;
     if (previous.pendingApprovalCount !== next.pendingApprovalCount) return false;
   }
@@ -4473,7 +4510,7 @@ function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): bo
   if (entry.k === "unknownTurn") {
     if ((previous.unresolvedTurnId === entry.turn.id) !== (next.unresolvedTurnId === entry.turn.id)) return false;
     if ((previous.checkingTurn === entry.turn.id) !== (next.checkingTurn === entry.turn.id)) return false;
-    if ((previous.checkingTurn !== null) !== (next.checkingTurn !== null)) return false;
+    if ((previous.checkingTurn != null) !== (next.checkingTurn != null)) return false;
   }
   if (!sameTaskStatus(entry, previous.nativeTasks, next.nativeTasks)) return false;
   return true;
@@ -4487,7 +4524,7 @@ function sameThreadUnitMeta(unit: ThreadUnit, previous: ThreadMeta, next: Thread
 
 function renderEntry(
   e: Entry,
-  actions: ThreadActions,
+  actions: ViewActions,
   meta: ThreadMeta,
   freshIds: Set<string>,
   turnsWithProseFoot: ReadonlySet<string>,
@@ -4498,8 +4535,8 @@ function renderEntry(
   const checking = e.k === "unknownTurn" && meta.checkingTurn === e.turn.id;
   const unresolvedRun = e.k === "unknownTurn" && meta.unresolvedTurnId === e.turn.id;
   const authRecovered = e.k === "fail" && Boolean(meta.recoveredAuthTurns?.has(e.item.turnId));
-  const reqErr = e.k === "approval" ? meta.requestErrors[e.item.requestId] : undefined;
-  const reqBusy = e.k === "approval" ? meta.pendingRequests.has(e.item.requestId) : false;
+  const reqErr = e.k === "approval" ? meta.requestErrors?.[e.item.requestId] : undefined;
+  const reqBusy = e.k === "approval" ? !!meta.pendingRequests?.has(e.item.requestId) : false;
   const hasPendingNativeFork = e.k === "forkMarker" ? Boolean(meta.hasPendingNativeFork) : false;
   const forkingTurn =
     (e.k === "prose" || (e.k === "user" && !e.optimistic)) &&
@@ -4815,7 +4852,7 @@ function unitIsPrepended(unit: ThreadUnit, prependedIds?: ReadonlySet<string>): 
 
 function renderThreadUnit(
   unit: ThreadUnit,
-  actions: ThreadActions,
+  actions: ViewActions,
   meta: ThreadMeta,
   freshIds: Set<string>,
   turnsWithProseFoot: ReadonlySet<string>,
@@ -4833,7 +4870,7 @@ function renderThreadUnit(
     );
   }
   const content = renderEntry(unit.entry, actions, meta, freshIds, turnsWithProseFoot);
-  if (unit.entry.k === "user" || unit.entry.k === "prose") {
+  if (!("threadId" in actions) && (unit.entry.k === "user" || unit.entry.k === "prose")) {
     return (
       <MessageFoldContext.Provider key={unit.key} value={`thread:${actions.agent.id}:message:${unit.entry.id}`}>
         {content}
@@ -4845,7 +4882,7 @@ function renderThreadUnit(
 
 type ThreadUnitContentProps = {
   unit: ThreadUnit;
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   freshIds: Set<string>;
   turnsWithProseFoot: ReadonlySet<string>;
@@ -4881,17 +4918,6 @@ function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScroll
   targetEl.scrollIntoView({ block: opts?.align ?? "center", behavior: reduced ? "auto" : "smooth" });
 }
 
-function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
-  const row = scroller.querySelector<HTMLElement>(`[data-find-entry="${escapeFindAttr(anchor.entryId)}"]`);
-  if (!row) return undefined;
-  const rect = row.getBoundingClientRect();
-  if (rect.height <= 0) return undefined;
-  const viewport = scroller.getBoundingClientRect();
-  const scale = threadScrollScale(scroller, viewport.height);
-  const offset = Math.max(anchor.offset, 1 - rect.height / scale);
-  return scroller.scrollTop + (rect.top - viewport.top) / scale - threadReadingInset(scroller) - offset;
-}
-
 interface VirtualThreadWindow {
   items: VirtualItem[];
   indexes: number[];
@@ -4903,7 +4929,7 @@ const VirtualizedThreadUnits = forwardRef<
   {
     units: ThreadUnit[];
     scrollRef: RefObject<HTMLDivElement | null>;
-    actions: ThreadActions;
+    actions: ViewActions;
     meta: ThreadMeta;
     freshIds: Set<string>;
     prependedIds?: ReadonlySet<string> | undefined;
@@ -4937,8 +4963,9 @@ const VirtualizedThreadUnits = forwardRef<
   const [scrollMargin, setScrollMargin] = useState(0);
   const lastWindow = useRef<VirtualThreadWindow | null>(null);
   const refineRafRef = useRef<number | null>(null);
-  const agentIdRef = useRef(actions.agent.id);
-  agentIdRef.current = actions.agent.id;
+  const agentId = threadIdOf(actions);
+  const agentIdRef = useRef(agentId);
+  agentIdRef.current = agentId;
   const paneId = actions.paneId;
 
   useEffect(() => {
@@ -5130,7 +5157,7 @@ const VirtualizedThreadUnits = forwardRef<
     pendingTail.current = null;
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: queued measurements belong to one visible conversation.
-  useLayoutEffect(() => cancelTail, [cancelTail, tabHidden, actions.agent.id]);
+  useLayoutEffect(() => cancelTail, [cancelTail, tabHidden, agentId]);
   const measureRowElement = useCallback(
     (
       el: Element,
@@ -5235,23 +5262,15 @@ const VirtualizedThreadUnits = forwardRef<
   useLayoutEffect(() => {
     const scroller = mountedScrollEl ?? scrollRef.current;
     if (!scroller || tabHidden || !initialPinned || units.length === 0) return;
-    if (tailSeededAgentRef.current === actions.agent.id) return;
-    tailSeededAgentRef.current = actions.agent.id;
+    if (tailSeededAgentRef.current === agentId) return;
+    tailSeededAgentRef.current = agentId;
     if (scroller.scrollTop > 0) return;
     const target = computeEstimatedTailOffset();
     if (target > 0) {
       markThreadScrollWrite(scroller);
       scroller.scrollTop = target;
     }
-  }, [
-    actions.agent.id,
-    computeEstimatedTailOffset,
-    initialPinned,
-    mountedScrollEl,
-    scrollRef,
-    tabHidden,
-    units.length,
-  ]);
+  }, [agentId, computeEstimatedTailOffset, initialPinned, mountedScrollEl, scrollRef, tabHidden, units.length]);
 
   const computeInitialOffset = useCallback(() => {
     const el = mountedScrollEl ?? scrollRef.current;
@@ -5553,7 +5572,7 @@ export const ThreadSnapshotTurn = memo(function ThreadSnapshotTurn({
   meta,
 }: {
   entries: Entry[];
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   hostScopeId?: string | undefined;
 }) {
@@ -5573,7 +5592,7 @@ export const ThreadSnapshotTurn = memo(function ThreadSnapshotTurn({
 
 export interface ThreadViewProps {
   entries: Entry[];
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   freshIds: Set<string>;
   prependedIds?: ReadonlySet<string> | undefined;
@@ -5717,7 +5736,7 @@ export const ThreadView = memo(
     }, [entries]);
     const turnsWithProseFoot = threadFootState.footTurns;
     const hasProse = threadFootState.proseCount > 0;
-    const agentId = actions.agent.id;
+    const agentId = threadIdOf(actions);
     const virtualHandleRef = useRef<ThreadViewHandle | null>(null);
     const nonVirtualRafRef = useRef<number | null>(null);
 
@@ -5806,8 +5825,8 @@ export const ThreadView = memo(
 
     return (
       <ThreadEntriesContext.Provider value={threadEntries}>
-        <VoiceConfigPrimer hasProse={hasProse} />
-        {scrollRef && (
+        {!("threadId" in actions) && <VoiceConfigPrimer hasProse={hasProse} />}
+        {scrollRef && !("threadId" in actions) && (
           <CompletedWorkMotion
             scroller={scrollRef}
             agentId={agentId}

@@ -24,11 +24,13 @@ export function attachmentPreviewKind(att: AttachmentRef): AttachmentPreviewKind
 
 export function AttachmentPreviewModal({
   attachment,
+  reader,
   workspaceId,
   onClose,
   onOpenFile,
 }: {
   attachment: AttachmentRef | null;
+  reader?: Pick<import("@ramulus/client").HostClient, "readAttachment"> | undefined;
   workspaceId?: string | undefined;
   onClose: () => void;
   onOpenFile?: ((path: string) => void) | undefined;
@@ -41,13 +43,13 @@ export function AttachmentPreviewModal({
 
   const request = useMemo(() => {
     if (!attachment) return null;
-    return buildAttachmentMediaPreviewRequest(attachment, host.client, {
+    return buildAttachmentMediaPreviewRequest(attachment, reader ?? host.client, {
       platform: shell?.platform,
       revealPath: resolveLocalWorkspaceFilePath(host, workspaceId, attachment.sourcePath),
       onOpenFile,
       onDownloadError: (err) => overlays?.toast(formatUserError(err, t), { kind: "err" }),
     });
-  }, [attachment, host, workspaceId, onOpenFile, overlays, shell?.platform, t]);
+  }, [attachment, host, reader, workspaceId, onOpenFile, overlays, shell?.platform, t]);
 
   if (!request || typeof document === "undefined") return null;
 

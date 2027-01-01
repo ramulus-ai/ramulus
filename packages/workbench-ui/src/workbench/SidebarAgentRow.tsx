@@ -1,11 +1,11 @@
 import { type Agent, agentArchiveHasActiveWork, type CompanionSummary } from "@ramulus/core";
 import { formatRelativeShort } from "@ramulus/i18n/runtime";
-import { type DragEvent, memo, useCallback, useLayoutEffect, useRef } from "react";
+import { type ComponentProps, type DragEvent, memo, useCallback, useLayoutEffect, useRef } from "react";
 import { shallow } from "zustand/vanilla/shallow";
 import { openCompanionViewTab } from "../companion/keys.ts";
-import { type T, useLocale } from "../i18n.tsx";
+import { type T, useLocale, useT } from "../i18n.tsx";
 import { AgentMark, ExecLogo, Icon } from "../icons.tsx";
-import { agentForList } from "../model/tree.ts";
+import { agentForList, type ConversationSummary } from "../model/tree.ts";
 import { useShell } from "../shell/context.ts";
 import { type AncestorGuide, buildRowRails } from "../shell/rails.ts";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
@@ -118,7 +118,70 @@ const Location = memo(function Location({ name }: { name: string }) {
 });
 const archiveIcon = <Icon name="archive" />;
 const restoreIcon = <Icon name="reset" />;
-const moreIcon = <Icon name="more" />;
+export function SidebarConversationRow({
+  thread,
+  conversation,
+  location,
+  stateLabel,
+  collapsedKidsMeta,
+  cls,
+  sub,
+  preview,
+  tabKey,
+  ...row
+}: Omit<ComponentProps<typeof SidebarPreviewRow>, "tabKey"> & {
+  tabKey: string;
+  thread?: AgentRowProps["thread"];
+  location?: string | undefined;
+  conversation: ConversationSummary;
+  stateLabel: string;
+  collapsedKidsMeta?: string | undefined;
+}) {
+  const api = useShell();
+  const t = useT();
+  const open = () => openListedTab(api, tabKey);
+  const { state, attention, archived, unread, updatedAt } = conversation;
+  const time =
+    thread && !row.count && !collapsedKidsMeta ? (
+      attention || state === "running" ? (
+        stateLabel
+      ) : (
+        <ThreadTime at={updatedAt} />
+      )
+    ) : null;
+  return (
+    <SidebarPreviewRow
+      {...row}
+      cls={[
+        "agent",
+        thread && "sb-thread",
+        thread === "inline" && "sb-thread-inline",
+        archived && "archived",
+        !archived && unread && "is-unread",
+        state === "running" && "is-running",
+        !archived && attention && "is-attn",
+        state === "failed" && "is-failed",
+        cls,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      leaf
+      tabKey={tabKey}
+      onOpen={open}
+      preview={() => ({ ...preview(), action: { label: t("hover.openSession"), open } })}
+      menuLabel={t("agent.actions")}
+      {...(collapsedKidsMeta && thread !== "inline" ? { meta: collapsedKidsMeta, metaCls: "kid-count" } : {})}
+      {...(thread === "hover" && time ? { meta: time, metaCls: "sb-thread-time" } : {})}
+      sub={
+        <>
+          {location ? <Location name={location} /> : null}
+          {sub}
+          {thread === "inline" && time ? <span className="sb-thread-time ell">{time}</span> : null}
+        </>
+      }
+    />
+  );
+}
 
 const AgentRowView = memo(function AgentRowView({
   thread,
@@ -177,18 +240,10 @@ const AgentRowView = memo(function AgentRowView({
   const nativeSub = agent.nativeSubagent ?? null;
   const displayAgent = agentForList(agent);
   const stateCls = [
-    "agent",
-    thread ? "sb-thread" : "",
-    thread === "inline" ? "sb-thread-inline" : "",
     hasAttachedChildren ? "has-kids" : "",
     d >= 3 ? "is-child" : "",
     d >= 4 ? "is-deep" : "",
     nativeSub ? "is-native-subagent" : "",
-    agent.archived ? "archived" : "",
-    !agent.archived && agent.unread ? "is-unread" : "",
-    displayAgent.state === "running" ? "is-running" : "",
-    !agent.archived && agent.attention ? "is-attn" : "",
-    displayAgent.state === "failed" ? "is-failed" : "",
     isForkingSource ? "is-forking-source" : "",
     isFreshFork ? "is-fresh-fork" : "",
     hasFreshOwnedSession ? "has-fresh-child" : "",
@@ -204,22 +259,12 @@ const AgentRowView = memo(function AgentRowView({
   const showSubRole = Boolean(subRole && subRole.toLowerCase() !== agent.title.trim().toLowerCase());
   const showSubBg = Boolean(nativeSub?.background && agent.state === "running");
 
-  // On touch the quick actions stay visible. Keep the title line for the conversation.
-  const threadMeta =
-    thread && !attentionCount && !collapsedKidsMeta ? (
-      agent.attention || agent.state === "running" ? (
-        label.state(displayAgent)
-      ) : (
-        <ThreadTime at={agent.updatedAt} />
-      )
-    ) : null;
   const archiveLabel = agent.archived ? t("agent.restore") : t("agent.archive");
   const archiveTip = agentArchiveHasActiveWork(agent)
     ? `${archiveLabel} · ${t("agent.archiveSubActive")}`
     : archiveLabel;
   const sub = (
     <>
-      {location ? <Location name={location} /> : null}
       {parentTitle !== undefined ? <span className="apath">← {parentTitle}</span> : null}
       {showSubRole ? (
         <span className="sb-subagent-pill mono" data-tip={t("orch.subagent.badge")}>
@@ -329,14 +374,16 @@ const AgentRowView = memo(function AgentRowView({
           })()
         : null}
       {thread === "inline" && collapsedKidsMeta ? <span className="kid-count">{collapsedKidsMeta}</span> : null}
-      {thread === "inline" && threadMeta ? <span className="sb-thread-time ell">{threadMeta}</span> : null}
     </>
   );
 
   return (
-    <SidebarPreviewRow
+    <SidebarConversationRow
       d={d}
-      leaf
+      conversation={displayAgent}
+      thread={thread}
+      location={location}
+      stateLabel={label.state(displayAgent)}
       position={position}
       total={total}
       rails={rowRails}
@@ -349,7 +396,6 @@ const AgentRowView = memo(function AgentRowView({
       open={expanded}
       branchActive={childrenContainActive}
       onToggle={() => toggle(`a:${agent.id}`)}
-      onOpen={() => openListedTab(api, key)}
       preview={() => ({
         icon: <ExecLogo executor={agent.executor} />,
         summary: (
@@ -363,7 +409,6 @@ const AgentRowView = memo(function AgentRowView({
             <AgentExcerpt id={agent.id} title={agent.title} />
           </>
         ),
-        action: { label: t("hover.openSession"), open: () => openListedTab(api, key) },
       })}
       onPointerMove={(event) => {
         if (
@@ -396,11 +441,7 @@ const AgentRowView = memo(function AgentRowView({
       }}
       id={<AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />}
       count={attentionCount}
-      {...(collapsedKidsMeta && thread !== "inline"
-        ? { meta: collapsedKidsMeta, metaCls: "kid-count" }
-        : thread === "hover" && threadMeta
-          ? { meta: threadMeta, metaCls: "sb-thread-time" }
-          : {})}
+      collapsedKidsMeta={collapsedKidsMeta}
       sub={sub}
       current={isSelfActive}
       aria={[label.row(displayAgent, attentionCount), location].filter(Boolean).join(" · ")}
@@ -419,55 +460,30 @@ const AgentRowView = memo(function AgentRowView({
       }
       onDragEnd={clearDrag}
       onMove={canReorderAgent ? moveAgent : undefined}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        api.overlays.menu(e.currentTarget, agentMenuItems(api, agent), { point: { x: e.clientX, y: e.clientY } });
-      }}
-      onLongPress={({ y }, anchor) => {
-        api.overlays.menu(
-          anchor,
-          withTouchReorder(
-            agentMenuItems(api, agent),
-            canAgentUp ? () => moveAgent("up") : null,
-            canAgentDown ? () => moveAgent("down") : null,
-          ),
-          { point: { x: anchor.getBoundingClientRect().right, y }, side: "right", align: "center" },
-        );
-      }}
+      menu={() => agentMenuItems(api, agent)}
+      touchMenu={() =>
+        withTouchReorder(
+          agentMenuItems(api, agent),
+          canAgentUp ? () => moveAgent("up") : null,
+          canAgentDown ? () => moveAgent("down") : null,
+        )
+      }
       hov={
-        <>
-          <button
-            type="button"
-            className="ibtn"
-            data-act="row-archive"
-            data-tip={archiveWhy || archiveTip}
-            aria-label={archiveLabel}
-            aria-disabled={archiveWhy ? true : undefined}
-            disabled={archiving}
-            onClick={() => {
-              if (archiving) return;
-              archive(agent);
-            }}
-          >
-            {archiving ? <span className="spin" /> : agent.archived ? restoreIcon : archiveIcon}
-          </button>
-          <button
-            type="button"
-            className="ibtn"
-            aria-label={t("agent.actions")}
-            data-tip={t("agent.actions")}
-            aria-haspopup="menu"
-            onClick={(e) =>
-              api.overlays.menu(e.currentTarget, agentMenuItems(api, agent), {
-                side: "right",
-                align: "center",
-                toggle: true,
-              })
-            }
-          >
-            {moreIcon}
-          </button>
-        </>
+        <button
+          type="button"
+          className="ibtn"
+          data-act="row-archive"
+          data-tip={archiveWhy || archiveTip}
+          aria-label={archiveLabel}
+          aria-disabled={archiveWhy ? true : undefined}
+          disabled={archiving}
+          onClick={() => {
+            if (archiving) return;
+            archive(agent);
+          }}
+        >
+          {archiving ? <span className="spin" /> : agent.archived ? restoreIcon : archiveIcon}
+        </button>
       }
     />
   );

@@ -136,8 +136,7 @@ import { createWorkbenchActions, currentWs, openAgentDraftWithContext } from "./
 import { workbenchDest } from "./workbench/index.tsx";
 import { openWorkspaceFile } from "./workbench/model/file-navigation.ts";
 import { clearFileSessions } from "./workbench/model/file-sessions.ts";
-import { ImageLightboxProvider } from "./workbench/rich/ImageLightbox.tsx";
-import { MediaPreviewProvider } from "./workbench/rich/MediaPreviewOverlay.tsx";
+import { MediaOverlays } from "./workbench/rich/MediaOverlays.tsx";
 import { mediaUrlPool } from "./workbench/rich/media-pool.ts";
 import { useTeamDevices } from "./workbench/teams/sessions.ts";
 import { isWindowInactive, subscribeWindowInactive } from "./workbench/use-now.ts";
@@ -2323,18 +2322,16 @@ export function Workbench({
       <I18nProvider i18n={inst}>
         <HostProvider store={store}>
           <OverlayProvider>
-            <ImageLightboxProvider platform={platform}>
-              <MediaPreviewProvider platform={platform}>
-                <LocaleSync i18n={inst} />
-                <OutboxAnswerDrainer desktop={!!windows} />
-                <Root
-                  synthetic={synthetic}
-                  platform={platform}
-                  autoOnboard={autoOnboard}
-                  persistBootCache={Boolean(storageKey) && !synthetic}
-                />
-              </MediaPreviewProvider>
-            </ImageLightboxProvider>
+            <MediaOverlays platform={platform}>
+              <LocaleSync i18n={inst} />
+              <OutboxAnswerDrainer desktop={!!windows} />
+              <Root
+                synthetic={synthetic}
+                platform={platform}
+                autoOnboard={autoOnboard}
+                persistBootCache={Boolean(storageKey) && !synthetic}
+              />
+            </MediaOverlays>
           </OverlayProvider>
         </HostProvider>
       </I18nProvider>

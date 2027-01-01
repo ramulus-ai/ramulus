@@ -2798,6 +2798,10 @@ function sanitizeInertHtml(value: string) {
     ALLOW_ARIA_ATTR: false,
   });
 }
+export function renderInertMarkdown(text: string) {
+  return sanitizeInertHtml(sharedMarkdown.parse(text, { async: false }));
+}
+
 function inertTableCell(value: string) {
   return sanitizeInertHtml(sharedMarkdown.parseInline(value, { async: false }));
 }

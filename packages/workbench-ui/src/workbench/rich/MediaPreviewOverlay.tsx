@@ -25,7 +25,10 @@ export function classifyMediaAttachmentKind(att: AttachmentRef): GlobalMediaPrev
 
 export function buildAttachmentMediaPreviewRequest(
   attachment: AttachmentRef,
-  client: HostClient,
+  client: Pick<
+    HostClient,
+    "readAttachment" | "readAttachmentRange" | "createAttachmentStreamTicket" | "probeAttachment"
+  >,
   opts?: {
     platform?: WorkbenchPlatform | undefined;
     revealPath?: string | null;

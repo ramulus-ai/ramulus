@@ -5,7 +5,7 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
-import { previewLines, turnPreview } from "./model/turn-navigation.ts";
+import { previewLines, type TurnPreview, turnPreview } from "./model/turn-navigation.ts";
 import { ReferenceText } from "./ReferenceText.tsx";
 
 interface TurnPreviewProps {
@@ -61,11 +61,42 @@ export function TurnPreviewCard({
   // showing a skeleton. Changing ticks resets both delays via the turn key.
   const slowRead = useDelayedPending(hovering && remote.loading);
   if (hovering && !preview && !unavailable && !slowRead) return null;
+  return (
+    <TurnPreviewContent
+      index={index}
+      preview={preview ?? undefined}
+      answer={stream ? previewLines(stream.text) : preview?.answer}
+      unavailable={unavailable}
+      live={live}
+      disabled={!local && !live}
+      bookmark={bookmark}
+      onBookmark={onBookmark}
+      onJump={onJump}
+    />
+  );
+}
+export function TurnPreviewContent({
+  index,
+  preview,
+  answer = preview?.answer,
+  unavailable = false,
+  live,
+  disabled = false,
+  bookmark,
+  onBookmark,
+  onJump,
+}: Pick<TurnPreviewProps, "index" | "live" | "bookmark" | "onBookmark" | "onJump"> & {
+  preview: TurnPreview | undefined;
+  answer?: string | undefined;
+  unavailable?: boolean;
+  disabled?: boolean;
+}) {
+  const t = useT();
   const saved = preview ? bookmark === preview.id : !!bookmark;
   const title = preview?.automatic
     ? t("autoResume.capsule.title")
     : preview?.question || t("context.turnLabel", { n: index });
-  const answer = stream ? previewLines(stream.text) : preview?.answer;
+
   const waitingForReply = !answer && preview?.status === "running";
   const loading = live && !unavailable && (!preview || waitingForReply);
   const status = preview?.status ?? "unknown";
@@ -81,7 +112,7 @@ export function TurnPreviewCard({
         type="button"
         className="turn-preview-copy"
         onClick={onJump}
-        disabled={!local && !live}
+        disabled={disabled}
         aria-label={t("context.consumerJumpTip", { n: index })}
         aria-description={loading ? t("conv.loading") : degradeRamulusMarkup(`${title} · ${excerpt}`, "plain")}
         aria-busy={loading}

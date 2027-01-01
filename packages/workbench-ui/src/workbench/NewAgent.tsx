@@ -84,7 +84,7 @@ import {
   DraftWorktreeFields,
   openDraftWorktreeOptions,
 } from "./DraftTargetPickers.tsx";
-import { DraftWelcome } from "./DraftWelcome.tsx";
+import { DraftPage, DraftWelcome } from "./DraftWelcome.tsx";
 import { agentKey, wsAndRest } from "./keys.ts";
 import { preloadConversation } from "./lazy-surfaces.ts";
 import {
@@ -2219,34 +2219,31 @@ export function NewAgentDraft({
   }
 
   return (
-    <div className={openingPrompt ? "conv" : "scroll new-agent-scroll"}>
-      <div ref={wrapRef} data-shell-swipe="reading" className={openingPrompt ? "conv" : "newwrap"}>
-        {openingPrompt ? (
-          <OpeningPrompt
-            prompt={openingPrompt}
-            workspaceId={ws.id}
-            sending={Boolean(pending?.sending || acceptedRun)}
-          />
-        ) : (
-          welcome
-        )}
-        {composerEl}
-        {openingPrompt ? null : (
-          <div className="new-composer-tray">
-            <div className="new-tray-row">
-              <div className="new-tray-left">{orchBarEl}</div>
-              <DraftTrayActions
-                workspace={ws}
-                disabled={!!pending || !!waitingRunId || checkoutLocked}
-                worktreeEnabled={worktreeEnabled}
-                worktreeState={wt}
-                onChangeWorktree={setWt}
-              />
-            </div>
+    <DraftPage
+      wrapRef={wrapRef}
+      opening={
+        openingPrompt
+          ? { prompt: openingPrompt, workspaceId: ws.id, sending: Boolean(pending?.sending || acceptedRun) }
+          : undefined
+      }
+      welcome={welcome}
+      composer={composerEl}
+    >
+      {openingPrompt ? null : (
+        <div className="new-composer-tray">
+          <div className="new-tray-row">
+            <div className="new-tray-left">{orchBarEl}</div>
+            <DraftTrayActions
+              workspace={ws}
+              disabled={!!pending || !!waitingRunId || checkoutLocked}
+              worktreeEnabled={worktreeEnabled}
+              worktreeState={wt}
+              onChangeWorktree={setWt}
+            />
           </div>
-        )}
-        {leadsEl}
-      </div>
-    </div>
+        </div>
+      )}
+      {leadsEl}
+    </DraftPage>
   );
 }

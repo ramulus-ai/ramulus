@@ -3,12 +3,12 @@
 // (This workspace vs. collapsible Other local), supporting "By Agent" and "By Type" views.
 import "./sessions-panel.css";
 import type { Agent, BrowserDiscoveredServer, Workspace } from "@ramulus/core";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { endSession as endComputerSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { AgentMark, Icon, SafeFavicon } from "../icons.tsx";
+import { AgentMark, Icon, type IconName, SafeFavicon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useShell } from "../shell/context.ts";
@@ -19,6 +19,7 @@ import { EmptyState } from "../ui/EmptyState.tsx";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import {
+  agentMenuItems,
   browserSessionMenuItems,
   computerSessionMenuItems,
   killTerminalTab,
@@ -28,7 +29,7 @@ import {
 import { monogramOf } from "./browser/model.ts";
 import { InspectorLoading } from "./InspectorLoading.tsx";
 import { agentKey, keyArg, keyType, termKey } from "./keys.ts";
-import { useAgentLabel } from "./labels.ts";
+import { attentionKey, stateKey, useAgentLabel } from "./labels.ts";
 import { buildAgentOwnershipIndex } from "./model/agent-ownership.ts";
 import {
   collectUnboundRuntimeSessions,
@@ -38,6 +39,7 @@ import {
   sortRuntimeSessions,
 } from "./model/runtime-sessions.ts";
 import { openWebLink } from "./model/web-links.ts";
+import { type SharedInspector, sharedRun, sharedRuntimeLabel, teamWorkspaceActions } from "./teams/navigation.ts";
 
 function serverOriginKey(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null;
@@ -170,7 +172,203 @@ const DevServerRow = memo(function DevServerRow({
   );
 });
 
-export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }: { ws: Workspace; visible?: boolean }) {
+function SessionRow({
+  item,
+  fallbackOwnerTag,
+  browserErrors = 0,
+  onMenu,
+  onOpen,
+  onEnd,
+}: {
+  item: Pick<RuntimeSessionView, "title" | "subtitle" | "icon" | "tone" | "browser">;
+  fallbackOwnerTag?: string | null;
+  browserErrors?: number;
+  onOpen: () => void;
+  onMenu: (anchor: HTMLElement) => void;
+  onEnd?: () => void;
+}) {
+  const t = useT();
+  return (
+    <div className="sess-item-row">
+      <button type="button" className="sess-item-main" onClick={onOpen}>
+        <span
+          ref={item.tone === "acting" ? trackMotionVisibility : undefined}
+          className="sess-item-ic"
+          data-tone={item.tone}
+          aria-hidden="true"
+        >
+          {item.browser?.favicon ? (
+            <SafeFavicon src={item.browser.favicon} fallback={item.icon} className="sess-item-fav" />
+          ) : (
+            <Icon name={item.icon} cls="sm" />
+          )}
+          <span className="sess-item-dot" />
+        </span>
+        <span className="sess-item-copy">
+          <span className="sess-item-title-row">
+            <span className="sess-item-title">{item.title}</span>
+            {fallbackOwnerTag ? <span className="sess-owner-pill">{fallbackOwnerTag}</span> : null}
+          </span>
+          <span className="sess-item-sub">
+            <span className="sess-item-sub-text">{item.subtitle}</span>
+            {browserErrors > 0 ? <span className="sess-err-badge">{browserErrors}</span> : null}
+          </span>
+        </span>
+      </button>
+
+      <div className="sess-item-acts">
+        {onEnd && (
+          <button
+            type="button"
+            className="ibtn sm"
+            data-tip={t("sessions.endSession")}
+            aria-label={t("sessions.endSession")}
+            onClick={onEnd}
+          >
+            <Icon name="x" cls="xs" />
+          </button>
+        )}
+        <button
+          type="button"
+          className="ibtn sm"
+          aria-label={t("common.more")}
+          aria-haspopup="menu"
+          onClick={(e) => onMenu(e.currentTarget)}
+        >
+          <Icon name="more" cls="xs" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SessionGroup({
+  icon,
+  label,
+  count,
+  detail,
+  children,
+}: {
+  icon: IconName;
+  label: string;
+  count: number;
+  detail?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="sess-group-card">
+      <div className="sess-group-head">
+        <Icon name={icon} cls="xs" />
+        <strong>{label}</strong>
+        <span className="sess-count-pill">{count}</span>
+      </div>
+      {detail}
+      <div className="sess-list">{children}</div>
+    </section>
+  );
+}
+
+function RunningSessions({ count, grouping, children }: { count: number; grouping?: ReactNode; children: ReactNode }) {
+  const t = useT();
+  return (
+    <div className="sess-zone">
+      <div className="sess-zone-head">
+        <span className="sess-zone-title">
+          <span>{t("sessions.live")}</span>
+          <span className="sess-count-pill">{count}</span>
+        </span>
+        {grouping}
+      </div>
+      <div className="sess-zone-body">{children}</div>
+    </div>
+  );
+}
+
+export const SessionsPanel = memo(function SessionsPanel({
+  ws,
+  shared,
+  visible = true,
+}: {
+  ws: Workspace | undefined;
+  shared?: SharedInspector | undefined;
+  visible?: boolean;
+}) {
+  const api = useShell(),
+    t = useT();
+  if (ws) return <WorkspaceSessions ws={ws} visible={visible} />;
+  if (!shared) return null;
+  const { source, workspace, current, rows } = shared;
+  const runtime = source.session?.view.runtime;
+  const { create } = teamWorkspaceActions(api, source, workspace);
+  const runs = rows.filter(sharedRun);
+  return (
+    <div className="sess-panel">
+      {create && (
+        <div className="sess-launch-bar">
+          <button type="button" className="btn sm sess-launch-btn" onClick={create}>
+            <Icon name="plus" cls="xs" />
+            {t("wb.view.start")}
+          </button>
+        </div>
+      )}
+      <RunningSessions count={runs.length}>
+        <SessionGroup
+          icon="server"
+          label={source.host.name}
+          count={runs.length}
+          detail={
+            runtime && (
+              <div className="sess-item-sub">
+                <span className="sess-item-sub-text">
+                  {[runtime.executor, runtime.model].filter(Boolean).join(" · ")}
+                </span>
+              </div>
+            )
+          }
+        >
+          {runs.map((row) => {
+            const turn = sharedRun(row);
+            if (!turn) return null;
+            const author =
+              source.session?.view.members.find((m) => m.memberId === turn.startedByMemberId)?.name ?? t("team.former");
+            const state =
+              turn.status === "stopping"
+                ? t("team.stopping")
+                : t(row.attention ? attentionKey(row.attention) : stateKey(row.state));
+            return (
+              <div key={row.id} className={row.id === current ? "sess-item is-active" : "sess-item"}>
+                <SessionRow
+                  item={{
+                    icon: "agent",
+                    title: row.title,
+                    tone: row.attention ? "attention" : "running",
+                    subtitle: [state, ...sharedRuntimeLabel(row)].join(" · "),
+                  }}
+                  fallbackOwnerTag={author}
+                  onOpen={() => api.openTab(row.id, { dest: "workbench" })}
+                  onMenu={(anchor) =>
+                    api.overlays.menu(anchor, agentMenuItems(api, row, { surface: "inspector" }), { align: "end" })
+                  }
+                />
+              </div>
+            );
+          })}
+        </SessionGroup>
+      </RunningSessions>
+      {!runs.length && (
+        <EmptyState surface="rail" scene="conversation" title={t("team.runsEmpty")} body={t("team.runsHint")} />
+      )}
+    </div>
+  );
+});
+
+const WorkspaceSessions = memo(function WorkspaceSessions({
+  ws,
+  visible = true,
+}: {
+  ws: Workspace;
+  visible?: boolean;
+}) {
   const api = useShell();
   const host = useHostStore();
   const t = useT();
@@ -467,54 +665,14 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
         key={item.tabKey}
         className={`sess-item${active ? " is-active" : ""}${item.needsAttention ? " is-attention" : ""}${isFresh ? " is-fresh" : ""}`}
       >
-        <div className="sess-item-row">
-          <button type="button" className="sess-item-main" onClick={() => openSession(item)}>
-            <span
-              ref={item.tone === "acting" ? trackMotionVisibility : undefined}
-              className="sess-item-ic"
-              data-tone={item.tone}
-              aria-hidden="true"
-            >
-              {item.kind === "browser" && item.browser?.favicon ? (
-                <SafeFavicon src={item.browser.favicon} fallback={item.icon} className="sess-item-fav" />
-              ) : (
-                <Icon name={item.icon} cls="sm" />
-              )}
-              <span className="sess-item-dot" />
-            </span>
-            <span className="sess-item-copy">
-              <span className="sess-item-title-row">
-                <span className="sess-item-title">{item.title}</span>
-                {fallbackOwnerTag ? <span className="sess-owner-pill">{fallbackOwnerTag}</span> : null}
-              </span>
-              <span className="sess-item-sub">
-                <span className="sess-item-sub-text">{item.subtitle}</span>
-                {browserErrors > 0 ? <span className="sess-err-badge">{browserErrors}</span> : null}
-              </span>
-            </span>
-          </button>
-
-          <div className="sess-item-acts">
-            <button
-              type="button"
-              className="ibtn sm"
-              data-tip={t("sessions.endSession")}
-              aria-label={t("sessions.endSession")}
-              onClick={() => endSession(item)}
-            >
-              <Icon name="x" cls="xs" />
-            </button>
-            <button
-              type="button"
-              className="ibtn sm"
-              aria-label={t("common.more")}
-              aria-haspopup="menu"
-              onClick={(e) => openMenu(e.currentTarget, item)}
-            >
-              <Icon name="more" cls="xs" />
-            </button>
-          </div>
-        </div>
+        <SessionRow
+          item={item}
+          fallbackOwnerTag={fallbackOwnerTag}
+          browserErrors={browserErrors}
+          onMenu={(anchor) => openMenu(anchor, item)}
+          onOpen={() => openSession(item)}
+          onEnd={() => endSession(item)}
+        />
 
         {!hideAgentOwnerChip && ownerAgent ? (
           <div className="sess-owner-row">
@@ -628,13 +786,10 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
       ) : null}
 
       {hasAnySessions ? (
-        <div className="sess-zone">
-          <div className="sess-zone-head">
-            <span className="sess-zone-title">
-              <span>{t("sessions.live")}</span>
-              <span className="sess-count-pill">{liveSessionCount}</span>
-            </span>
-            {hasAgentOwnedSessions ? (
+        <RunningSessions
+          count={liveSessionCount}
+          grouping={
+            hasAgentOwnedSessions ? (
               <fieldset className="sess-mode-bar" aria-label={t("sessions.groupBy")}>
                 <span className="seg sess-mode-seg">
                   <button
@@ -653,113 +808,77 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
                   </button>
                 </span>
               </fieldset>
-            ) : null}
-          </div>
-
-          <div className="sess-zone-body">
-            {effectiveGroupBy === "agent" ? (
-              <>
-                {agentGrouped.groups.map(({ agent, sessions }) => {
-                  const agentWs = workspaces.find((w) => w.id === agent.workspaceId);
-                  const crossWsBranch = agent.workspaceId !== ws.id && agentWs ? agentWs.branch || agentWs.name : null;
-                  return (
-                    <section key={agent.id} className="sess-group-card is-agent-group">
-                      <div className="sess-group-head sess-agent-head">
-                        <button
-                          type="button"
-                          className="sess-agent-head-btn"
-                          title={agent.title}
-                          onClick={() => openOwnerAgent(agent)}
-                        >
-                          <span className="sess-agent-head-mark" aria-hidden="true">
-                            <AgentMark agent={agent} label={label.mark(agent)} stateLabel={label.state(agent)} />
-                          </span>
-                          <strong className="ell">{agent.title}</strong>
-                          {crossWsBranch ? <span className="sess-branch-pill mono">{crossWsBranch}</span> : null}
-                          {agent.archived ? <span className="sess-owner-pill">{t("agent.archived")}</span> : null}
-                        </button>
-                        <span className="sess-count-pill">{sessions.length}</span>
-                      </div>
-                      <div className="sess-list">{sessions.map((item) => renderSessionRow(item, true))}</div>
-                    </section>
-                  );
-                })}
-
-                {agentGrouped.standaloneWs.length > 0 ? (
-                  <section className="sess-group-card">
-                    <div className="sess-group-head">
-                      <Icon name="panels" cls="xs" />
-                      <strong>{t("sessions.standalone")}</strong>
-                      <span className="sess-count-pill">{agentGrouped.standaloneWs.length}</span>
+            ) : null
+          }
+        >
+          {effectiveGroupBy === "agent" ? (
+            <>
+              {agentGrouped.groups.map(({ agent, sessions }) => {
+                const agentWs = workspaces.find((w) => w.id === agent.workspaceId);
+                const crossWsBranch = agent.workspaceId !== ws.id && agentWs ? agentWs.branch || agentWs.name : null;
+                return (
+                  <section key={agent.id} className="sess-group-card is-agent-group">
+                    <div className="sess-group-head sess-agent-head">
+                      <button
+                        type="button"
+                        className="sess-agent-head-btn"
+                        title={agent.title}
+                        onClick={() => openOwnerAgent(agent)}
+                      >
+                        <span className="sess-agent-head-mark" aria-hidden="true">
+                          <AgentMark agent={agent} label={label.mark(agent)} stateLabel={label.state(agent)} />
+                        </span>
+                        <strong className="ell">{agent.title}</strong>
+                        {crossWsBranch ? <span className="sess-branch-pill mono">{crossWsBranch}</span> : null}
+                        {agent.archived ? <span className="sess-owner-pill">{t("agent.archived")}</span> : null}
+                      </button>
+                      <span className="sess-count-pill">{sessions.length}</span>
                     </div>
-                    <div className="sess-list">
-                      {agentGrouped.standaloneWs.map((item) => renderSessionRow(item, true))}
-                    </div>
+                    <div className="sess-list">{sessions.map((item) => renderSessionRow(item, true))}</div>
                   </section>
-                ) : null}
+                );
+              })}
 
-                {agentGrouped.standaloneHost.length > 0 ? (
-                  <section className="sess-group-card">
-                    <div className="sess-group-head">
-                      <Icon name="server" cls="xs" />
-                      <strong>{t("sessions.hostGroup")}</strong>
-                      <span className="sess-count-pill">{agentGrouped.standaloneHost.length}</span>
-                    </div>
-                    <div className="sess-list">
-                      {agentGrouped.standaloneHost.map((item) => renderSessionRow(item, true))}
-                    </div>
-                  </section>
-                ) : null}
-              </>
-            ) : (
-              <>
-                {wsTerminals.length > 0 ? (
-                  <section className="sess-group-card">
-                    <div className="sess-group-head">
-                      <Icon name="term" cls="xs" />
-                      <strong>{t("sessions.terminals")}</strong>
-                      <span className="sess-count-pill">{wsTerminals.length}</span>
-                    </div>
-                    <div className="sess-list">{wsTerminals.map((item) => renderSessionRow(item))}</div>
-                  </section>
-                ) : null}
+              {agentGrouped.standaloneWs.length > 0 ? (
+                <SessionGroup icon="panels" label={t("sessions.standalone")} count={agentGrouped.standaloneWs.length}>
+                  {agentGrouped.standaloneWs.map((item) => renderSessionRow(item, true))}
+                </SessionGroup>
+              ) : null}
 
-                {wsBrowsers.length > 0 ? (
-                  <section className="sess-group-card">
-                    <div className="sess-group-head">
-                      <Icon name="globe" cls="xs" />
-                      <strong>{t("sessions.browsers")}</strong>
-                      <span className="sess-count-pill">{wsBrowsers.length}</span>
-                    </div>
-                    <div className="sess-list">{wsBrowsers.map((item) => renderSessionRow(item))}</div>
-                  </section>
-                ) : null}
+              {agentGrouped.standaloneHost.length > 0 ? (
+                <SessionGroup icon="server" label={t("sessions.hostGroup")} count={agentGrouped.standaloneHost.length}>
+                  {agentGrouped.standaloneHost.map((item) => renderSessionRow(item, true))}
+                </SessionGroup>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {wsTerminals.length > 0 ? (
+                <SessionGroup icon="term" label={t("sessions.terminals")} count={wsTerminals.length}>
+                  {wsTerminals.map((item) => renderSessionRow(item))}
+                </SessionGroup>
+              ) : null}
 
-                {wsComputers.length > 0 ? (
-                  <section className="sess-group-card">
-                    <div className="sess-group-head">
-                      <Icon name="monitor" cls="xs" />
-                      <strong>{t("sessions.computers")}</strong>
-                      <span className="sess-count-pill">{wsComputers.length}</span>
-                    </div>
-                    <div className="sess-list">{wsComputers.map((item) => renderSessionRow(item))}</div>
-                  </section>
-                ) : null}
+              {wsBrowsers.length > 0 ? (
+                <SessionGroup icon="globe" label={t("sessions.browsers")} count={wsBrowsers.length}>
+                  {wsBrowsers.map((item) => renderSessionRow(item))}
+                </SessionGroup>
+              ) : null}
 
-                {unboundSessions.length > 0 ? (
-                  <section className="sess-group-card">
-                    <div className="sess-group-head">
-                      <Icon name="server" cls="xs" />
-                      <strong>{t("sessions.hostGroup")}</strong>
-                      <span className="sess-count-pill">{unboundSessions.length}</span>
-                    </div>
-                    <div className="sess-list">{unboundSessions.map((item) => renderSessionRow(item))}</div>
-                  </section>
-                ) : null}
-              </>
-            )}
-          </div>
-        </div>
+              {wsComputers.length > 0 ? (
+                <SessionGroup icon="monitor" label={t("sessions.computers")} count={wsComputers.length}>
+                  {wsComputers.map((item) => renderSessionRow(item))}
+                </SessionGroup>
+              ) : null}
+
+              {unboundSessions.length > 0 ? (
+                <SessionGroup icon="server" label={t("sessions.hostGroup")} count={unboundSessions.length}>
+                  {unboundSessions.map((item) => renderSessionRow(item))}
+                </SessionGroup>
+              ) : null}
+            </>
+          )}
+        </RunningSessions>
       ) : null}
 
       {canDiscover ? (

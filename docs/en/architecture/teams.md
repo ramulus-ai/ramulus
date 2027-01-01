@@ -20,7 +20,7 @@ The Teams page is available in the Nightly Workbench. It defaults to the Ramulus
 | --- | --- |
 | None, the default | Connections are denied. Regular members cannot see the Host. Administrators can manage enrollment |
 | Read | View shared Workspaces, text files, team conversations and run progress |
-| Collaborate | All read actions, plus starting conversations, sending messages, editing and withdrawing one's own queued messages, and handling one's own runs and approvals |
+| Collaborate | All read actions, plus starting conversations, sending messages and attachments, saving existing text files when enabled, editing and withdrawing one's own queued messages, and handling one's own runs and approvals |
 
 Each Host joins one team at a time. Authorized members see the same set of Workspaces and team history, including conversations from before they joined. Personal space, unselected Workspaces, other Worktrees and private conversations stay private. A replaced folder requires local review and selection again.
 
