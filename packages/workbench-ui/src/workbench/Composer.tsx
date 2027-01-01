@@ -96,15 +96,9 @@ import { ActivitySlot } from "./ActivitySection.tsx";
 import { ExecChip } from "./AgentPicker.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
-import {
-  type AttachMenuAction,
-  type ComposerAttachMenuProps,
-  composerControlVisible,
-  openComposerAttachMenu,
-} from "./ComposerAttachMenu.tsx";
-import { StopButton, SubmitButton } from "./ComposerButtons.tsx";
+import { type AttachMenuAction, type ComposerAttachMenuProps, composerControlVisible } from "./ComposerAttachMenu.tsx";
 
-import { ComposerAddButton, ComposerSurface, useComposerSurface } from "./ComposerSurface.tsx";
+import { ComposerSurface, useComposerSurface } from "./ComposerSurface.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
 import { canExpandDraft, composerSendChord } from "./composer-keys.ts";
@@ -214,6 +208,7 @@ export interface SendRequest {
 }
 
 export interface ComposerProps {
+  onFind?: () => void;
   target: string;
   /** Optional pane ID when mounted inside a Stage pane (used for smart split jumps). */
   paneId?: string;
@@ -2498,6 +2493,76 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       ? t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })
       : (p.startLabel ?? t("composer.send"));
 
+  const attachments = useAttachmentMenu({
+    workspaceId: p.workspaceId,
+    gates,
+    studio:
+      liveOrigin && (!api.host.directory || source?.local)
+        ? () =>
+            void openVideoStudio(
+              api,
+              p.workspaceId,
+              p.agentId,
+              () => mountedRef.current && liveOriginRef.current === liveOrigin,
+            )
+        : undefined,
+    liveEntry: liveOrigin
+      ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
+      : undefined,
+    materialCount: materials.length,
+    savedDraft: controls.empty && !materials.length ? p.savedDraft : undefined,
+    builtinSkills: hardBlocked || !submission.live ? undefined : p.builtinSkills,
+    touchSplit: isTouchOrMobile,
+    virtualKb: isVirtualKb,
+    pickCamera: (anchor) => void pickMedia("camera", cameraInputRef.current, anchor),
+    pickPhotos: (anchor) => void pickMedia("photos", imgInputRef.current, anchor),
+    pickImage: (anchor) =>
+      triggerPwaFilePicker(imgInputRef.current, {
+        anchor,
+        os: env.os,
+        runtime: env.runtime,
+        mode: "photos",
+        onFiles: ingestFiles,
+      }),
+    pickFile: (anchor) =>
+      triggerPwaFilePicker(fileInputRef.current, {
+        anchor,
+        os: env.os,
+        runtime: env.runtime,
+        mode: "file",
+        onFiles: ingestFiles,
+      }),
+    captureScreen: api.platform.desktop?.captureScreen ? (mode) => void snapScreen(mode) : undefined,
+    insertAt: () => {
+      dismissedTriggerRef.current = null;
+      editorRef.current?.triggerSymbol("@");
+    },
+    insertHash:
+      currentWsObj?.git && !currentWsObj.unavailable
+        ? () => {
+            dismissedTriggerRef.current = null;
+            editorRef.current?.triggerSymbol("#");
+          }
+        : undefined,
+    goal:
+      exec &&
+      !goalMode &&
+      !/^\s*\//.test(detail) &&
+      !hardBlocked &&
+      (exec.capabilities.goals || exec.capabilities.slashCommands)
+        ? {
+            exec,
+            workspaceId: p.workspaceId,
+            agentId: p.agentId,
+            select: (command) => enterGoal(command),
+          }
+        : undefined,
+    insertSlash: () => {
+      dismissedTriggerRef.current = null;
+      editorRef.current?.triggerSymbol("/");
+    },
+  });
+
   return (
     <ComposerSurface
       surface={surface}
@@ -3146,84 +3211,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       }
       canExpand={controls.canExpand}
       toolbar={(() => {
-        const attachNode = (
-          <AttachChip
-            workspaceId={p.workspaceId}
-            gates={gates}
-            studio={
-              liveOrigin && (!api.host.directory || source?.local)
-                ? () =>
-                    void openVideoStudio(
-                      api,
-                      p.workspaceId,
-                      p.agentId,
-                      () => mountedRef.current && liveOriginRef.current === liveOrigin,
-                    )
-                : undefined
-            }
-            liveEntry={
-              liveOrigin
-                ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
-                : undefined
-            }
-            materialCount={materials.length}
-            savedDraft={controls.empty && !materials.length ? p.savedDraft : undefined}
-            builtinSkills={hardBlocked || !submission.live ? undefined : p.builtinSkills}
-            touchSplit={isTouchOrMobile}
-            virtualKb={isVirtualKb}
-            pickCamera={(anchor) => void pickMedia("camera", cameraInputRef.current, anchor)}
-            pickPhotos={(anchor) => void pickMedia("photos", imgInputRef.current, anchor)}
-            pickImage={(anchor) =>
-              triggerPwaFilePicker(imgInputRef.current, {
-                anchor,
-                os: env.os,
-                runtime: env.runtime,
-                mode: "photos",
-                onFiles: ingestFiles,
-              })
-            }
-            pickFile={(anchor) =>
-              triggerPwaFilePicker(fileInputRef.current, {
-                anchor,
-                os: env.os,
-                runtime: env.runtime,
-                mode: "file",
-                onFiles: ingestFiles,
-              })
-            }
-            captureScreen={api.platform.desktop?.captureScreen ? (mode) => void snapScreen(mode) : undefined}
-            insertAt={() => {
-              dismissedTriggerRef.current = null;
-              editorRef.current?.triggerSymbol("@");
-            }}
-            insertHash={
-              currentWsObj?.git && !currentWsObj.unavailable
-                ? () => {
-                    dismissedTriggerRef.current = null;
-                    editorRef.current?.triggerSymbol("#");
-                  }
-                : undefined
-            }
-            goal={
-              exec &&
-              !goalMode &&
-              !/^\s*\//.test(detail) &&
-              !hardBlocked &&
-              (exec.capabilities.goals || exec.capabilities.slashCommands)
-                ? {
-                    exec,
-                    workspaceId: p.workspaceId,
-                    agentId: p.agentId,
-                    select: (command) => enterGoal(command),
-                  }
-                : undefined
-            }
-            insertSlash={() => {
-              dismissedTriggerRef.current = null;
-              editorRef.current?.triggerSymbol("/");
-            }}
-          />
-        );
         const goalModeNode = goalMode ? (
           <button
             type="button"
@@ -3402,40 +3389,39 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             {...(p.onCompact ? { onCompact: p.onCompact } : {})}
           />
         );
-        const stopButton = p.running ? (
-          <StopButton
-            stopping={stopping}
-            disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
-            data-tip={
-              stopping
+        const stop = p.running
+          ? {
+              stopping,
+              disabled: !gates.stop.enabled || !p.onStop || !submission.live,
+              tip: stopping
                 ? t("composer.stopping")
                 : preparing
                   ? t("composer.preparing")
                   : gates.stop.enabled
                     ? t("composer.stop")
-                    : t(gates.stop.reason ?? "composer.stop.unsupported")
+                    : t(gates.stop.reason ?? "composer.stop.unsupported"),
+              run: () => {
+                if (stopping || !p.onStop) return;
+                setStopping(true);
+                void Promise.resolve(p.onStop()).then(
+                  (ok) => {
+                    if (ok === false && mountedRef.current) setStopping(false);
+                  },
+                  () => {
+                    if (mountedRef.current) setStopping(false);
+                  },
+                );
+              },
             }
-            aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-            onClick={() => {
-              if (stopping || !p.onStop) return;
-              triggerHaptic(api.platform, api.ui, "light");
-              setStopping(true);
-              void Promise.resolve(p.onStop()).then(
-                (ok) => {
-                  if (ok === false && mountedRef.current) setStopping(false);
-                },
-                () => {
-                  if (mountedRef.current) setStopping(false);
-                },
-              );
-            }}
-          />
-        ) : null;
+          : undefined;
         const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
         return {
-          before: <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />,
+          before: (stopButton: ReactNode) => (
+            <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+          ),
           hidden: voiceDictation.phase !== "idle",
-          leading: attachNode,
+          attachments,
+          onFind: p.onFind,
           controls: (
             <>
               {mentionNode}
@@ -3463,64 +3449,48 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           ),
           context: isMobile ? null : contextRingNode,
 
-          children: (
-            <>
-              {voiceNode}
-              {showPreparing ? (
-                <button
-                  type="button"
-                  className="send queue-send is-preparing"
-                  aria-disabled={!storageIssue}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => (storageIssue ? api.openSettings("host") : void send())}
-                >
-                  <span>{t(storageIssue ? "host.spaceHelp" : "composer.preparing")}</span>
-                </button>
-              ) : p.running ? (
-                <>
-                  {armedCommand && canRunArmed ? (
-                    <button
-                      type="button"
-                      className="send queue-send"
-                      disabled={!canSend}
-                      aria-label={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
-                      data-tip={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
-                      data-kbd={isVirtualKb ? undefined : primaryKbd}
-                      onClick={() => void send()}
-                    >
-                      <Icon name="play" cls="xs" />
-                      <span>{t("composer.slash.run")}</span>
-                    </button>
-                  ) : hasSendablePayload ? (
-                    <SubmitButton
-                      mode={how}
-                      sending={!!sending}
-                      disabled={!canSend}
-                      shortcut={isVirtualKb ? undefined : primaryKbd}
-                      onSend={() => void send()}
-                      alternate={
-                        altHow
-                          ? { mode: altHow, shortcut: isVirtualKb ? undefined : altKbd, run: () => void send(altHow) }
-                          : undefined
-                      }
-                    />
-                  ) : null}
-                  {stopButton}
-                </>
-              ) : (
-                <SubmitButton
-                  sending={!!sending && !preparation}
-                  progress={preparation && showPreparation ? <Icon name={preparation.icon} /> : null}
-                  startLabel={p.newDraft ? (p.startLabel ?? t("composer.start")) : undefined}
-                  disabled={!canSend}
-                  busy={!!preparation}
-                  label={preparation?.label ?? sendLabel}
-                  shortcut={isVirtualKb ? undefined : primaryKbd}
-                  onSend={() => void send()}
-                />
-              )}
-            </>
-          ),
+          extra: voiceNode,
+          stop,
+          pending: showPreparing ? (
+            <button
+              type="button"
+              className="send queue-send is-preparing"
+              aria-disabled={!storageIssue}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => (storageIssue ? api.openSettings("host") : void send())}
+            >
+              <span>{t(storageIssue ? "host.spaceHelp" : "composer.preparing")}</span>
+            </button>
+          ) : null,
+          commandButton:
+            p.running && armedCommand && canRunArmed ? (
+              <button
+                type="button"
+                className="send queue-send"
+                disabled={!canSend}
+                aria-label={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
+                data-tip={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
+                data-kbd={isVirtualKb ? undefined : primaryKbd}
+                onClick={() => void send()}
+              >
+                <Icon name="play" cls="xs" />
+                <span>{t("composer.slash.run")}</span>
+              </button>
+            ) : null,
+          submit: {
+            disabled: !canSend,
+            sending: !!sending && (p.running || !preparation),
+            hasPayload: hasSendablePayload,
+            mode: p.running ? how : undefined,
+            alternate:
+              p.running && altHow
+                ? { mode: altHow, shortcut: isVirtualKb ? undefined : altKbd, run: () => void send(altHow) }
+                : undefined,
+            progress: preparation && showPreparation ? <Icon name={preparation.icon} /> : null,
+            startLabel: p.newDraft ? (p.startLabel ?? t("composer.start")) : undefined,
+            busy: !!preparation,
+            label: p.running ? undefined : (preparation?.label ?? sendLabel),
+          },
         };
       })()}
     >
@@ -3604,7 +3574,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
 });
 
-function AttachChip(p: {
+function useAttachmentMenu(p: {
   workspaceId: string;
   studio?: (() => void) | undefined;
   liveEntry?:
@@ -3639,7 +3609,7 @@ function AttachChip(p: {
     ? false
     : t(p.gates.fileAttachment.reason ?? "composer.attach.fileUnsupported");
 
-  const openMenu = (anchor: HTMLElement) => {
+  const items = (anchor: HTMLElement): Omit<ComposerAttachMenuProps, "close"> => {
     const files: AttachMenuAction[] = p.touchSplit
       ? [
           {
@@ -3810,15 +3780,9 @@ function AttachChip(p: {
         },
       });
     }
-    openComposerAttachMenu(api.overlays, anchor, {
-      attachments: [...files, ...capture],
-      insert,
-      goal: p.goal,
-      tools,
-    });
+    return { attachments: [...files, ...capture], insert, goal: p.goal, tools };
   };
-
-  return <ComposerAddButton tip={t("composer.attach.tip")} openMenu={openMenu} materialCount={p.materialCount} />;
+  return { items, materialCount: p.materialCount };
 }
 
 const CONTEXT_BUNDLE_PRESETS: readonly ContextCarryPreset[] = ["compact", "standard", "full"];

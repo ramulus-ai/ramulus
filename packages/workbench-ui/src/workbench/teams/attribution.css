@@ -46,13 +46,6 @@
   gap: var(--space-2);
   flex-wrap: wrap;
 }
-.team-conv .team-audience {
-  min-width: 0;
-  color: var(--secondary);
-}
-.team-conv .cbar .r {
-  flex-shrink: 0;
-}
 /* An already queued turn can mount in a background tab with motion paused at frame zero. */
 .team-conv .send.queue-send {
   animation: none;

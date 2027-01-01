@@ -34,7 +34,7 @@ import {
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { FileIcon, Icon } from "../icons.tsx";
+import { Icon } from "../icons.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import type { SaveClientFileMode } from "../platform.ts";
@@ -90,13 +90,7 @@ import {
   formatSelectionCopyRef,
   resolveHandoffTargets,
 } from "./model/selection-handoff.ts";
-import {
-  FileNameCopyButton,
-  type PreviewSkeletonKind,
-  PreviewSplit,
-  PreviewStatus,
-  useCopyFeedback,
-} from "./preview/Controls.tsx";
+import { FilePreviewHeader, type PreviewSkeletonKind, PreviewSplit, PreviewStatus } from "./preview/Controls.tsx";
 import { PreviewHeaderProvider, usePreviewHeaderHost } from "./preview/header-slot.tsx";
 import { formatParsedJson, type JsonValidation, validateJson } from "./preview/json-model.ts";
 import {
@@ -887,18 +881,16 @@ export function FileView({
   const localFilePath = original.localPath;
   const reveal = localFilePath && api.platform.revealPath ? () => api.platform.revealPath?.(localFilePath) : undefined;
   const tabKey = fileKey(ws, path);
-  const nameCopy = useCopyFeedback(tabKey);
   const reloadFeedback = useReloadFeedback(tabKey, {
     onDone: () => api.overlays.toast(t("file.reloadedToast", { name }), { kind: "ok", ms: 1800 }),
   });
 
   const copyText = useCallback(
-    (text: string, okMessage: string, onCopied?: () => void) => {
+    (text: string, okMessage: string) => {
       void writeClipboardText(text).then((ok) => {
         if (!mountedRef.current) return;
         if (ok) {
           triggerHaptic(api.platform, api.ui, "light");
-          onCopied?.();
           api.overlays.toast(okMessage, { kind: "ok" });
         } else {
           api.overlays.toast(t("common.copyFailed"), { kind: "err" });
@@ -1579,52 +1571,48 @@ export function FileView({
       {/* biome-ignore lint/a11y/noStaticElementInteractions: handles scoped ⌘S save inside active file pane */}
       <div ref={rootRef} className="file-preview" onKeyDown={handleKeyDown}>
         {resource.refreshing || reloading ? <div className="swr-bar" aria-hidden="true" /> : null}
-        <div className={`fv-head${embedded ? " is-embedded" : ""}`}>
-          {session?.snapshot && <span className="fv-wt-pill">{t("window.snapshot")}</span>}
-          {embedded?.headerLeading ? <div className="fv-embedded-lead">{embedded.headerLeading}</div> : null}
-          {!embedded?.hidePath ? (
+        <FilePreviewHeader
+          header={headerHost}
+          name={name}
+          dir={hostFs ? `${rootPath}${dir}` : dir}
+          title={pathTitle}
+          resetKey={tabKey}
+          embedded={!!embedded}
+          hidePath={embedded?.hidePath}
+          leading={
             <>
-              <span className="fv-icon" aria-hidden="true">
-                <FileIcon name={name} />
-              </span>
-              {showWorkspaceBadge ? (
-                siblings.length > 0 || isCrossWorkspace ? (
-                  <button
-                    type="button"
-                    className={`fv-wt-pill${isCrossWorkspace ? " is-cross" : ""}`}
-                    aria-haspopup="menu"
-                    data-tip={
-                      siblings.length > 0
-                        ? `${wsName} (${wsBadgeLabel}) · ${t("wt.familyCount", { n: wtFamily.length })}`
-                        : t("file.crossWorkspace", { ws: wsName })
-                    }
-                    onClick={(e) => openWorktreeContextMenu(e.currentTarget)}
-                  >
-                    <Icon name={workspace?.git || workspace?.branch ? "branch" : "folder"} cls="xs" />
-                    <span className="fv-wt-lbl">{wsBadgeLabel}</span>
-                    {wtFamily.length > 1 ? <span className="fv-wt-n num">{wtFamily.length}</span> : null}
-                    <Icon name="down" cls="xs" />
-                  </button>
-                ) : (
-                  <span className="fv-wt-pill" title={wsName}>
-                    <Icon name="branch" cls="xs" />
-                    <span className="fv-wt-lbl">{wsBadgeLabel}</span>
-                  </span>
-                )
-              ) : null}
-              <span className="fv-path" title={pathTitle}>
-                {hostFs || dir ? <span className="fv-dir">{hostFs ? `${rootPath}${dir}` : dir}</span> : null}
-                <FileNameCopyButton
-                  name={name}
-                  resetKey={tabKey}
-                  copied={nameCopy.copied}
-                  onClick={() => copyText(name, t("file.nameCopied"), nameCopy.markCopied)}
-                />
-              </span>
+              {session?.snapshot && <span className="fv-wt-pill">{t("window.snapshot")}</span>}
+              {embedded?.headerLeading ? <div className="fv-embedded-lead">{embedded.headerLeading}</div> : null}
             </>
-          ) : null}
-
-          <div className="fv-slot" ref={headerHost.slotRef} />
+          }
+          badge={
+            showWorkspaceBadge ? (
+              siblings.length > 0 || isCrossWorkspace ? (
+                <button
+                  type="button"
+                  className={`fv-wt-pill${isCrossWorkspace ? " is-cross" : ""}`}
+                  aria-haspopup="menu"
+                  data-tip={
+                    siblings.length > 0
+                      ? `${wsName} (${wsBadgeLabel}) · ${t("wt.familyCount", { n: wtFamily.length })}`
+                      : t("file.crossWorkspace", { ws: wsName })
+                  }
+                  onClick={(e) => openWorktreeContextMenu(e.currentTarget)}
+                >
+                  <Icon name={workspace?.git || workspace?.branch ? "branch" : "folder"} cls="xs" />
+                  <span className="fv-wt-lbl">{wsBadgeLabel}</span>
+                  {wtFamily.length > 1 ? <span className="fv-wt-n num">{wtFamily.length}</span> : null}
+                  <Icon name="down" cls="xs" />
+                </button>
+              ) : (
+                <span className="fv-wt-pill" title={wsName}>
+                  <Icon name="branch" cls="xs" />
+                  <span className="fv-wt-lbl">{wsBadgeLabel}</span>
+                </span>
+              )
+            ) : null
+          }
+        >
           {markup && read?.kind === "text" && activeText !== null ? (
             <OpenHtmlButton
               key={`open-html:${targetKey}`}
@@ -1738,7 +1726,7 @@ export function FileView({
           >
             <Icon name="more" cls="sm" />
           </button>
-        </div>
+        </FilePreviewHeader>
 
         {disconnected ? (
           <div className="preview-notice" role="status">

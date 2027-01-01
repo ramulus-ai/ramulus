@@ -11,8 +11,9 @@ import { ShellContext } from "../../shell/context.ts";
 import { primaryModifier } from "../../shell/navigation.test-support.ts";
 import { swipeStart } from "../../shell/swipe.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
+import { workbenchDest } from "../index.tsx";
+import { WorkbenchRight } from "../Right.tsx";
 import { type Draft, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
-import { TeamInspector } from "./TeamFiles.tsx";
 import { TeamTab } from "./TeamTab.tsx";
 
 function writeDraft(editor: HTMLElement, text: string) {
@@ -131,7 +132,7 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
       <ShellContext.Provider value={api}>
         <UiContext.Provider value={api.ui}>
           <TeamTab key={key} tabKey={key} />
-          {files && <TeamInspector activeKey={key} />}
+          {files && <WorkbenchRight activeKey={key} seat="dock" tab="files" />}
         </UiContext.Provider>
       </ShellContext.Provider>
     </I18nProvider>
@@ -402,6 +403,75 @@ it("keeps queue actions under the initiator's message and out of other members' 
   );
 });
 
+it("keeps the same inspector and files tab when the grant limits the available panels", () => {
+  const dest = workbenchDest();
+  const scoped = dest.rightForTab?.(active);
+  expect(scoped?.Render).toBe(dest.right?.Render);
+  expect(scoped?.tabs).toEqual([dest.right?.tabs.find((tab) => tab.id === "files")]);
+  expect(scoped?.useCount).toBeUndefined();
+});
+
+it("shares the editor menu and send shortcut without offering personal tools", () => {
+  const { api, connection } = renderWorkspace("one", "collaborate");
+  const popover = vi.fn();
+  api.overlays.popover = popover;
+  fireEvent.click(document.querySelector<HTMLButtonElement>(".cbar [data-composer-add]")!);
+  const menu = popover.mock.calls[0]?.[1](() => {});
+  expect(menu.props.attachments).toEqual([]);
+  expect(menu.props.insert.map((item: { id: string }) => item.id)).toEqual(["expand", "code", "find", "audience"]);
+  expect(menu.props.tools).toBeUndefined();
+  const editor = screen.getByRole("textbox");
+  writeDraft(editor, "Next");
+  const queue = screen.getByRole("button", { name: "Queue" });
+  expect(queue.getAttribute("data-kbd")).toBe("↵");
+  expect(queue.closest(".composer")).toBe(editor.closest(".composer"));
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("cancels stale listings and keeps expanded paths out of personal workspace state", async () => {
+  const { session, connection, go, api } = renderWorkspace("one", "collaborate");
+  const files = vi.mocked(connection.files);
+  const before = api.ui.getState().open;
+  let finish: ((listing: Awaited<ReturnType<TeamConnection["files"]>>) => void) | undefined;
+  files
+    .mockResolvedValueOnce({ text: null, entries: [{ name: "private-dir", directory: true }] })
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+  go(active, true);
+  fireEvent.click(await screen.findByRole("treeitem", { name: "private-dir" }));
+  await waitFor(() => expect(files).toHaveBeenCalledTimes(2));
+  const signal = files.mock.calls[1]?.[2];
+  expect(api.ui.getState().open).toBe(before);
+  expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
+  const directory = teamDirectoryFor(api);
+  // The directory publishes a new snapshot and drops grant-local state.
+  act(() => {
+    directory.store.setState(
+      (rows) =>
+        rows.map((row) => ({
+          ...row,
+          session: {
+            connection,
+            view: { ...session.view, sharingRevision: session.view.sharingRevision + 1 },
+            paths: new Map<string, string>(),
+            drafts: createStore<Record<string, Draft>>(() => ({})),
+          },
+        })),
+      true,
+    );
+  });
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  expect(signal?.aborted).toBe(true);
+  await act(async () => finish?.({ text: null, entries: [{ name: "stale", directory: false }] }));
+  expect(screen.queryByText("private-dir")).toBeNull();
+  expect(screen.queryByText("stale")).toBeNull();
+  expect(api.ui.getState().open).toBe(before);
+});
+
 it("retries a failed directory listing and shows an empty directory without write actions", async () => {
   const { connection, go } = renderWorkspace("one", "read");
   const files = vi.mocked(connection.files);
@@ -460,7 +530,11 @@ it("filters only visible team entries and retains the expanded tree through refr
   go(active, true);
   const filter = screen.getByRole("textbox", { name: "Filter visible files" });
   await screen.findByRole("treeitem", { name: "docs" });
-  expect(document.querySelector(".rctx")).toBeNull();
+  const card = document.querySelector(".rb-wb .rctx");
+  expect(card?.querySelector(".rctx-top b")?.textContent).toBe("Workspace");
+  expect(card?.querySelector(".rctx-path-text")?.textContent).toBe("Team / Studio");
+  expect(card?.querySelector("button")).toBeNull();
+  expect(filter.closest(".rb-pane-stack .rb-pane")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
   fireEvent.change(filter, { target: { value: "guide" } });
   expect(screen.getByText("No matching files")).toBeTruthy();

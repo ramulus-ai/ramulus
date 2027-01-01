@@ -15,9 +15,10 @@ import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { resolveShortcutEvent, type ShortcutId } from "../state/shortcuts.ts";
 import { useOptionalUi, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
-import { type AttachMenuAction, openComposerAttachMenu } from "./ComposerAttachMenu.tsx";
+import { type AttachMenuAction, type ComposerAttachMenuProps, openComposerAttachMenu } from "./ComposerAttachMenu.tsx";
+import { StopButton, SubmitButton } from "./ComposerButtons.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
-import { handleComposerSendKey } from "./composer-keys.ts";
+import { composerSendChord, handleComposerSendKey } from "./composer-keys.ts";
 import { type ComposerEditorHandle, type ComposerEditorProps, LazyComposerEditor } from "./LazyComposerEditor.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 
@@ -153,9 +154,28 @@ export function ComposerSurface({
     beforeInput?: ReactNode;
     afterInput?: ReactNode;
     input: InputOptions;
-    toolbar: Omit<ComponentPropsWithoutRef<typeof ComposerToolbar>, "mobile"> & {
-      before?: ReactNode;
-      insert?: AttachMenuAction[];
+    toolbar: Omit<ComponentPropsWithoutRef<typeof ComposerToolbar>, "mobile" | "children" | "controls" | "leading"> & {
+      controls?: ReactNode;
+      action?: AttachMenuAction;
+      before?: (stop: ReactNode) => ReactNode;
+      extra?: ReactNode;
+      pending?: ReactNode;
+      commandButton?: ReactNode;
+      submit: Omit<ComponentPropsWithoutRef<typeof SubmitButton>, "shortcut" | "onSend"> & { hasPayload?: boolean };
+      stop?:
+        | {
+            stopping: boolean;
+            disabled: boolean;
+            label?: string;
+            tip?: string;
+            run: () => void;
+          }
+        | undefined;
+      onFind?: (() => void) | undefined;
+      attachments?: {
+        materialCount: number;
+        items: (anchor: HTMLElement) => Omit<ComposerAttachMenuProps, "close">;
+      };
     };
     canExpand: boolean;
     surface: Surface;
@@ -176,7 +196,22 @@ export function ComposerSurface({
   const api = useShell();
   const t = useT();
   const mobile = useFormTier() === "mobile";
-  const { before, insert, ...bar } = toolbar;
+  const { before, onFind, attachments, action, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
+  const stopLabel = t(stop?.stopping ? "composer.stopping" : "composer.stop");
+  const stopButton = stop ? (
+    <StopButton
+      stopping={stop.stopping}
+      disabled={stop.disabled || stop.stopping}
+      aria-label={stop.label ?? stopLabel}
+      data-tip={stop.tip ?? stopLabel}
+      onClick={() => {
+        triggerHaptic(api.platform, api.ui, "light");
+        stop.run();
+      }}
+    />
+  ) : null;
+  const { hasPayload = hasText, ...sendButton } = submit;
+  const queue = hasPayload ? submit.mode : undefined;
   const expand = <ComposerExpandButton surface={surface} available={canExpand} />;
   const { box, compact, expanded, editorExpanded, editorRef, compactExpandStateRef, foldedCaretLock } = surface;
   const visuallyCompact = compact && foldable && !hasReference && !banner && !materials;
@@ -244,42 +279,57 @@ export function ComposerSurface({
           <DraftEditor {...input} target={target} surface={surface} />
         )}
         {afterInput}
-        {before}
+        {before?.(stopButton)}
         <ComposerToolbar
           {...bar}
           mobile={mobile}
           leading={
-            bar.leading ?? (
-              <ComposerAddButton
-                tip={t("composer.attach.label")}
-                openMenu={(anchor) =>
-                  openComposerAttachMenu(api.overlays, anchor, {
-                    attachments: [],
-                    insert: [
-                      {
-                        id: "expand",
-                        label: t(editorExpanded ? "composer.collapse" : "composer.expand"),
-                        icon: editorExpanded ? "down" : "up",
-                        run: surface.toggleEditorExpanded,
-                        kbd: surface.isVirtualKb ? undefined : surface.expandKbd,
-                      },
-                      {
-                        id: "code",
-                        label: t("composer.fmtFence"),
-                        icon: "code",
-                        disabled: hardBlocked || input.previewMode,
-                        run: () => editorRef.current?.format("fence"),
-                      },
-                      ...(insert ?? []),
-                    ],
-                  })
-                }
-              />
-            )
+            <ComposerAddButton
+              tip={t(attachments ? "composer.attach.tip" : "composer.attach.label")}
+              materialCount={attachments?.materialCount ?? 0}
+              openMenu={(anchor) => {
+                const menu = attachments?.items(anchor);
+                openComposerAttachMenu(api.overlays, anchor, {
+                  ...menu,
+                  attachments: menu?.attachments ?? [],
+                  insert: [
+                    ...(menu?.insert ?? []),
+                    {
+                      id: "expand",
+                      label: t(editorExpanded ? "composer.collapse" : "composer.expand"),
+                      icon: editorExpanded ? "down" : "up",
+                      run: surface.toggleEditorExpanded,
+                      kbd: surface.isVirtualKb ? undefined : surface.expandKbd,
+                    },
+                    {
+                      id: "code",
+                      label: t("composer.fmtFence"),
+                      icon: "code",
+                      disabled: hardBlocked || input.previewMode,
+                      run: () => editorRef.current?.format("fence"),
+                    },
+                    ...(onFind ? [{ id: "find", label: t("chat.find"), icon: "search" as const, run: onFind }] : []),
+                    ...(action ? [action] : []),
+                  ],
+                });
+              }}
+            />
           }
           controls={
             <>
               {bar.controls}
+              {action && (
+                <button
+                  type="button"
+                  className="chip"
+                  data-tip={action.detail}
+                  aria-label={action.detail ?? action.label}
+                  onClick={action.run}
+                >
+                  <Icon name={action.icon} cls="xs" />
+                  <span className="ell">{action.label}</span>
+                </button>
+              )}
               {expand}
             </>
           }
@@ -291,7 +341,23 @@ export function ComposerSurface({
               </>
             )
           }
-        />
+        >
+          {extra}
+          {pending ?? (
+            <>
+              {commandButton ??
+                ((queue || !stop) && (
+                  <SubmitButton
+                    {...sendButton}
+                    mode={queue}
+                    shortcut={surface.isVirtualKb ? undefined : composerSendChord(surface.sendKey)}
+                    onSend={() => input.onSend(false)}
+                  />
+                ))}
+              {stopButton}
+            </>
+          )}
+        </ComposerToolbar>
         {children}
       </div>
     </ComposerDock>
@@ -361,7 +427,7 @@ function ComposerToolbar({
   );
 }
 
-export function ComposerAddButton({
+function ComposerAddButton({
   tip,
   openMenu,
   materialCount = 0,

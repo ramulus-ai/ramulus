@@ -2,17 +2,18 @@
 // virtualized search, create/rename/duplicate/delete/context-menu + dirty & Git badges),
 // 变更 and Agent 结构.
 
-import { entityCopyItems, fileCopyItems } from "../model/entity-copy.ts";
+import { entityCopyItems, fileCopyItems, pathCopyItem } from "../model/entity-copy.ts";
 import { fileRevealItems } from "../model/file-reveal.ts";
 import "./inspector-body.css";
 import "./new-agent-orchestration.css";
-import { isTransientHostReadError } from "@ramulus/client";
+import { type HostStore, isTransientHostReadError } from "@ramulus/client";
 import {
   type Agent,
   type AgentContextView,
   type Assignment,
   type FileEntry,
   formatNativeSessionUri,
+  type Workspace,
 } from "@ramulus/core";
 import {
   type CSSProperties,
@@ -51,7 +52,7 @@ import { panes } from "../state/layout.ts";
 import { type DestId, type UiState, useUi } from "../state/ui-store.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
+import { EntityAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { KeepAlivePanels, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
@@ -100,16 +101,18 @@ import { PERM_ICON } from "./PermPicker.tsx";
 import { fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
+import { teamFiles } from "./teams/files.ts";
+import { teamTab, teamTarget, useTeamSource } from "./teams/sessions.ts";
 
 const MAX_PENDING_FILE_PATHS = 256;
 const REVEAL_REVALIDATE_DELAY_MS = 180;
 
-function useOpenPrefix(prefix: string): Record<string, boolean> {
+function useOpenPrefix(prefix: string | null): Record<string, boolean> {
   const selector = useMemo(() => {
     let prevSource: Record<string, boolean> | undefined;
     let prevFiltered: Record<string, boolean> = {};
     return (s: UiState): Record<string, boolean> => {
-      if (s.open === prevSource) return prevFiltered;
+      if (prefix === null || s.open === prevSource) return prevFiltered;
       prevSource = s.open;
       const next: Record<string, boolean> = {};
       let count = 0;
@@ -136,17 +139,51 @@ export { useWorkbenchInspectorWorkspace };
 
 const WORKBENCH_RIGHT_TAB_ORDER = ["files", "changes", "sessions", "tree"] as const;
 
-export const WorkbenchRight = memo(function WorkbenchRight({
-  tab,
-  activeKey,
-  seat,
-  visible = true,
-}: {
+type InspectorProps = {
   tab: string;
   activeKey: string | null;
   seat: Seats["right"];
   visible?: boolean;
-}) {
+};
+
+export const WorkbenchRight = memo(function WorkbenchRight(props: InspectorProps) {
+  const { activeKey, seat, visible = true } = props;
+  const source = useTeamSource(activeKey);
+  const { id, workspace } = teamTarget(activeKey);
+  const session = source?.session;
+  const { paths, connection } = session ?? {};
+  const access = useMemo(
+    () => (connection && paths ? teamFiles(id, workspace, connection, paths) : undefined),
+    [id, workspace, connection, paths],
+  );
+  const t = useT();
+  if (!activeKey?.startsWith("team:")) return <WorkspaceControls {...props} />;
+  const space = session?.view.workspaces.find((ws) => ws.id === workspace);
+  if (!source || !session || !space || !access)
+    return <div className="empty-note">{t(source?.connecting ? "team.loading" : "team.disconnected")}</div>;
+  const { authorityId, level, sharingRevision } = session.view;
+  const scope = teamTab(id, workspace);
+  return (
+    <InspectorPanels
+      key={JSON.stringify([scope, authorityId, sharingRevision, level])}
+      tab="files"
+      visible={visible}
+      name={space.name}
+      description={`${source.team} / ${source.host.name}`}
+      files={{
+        wsId: scope,
+        access,
+        live: !source.offline,
+        activeFilePath: session.paths.get(activeKey) ?? null,
+        overlay: seat !== "dock",
+      }}
+    />
+  );
+});
+
+// Personal controls subscribe to workspace changes and worktree telemetry.
+// Never initialize these subscriptions for a restricted directory.
+function WorkspaceControls({ tab, activeKey, seat, visible = true }: InspectorProps) {
   const api = useShell();
   const store = useHostStore();
   const t = useT();
@@ -191,8 +228,6 @@ export const WorkbenchRight = memo(function WorkbenchRight({
   const wsSource = useWorkspaceHostSource(ws?.id ?? null);
   const changesBranch = useHostTree((s) => (workspaceId ? s.changesByWorkspace[workspaceId]?.data?.branch : undefined));
   const showWorkspaceCard = tab === "files" || tab === "changes";
-  const panelRef = useRef<HTMLDivElement>(null);
-  useSelectionReveal(panelRef, visible && showWorkspaceCard ? workspaceId : null);
   const [wtPrimedRepoKey, setWtPrimedRepoKey] = useState<string | null>(null);
   const wsRepoKey = ws?.git?.repoKey ?? null;
   const wtTelemetry = useWorktreeFamilyTelemetry(
@@ -456,85 +491,60 @@ export const WorkbenchRight = memo(function WorkbenchRight({
   const activeDiffKey = activeKey && activeType === "diff" && wsAndRest(activeKey).ws === ws.id ? activeKey : null;
   const activeAgentId = activeKey && activeType === "agent" ? keyArg(activeKey) : contextAgentId;
 
-  const activeRightTab = (
-    WORKBENCH_RIGHT_TAB_ORDER.includes(tab as (typeof WORKBENCH_RIGHT_TAB_ORDER)[number]) ? tab : "files"
-  ) as (typeof WORKBENCH_RIGHT_TAB_ORDER)[number];
-
   return (
-    <div ref={panelRef} className="rb-wb">
-      <Collapsible open={showWorkspaceCard} className="rctx-collapse">
-        <div className="rctx">
-          <button
-            type="button"
-            className={`rctx-mark${ws.role === "home" ? " is-home" : wsRemote ? " is-remote" : ""}`}
-            data-tip={t("avatar.customize")}
-            aria-label={`${ws.name} · ${t("avatar.customize")}`}
-            onClick={() => {
-              void import("./IdentityPickerDialog.tsx").then((m) => m.openWorkspaceIdentityDialog(api, ws));
-            }}
-          >
-            <WorkspaceAvatar workspace={ws} size="lg" worktreeBadge />
-          </button>
-          <div className="rctx-id">
-            <div className="rctx-top">
-              <b title={ws.name}>{ws.name}</b>
-              {wsRemote && hasMultipleHosts ? <HostChip source={wsSource} fallbackName={ws.hostId} compact /> : null}
-              {ws.git?.repoSubpath ? <span className="tag mono">{ws.git.repoSubpath}</span> : null}
-              {hasGitTopology || (ws.worktree && !ws.primary) ? (
-                wtFamily.length > 1 ||
-                discoveredForRepo.length > 0 ||
-                wtTelemetry.unmanaged.length > 0 ||
-                (!ws.archived && !ws.unavailable) ||
-                (ws.worktree && !ws.primary) ? (
-                  <button
-                    type="button"
-                    className="ref rctx-wt-btn"
-                    aria-haspopup="menu"
-                    data-tip={wtFamily.length > 1 ? t("wt.familyCount", { n: wtFamily.length }) : t("wt.new")}
-                    onPointerEnter={() => {
-                      if (wsRepoKey) setWtPrimedRepoKey(wsRepoKey);
-                    }}
-                    onFocus={() => {
-                      if (wsRepoKey) setWtPrimedRepoKey(wsRepoKey);
-                    }}
-                    onClick={(e) => openWtMenu(e.currentTarget)}
-                  >
-                    <Icon name="branch" />
-                    <span>{branch ?? "HEAD"}</span>
-                    {wtFamily.length > 1 ? <span className="rctx-wt-n num">{wtFamily.length}</span> : null}
-                    <Icon name="down" cls="xs" />
-                  </button>
-                ) : (
-                  <span className="ref">
-                    <Icon name="branch" />
-                    <span>{branch ?? "HEAD"}</span>
-                  </span>
-                )
-              ) : null}
-            </div>
-            <button
-              type="button"
-              className="rctx-path"
-              title={ws.path}
-              data-tip={`${ws.path} · ${t("file.copyFullPath")}`}
-              aria-label={`${ws.path} · ${t("file.copyFullPath")}`}
-              onClick={() =>
-                void writeClipboardText(ws.path).then((ok) => {
-                  if (ok) {
-                    triggerHaptic(api.platform, api.ui, "light");
-                    api.overlays.toast(t("ws.pathCopied"), { kind: "ok" });
-                  } else {
-                    api.overlays.toast(t("common.copyFailed"), { kind: "err" });
-                  }
-                })
-              }
-            >
-              <span className="rctx-path-text">{compactPath}</span>
-            </button>
-          </div>
-        </div>
-
-        {isBrowsingSibling ? (
+    <InspectorPanels
+      tab={tab}
+      visible={visible}
+      name={ws.name}
+      description={compactPath}
+      workspace={{ ws, wsRemote, activeAgentId, activeDiffKey }}
+      files={{
+        wsId: ws.id,
+        wsPath: ws.path,
+        unavailable: ws.unavailable,
+        archived: ws.archived,
+        activeFilePath,
+        overlay: seat !== "dock",
+      }}
+      badges={
+        <>
+          {wsRemote && hasMultipleHosts ? <HostChip source={wsSource} fallbackName={ws.hostId} compact /> : null}
+          {ws.git?.repoSubpath ? <span className="tag mono">{ws.git.repoSubpath}</span> : null}
+          {hasGitTopology || (ws.worktree && !ws.primary) ? (
+            wtFamily.length > 1 ||
+            discoveredForRepo.length > 0 ||
+            wtTelemetry.unmanaged.length > 0 ||
+            (!ws.archived && !ws.unavailable) ||
+            (ws.worktree && !ws.primary) ? (
+              <button
+                type="button"
+                className="ref rctx-wt-btn"
+                aria-haspopup="menu"
+                data-tip={wtFamily.length > 1 ? t("wt.familyCount", { n: wtFamily.length }) : t("wt.new")}
+                onPointerEnter={() => {
+                  if (wsRepoKey) setWtPrimedRepoKey(wsRepoKey);
+                }}
+                onFocus={() => {
+                  if (wsRepoKey) setWtPrimedRepoKey(wsRepoKey);
+                }}
+                onClick={(e) => openWtMenu(e.currentTarget)}
+              >
+                <Icon name="branch" />
+                <span>{branch ?? "HEAD"}</span>
+                {wtFamily.length > 1 ? <span className="rctx-wt-n num">{wtFamily.length}</span> : null}
+                <Icon name="down" cls="xs" />
+              </button>
+            ) : (
+              <span className="ref">
+                <Icon name="branch" />
+                <span>{branch ?? "HEAD"}</span>
+              </span>
+            )
+          ) : null}
+        </>
+      }
+      banner={
+        isBrowsingSibling ? (
           <div className="rctx-wt-banner" role="status">
             <Icon name="branch" cls="xs" />
             <span className="ell">{t("wt.browsingSibling", { branch: ws.branch || ws.name })}</span>
@@ -542,9 +552,97 @@ export const WorkbenchRight = memo(function WorkbenchRight({
               {t("wt.followActiveTab")}
             </button>
           </div>
-        ) : null}
-      </Collapsible>
+        ) : null
+      }
+    />
+  );
+}
 
+function InspectorPanels({
+  tab,
+  visible,
+  name,
+  description,
+  workspace,
+  files,
+  badges,
+  banner,
+}: {
+  tab: string;
+  visible: boolean;
+  name: string;
+  description: string;
+  workspace?: { ws: Workspace; wsRemote: boolean; activeAgentId: string | null; activeDiffKey: string | null };
+  files: Omit<WorkspaceFilesProps, "visible"> | Omit<RestrictedFilesProps, "visible">;
+  badges?: ReactNode;
+  banner?: ReactNode;
+}) {
+  const api = useShell();
+  const t = useT();
+  const panelRef = useRef<HTMLDivElement>(null);
+  const showWorkspaceCard = tab === "files" || tab === "changes";
+  useSelectionReveal(panelRef, visible && showWorkspaceCard ? files.wsId : null);
+  const activeRightTab = WORKBENCH_RIGHT_TAB_ORDER.find((key) => key === tab) ?? "files";
+  const ws = workspace?.ws;
+  const avatar = ws ? (
+    <WorkspaceAvatar workspace={ws} size="lg" worktreeBadge />
+  ) : (
+    <EntityAvatar name={name} seed={files.wsId} size="lg" />
+  );
+  const subtitle = <span className="rctx-path-text">{description}</span>;
+  return (
+    <div ref={panelRef} className="rb-wb">
+      <Collapsible open={showWorkspaceCard} className="rctx-collapse">
+        <div className="rctx">
+          {ws ? (
+            <button
+              type="button"
+              className={`rctx-mark${ws.role === "home" ? " is-home" : workspace?.wsRemote ? " is-remote" : ""}`}
+              data-tip={t("avatar.customize")}
+              aria-label={`${ws.name} · ${t("avatar.customize")}`}
+              onClick={() => {
+                void import("./IdentityPickerDialog.tsx").then((m) => m.openWorkspaceIdentityDialog(api, ws));
+              }}
+            >
+              {avatar}
+            </button>
+          ) : (
+            <span className="rctx-mark">{avatar}</span>
+          )}
+          <div className="rctx-id">
+            <div className="rctx-top">
+              <b title={name}>{name}</b>
+              {badges}
+            </div>
+            {ws ? (
+              <button
+                type="button"
+                className="rctx-path"
+                title={ws.path}
+                data-tip={`${ws.path} · ${t("file.copyFullPath")}`}
+                aria-label={`${ws.path} · ${t("file.copyFullPath")}`}
+                onClick={() =>
+                  void writeClipboardText(ws.path).then((ok) => {
+                    if (ok) {
+                      triggerHaptic(api.platform, api.ui, "light");
+                      api.overlays.toast(t("ws.pathCopied"), { kind: "ok" });
+                    } else {
+                      api.overlays.toast(t("common.copyFailed"), { kind: "err" });
+                    }
+                  })
+                }
+              >
+                {subtitle}
+              </button>
+            ) : (
+              <span className="rctx-path" title={description}>
+                {subtitle}
+              </span>
+            )}
+          </div>
+        </div>
+        {banner}
+      </Collapsible>
       <KeepAlivePanels
         activeKey={activeRightTab}
         order={WORKBENCH_RIGHT_TAB_ORDER}
@@ -555,39 +653,37 @@ export const WorkbenchRight = memo(function WorkbenchRight({
         entries={[
           {
             key: "files",
-            render: (panelVisible) => (
-              <FilesPanel
-                wsId={ws.id}
-                wsPath={ws.path}
-                archived={ws.archived}
-                unavailable={ws.unavailable}
-                activeFilePath={activeFilePath}
-                overlay={seat !== "dock"}
-                visible={panelVisible}
-              />
-            ),
+            render: (panelVisible) => <FilesPanel {...files} visible={panelVisible} />,
           },
-          {
-            key: "changes",
-            render: (panelVisible) => (
-              <ChangesPanel workspace={ws} activeKey={activeDiffKey} overlay={seat !== "dock"} visible={panelVisible} />
-            ),
-          },
-          {
-            key: "sessions",
-            render: (panelVisible) => <SessionsPanel ws={ws} visible={panelVisible} />,
-          },
-          {
-            key: "tree",
-            render: (panelVisible) => <AgentStructure activeAgentId={activeAgentId} visible={panelVisible} />,
-          },
+          ...(workspace ? additionalPanels(workspace, files.overlay) : []),
         ]}
       />
     </div>
   );
-});
+}
 
-// Cache notifications and completed reads can deliver the same listing twice.
+function additionalPanels(
+  { ws, activeAgentId, activeDiffKey }: { ws: Workspace; activeAgentId: string | null; activeDiffKey: string | null },
+  overlay: boolean,
+) {
+  return [
+    {
+      key: "changes",
+      render: (panelVisible: boolean) => (
+        <ChangesPanel workspace={ws} activeKey={activeDiffKey} overlay={overlay} visible={panelVisible} />
+      ),
+    },
+    {
+      key: "sessions",
+      render: (panelVisible: boolean) => <SessionsPanel ws={ws} visible={panelVisible} />,
+    },
+    {
+      key: "tree",
+      render: (panelVisible: boolean) => <AgentStructure activeAgentId={activeAgentId} visible={panelVisible} />,
+    },
+  ] as const;
+}
+
 function isExpandedPath(path: string, open: Record<string, boolean>, prefix: string): boolean {
   for (let current = path; current; current = parentDirOf(current)) {
     if (!open[prefix + current]) return false;
@@ -604,37 +700,63 @@ function suggestCopyPath(path: string): string {
   return `${dir}${name}-copy`;
 }
 
-export const FilesPanel = memo(function FilesPanel({
-  wsId,
-  wsPath,
-  archived,
-  unavailable,
-  activeFilePath,
-  overlay,
-  visible,
-  openDest = "workbench",
-  onSendToChat,
-}: {
+type FilePanelBase = {
   wsId: string;
-  wsPath: string;
-  archived: boolean;
-  unavailable: string | null;
   activeFilePath: string | null;
   overlay: boolean;
   visible: boolean;
+};
+type WorkspaceFilesProps = FilePanelBase & {
+  wsPath: string;
+  archived: boolean;
+  unavailable: string | null;
   openDest?: DestId;
   onSendToChat?: ((entry: FileEntry) => void) | undefined;
-}) {
+};
+type RestrictedFilesProps = FilePanelBase & {
+  access: ReturnType<typeof teamFiles>;
+  live: boolean;
+};
+
+export const FilesPanel = memo(function FilesPanel(props: WorkspaceFilesProps | RestrictedFilesProps) {
+  return "access" in props ? <ReadOnlyFiles {...props} /> : <WorkspaceFiles {...props} />;
+});
+
+function ReadOnlyFiles(props: RestrictedFilesProps) {
   const api = useShell();
-  const host = useHostStore();
+  const { tree, openItems } = useDirectoryTree(props, props.access, props.live);
+  return (
+    <FileTreePanel {...tree} buildMenuItems={(entry) => [...openItems(entry), pathCopyItem(api, entry.path, false)]} />
+  );
+}
+
+// One directory lifecycle for both sources. A restricted listing has no host
+// cache, change subscription, persisted expansion state or workspace index.
+function useDirectoryTree(
+  { wsId, visible, activeFilePath, overlay }: FilePanelBase,
+  source: HostStore | RestrictedFilesProps["access"],
+  live: boolean,
+  unavailable: string | null = null,
+  openDest?: DestId,
+) {
+  const api = useShell();
   const t = useT();
+  const host = "client" in source ? source : undefined;
+  const access = "list" in source ? source : undefined;
+  const isPanelActive = visible && !unavailable && live;
+  const wasPanelActiveRef = useRef(isPanelActive);
   const dirPrefix = `f:${wsId}:`;
-  const open = useOpenPrefix(dirPrefix);
+  const savedOpen = useOpenPrefix(access ? null : dirPrefix);
+  const [localOpen, setLocalOpen] = useState<Record<string, boolean>>({});
+  const open = access ? localOpen : savedOpen;
+  const localRef = useRef(localOpen);
+  localRef.current = localOpen;
+  const getOpen = useCallback(() => (access ? localRef.current : api.ui.getState().open), [access, api.ui]);
   const seedCachedDirs = useCallback((): Record<string, DirState> => {
-    if (unavailable) return {};
+    if (unavailable || !host) return {};
     const initial: Record<string, DirState> = {};
     const paths = new Set<string>([""]);
-    const openState = api.ui.getState().open;
+    const openState = getOpen();
     for (const [k, v] of Object.entries(openState)) {
       if (!v || !k.startsWith(dirPrefix)) continue;
       const path = k.slice(dirPrefix.length);
@@ -645,7 +767,7 @@ export const FilesPanel = memo(function FilesPanel({
       if (cached) initial[dirPath] = { status: "ready", entries: cached.data };
     }
     return initial;
-  }, [api.ui, dirPrefix, host.resources, unavailable, wsId]);
+  }, [getOpen, dirPrefix, host, unavailable, wsId]);
   const [dirs, setDirs] = useState<Record<string, DirState>>(() => seedCachedDirs());
   const [recheckingHost, setRecheckingHost] = useState(false);
   const pendingRefresh = useRef({ all: false, paths: new Set<string>() });
@@ -656,7 +778,7 @@ export const FilesPanel = memo(function FilesPanel({
   const refreshAfterRead = useRef(new Set<string>());
   const subsRef = useRef<Map<string, () => void>>(new Map());
   const mountedRef = useRef(true);
-  const model = useFileTree(dirs, open, dirPrefix, true);
+  const model = useFileTree(dirs, open, dirPrefix, !!host);
   // Never commit rows (or a deferred search) from the previous checkout
   // under the incoming branch name. Keep the panel and filter input mounted.
   const sameScope = dirScope.host === host && dirScope.wsId === wsId;
@@ -670,28 +792,6 @@ export const FilesPanel = memo(function FilesPanel({
       setDirs(seedCachedDirs());
     }
   }
-  const { needle } = model;
-  const search = useWorkspaceFiles(wsId, visible && !!needle && !unavailable);
-  const dirtyPaths = useDirtyFilePaths(wsId);
-  const connection = useHostTree((s) => host.connectionForWorkspace?.(wsId) ?? s.connection);
-  const isPanelActive = visible && !unavailable && connection === "live";
-  const wasPanelActiveRef = useRef(isPanelActive);
-  const changedFiles = useHostTree((s) => s.changesByWorkspace[wsId]?.data?.files ?? null);
-  const hasWriteAccess = !unavailable && !archived && (host.canWriteWorkspace?.(wsId) ?? true);
-  const canWrite = hasWriteAccess && connection === "live";
-
-  const gitStatusByPath = useMemo(() => {
-    const map = new Map<string, GitFileStatus>();
-    for (const row of changedFiles ?? []) {
-      if (!map.has(row.path) || row.area === "unstaged") map.set(row.path, row.status);
-    }
-    return map;
-  }, [changedFiles]);
-
-  useEffect(() => {
-    if (visible) scheduleWorkbenchIdlePrewarm({ files: true });
-  }, [visible]);
-
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -701,7 +801,7 @@ export const FilesPanel = memo(function FilesPanel({
 
   const ensureDirSub = useCallback(
     (path: string) => {
-      if (!host.resources || subsRef.current.has(path)) return;
+      if (!host?.resources || subsRef.current.has(path)) return;
       const key = `dir:${wsId}:${path}`;
       const unsub = host.resources.subscribe(key, () => {
         if (!mountedRef.current) return;
@@ -712,7 +812,7 @@ export const FilesPanel = memo(function FilesPanel({
       });
       subsRef.current.set(path, unsub);
     },
-    [host.resources, wsId],
+    [host?.resources, wsId],
   );
 
   const load = useCallback(
@@ -722,7 +822,7 @@ export const FilesPanel = memo(function FilesPanel({
       const controller = new AbortController();
       controllersRef.current.set(path, controller);
       const key = `dir:${wsId}:${path}`;
-      const cached = host.resources?.peek<FileEntry[]>(key);
+      const cached = host?.resources?.peek<FileEntry[]>(key);
       ensureDirSub(path);
 
       // True SWR: never overwrite already-loaded directory entries with a loading placeholder.
@@ -740,9 +840,9 @@ export const FilesPanel = memo(function FilesPanel({
           await Promise.resolve();
           signal.throwIfAborted();
         }
-        return host.client.listFiles(wsId, path, signal);
+        return "list" in source ? source.list(path, signal) : source.client.listFiles(wsId, path, signal);
       };
-      const readPromise = host.resources
+      const readPromise = host?.resources
         ? host.resources.read(key, readDirectory, {
             tags: ["files", `files:${wsId}`],
             staleTimeMs: 10_000,
@@ -759,8 +859,8 @@ export const FilesPanel = memo(function FilesPanel({
         },
         (err: unknown) => {
           if (controller.signal.aborted || !mountedRef.current) return false;
-          const message = formatUserError(err, t);
-          const transient = !opts?.manual && isTransientHostReadError(err);
+          const message = access ? access.errorText(t, err) : formatUserError(err, t);
+          const transient = !access && !opts?.manual && isTransientHostReadError(err);
           setDirs((prev) => {
             const cur = prev[path];
             if (cur?.status === "ready") {
@@ -778,19 +878,19 @@ export const FilesPanel = memo(function FilesPanel({
         if (
           refreshAfterRead.current.has(path) &&
           wasPanelActiveRef.current &&
-          isExpandedPath(path, api.ui.getState().open, dirPrefix)
+          isExpandedPath(path, getOpen(), dirPrefix)
         ) {
           void load(path, { force: true });
         }
       });
     },
-    [api.ui, dirPrefix, ensureDirSub, host.client, host.resources, t, wsId],
+    [getOpen, dirPrefix, ensureDirSub, access, host, source, t, wsId],
   );
 
   const refreshLoadedDirs = useCallback(
     (changedPaths?: readonly string[], manual = false): Promise<boolean> => {
-      if (unavailable) return Promise.resolve(false);
-      const openState = api.ui.getState().open;
+      if (unavailable || (access && !isPanelActive)) return Promise.resolve(false);
+      const openState = getOpen();
       const reload = (dir: string) => {
         // A busy checkout can invalidate listings faster than they arrive. Let the
         // current response paint and fold all intervening writes into one more read.
@@ -846,9 +946,14 @@ export const FilesPanel = memo(function FilesPanel({
         const path = k.slice(dirPrefix.length);
         if (isExpandedPath(path, openState, dirPrefix)) toReload.add(path);
       }
+      if (access) {
+        // Reload collapsed folders on their next expansion. There is no
+        // invalidation stream for this source.
+        setDirs((prev) => Object.fromEntries(Object.entries(prev).filter(([path]) => toReload.has(path))));
+      }
       return Promise.all([...toReload].map(reload)).then((results) => results.every(Boolean));
     },
-    [api.ui, dirPrefix, load, unavailable],
+    [access, getOpen, isPanelActive, dirPrefix, load, unavailable],
   );
 
   const flushPendingRefresh = useCallback(() => {
@@ -888,7 +993,7 @@ export const FilesPanel = memo(function FilesPanel({
       // Launch the remembered invalidations first so general revalidation joins the active directory reads.
       flushPendingRefresh();
       const listings = dirsRef.current;
-      const expanded = api.ui.getState().open;
+      const expanded = getOpen();
       const paths = ["", ...Object.keys(listings).filter((path) => path && isExpandedPath(path, expanded, dirPrefix))];
       for (const path of paths) {
         if (controllersRef.current.has(path)) continue;
@@ -899,7 +1004,7 @@ export const FilesPanel = memo(function FilesPanel({
           (state?.status === "ready" && state.refreshError)
         ) {
           void load(path, { force: true });
-        } else if (state?.status !== "ready" || host.resources?.peek<FileEntry[]>(`dir:${wsId}:${path}`)?.stale) {
+        } else if (state?.status !== "ready" || host?.resources?.peek<FileEntry[]>(`dir:${wsId}:${path}`)?.stale) {
           void load(path);
         } else {
           ensureDirSub(path);
@@ -912,9 +1017,10 @@ export const FilesPanel = memo(function FilesPanel({
     }
     const timer = setTimeout(runRevalidate, REVEAL_REVALIDATE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [api.ui, dirPrefix, ensureDirSub, flushPendingRefresh, host.resources, isPanelActive, load, wsId]);
+  }, [getOpen, dirPrefix, ensureDirSub, flushPendingRefresh, host?.resources, isPanelActive, load, wsId]);
 
   useEffect(() => {
+    if (!host) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const pending = pendingRefresh.current;
     const schedule = (id: string, paths?: readonly string[], fileSizes?: Readonly<Record<string, number | null>>) => {
@@ -940,8 +1046,7 @@ export const FilesPanel = memo(function FilesPanel({
           }
         }
       }
-      if ((!pending.all && !pending.paths.size) || !visible || unavailable || connection !== "live" || timer !== null)
-        return;
+      if ((!pending.all && !pending.paths.size) || !isPanelActive || timer !== null) return;
       timer = setTimeout(() => {
         timer = null;
         flushPendingRefresh();
@@ -954,18 +1059,21 @@ export const FilesPanel = memo(function FilesPanel({
       unsub?.();
       unsubLocal();
     };
-  }, [connection, flushPendingRefresh, host, unavailable, visible, wsId]);
+  }, [flushPendingRefresh, host, isPanelActive, wsId]);
 
   const setFolderOpen = useCallback(
     (path: string, value: boolean) => {
-      api.ui.getState().set((s) => ({ open: { ...s.open, [dirPrefix + path]: value } }));
+      if (access) setLocalOpen((prev) => ({ ...prev, [dirPrefix + path]: value }));
+      else api.ui.getState().set((s) => ({ open: { ...s.open, [dirPrefix + path]: value } }));
       const state = dirsRef.current[path];
-      if (value && !controllersRef.current.has(path) && (!state || state.status === "error")) void load(path);
+      if (isPanelActive && value && !controllersRef.current.has(path) && (!state || state.status === "error"))
+        void load(path);
     },
-    [api.ui, dirPrefix, load],
+    [access, api.ui, dirPrefix, load, isPanelActive],
   );
 
   const collapseAll = useCallback(() => {
+    if (access) return setLocalOpen({});
     api.ui.getState().set((s) => {
       const next = { ...s.open };
       let changed = false;
@@ -977,13 +1085,20 @@ export const FilesPanel = memo(function FilesPanel({
       }
       return changed ? { open: next } : {};
     });
-  }, [api.ui, dirPrefix]);
+  }, [access, api.ui, dirPrefix]);
 
   useEffect(() => {
     const before = previousOpen.current;
     previousOpen.current = open;
     const revalidateStale = wasPanelActiveRef.current;
     wasPanelActiveRef.current = isPanelActive;
+    if (access) {
+      for (const [path, ctrl] of controllersRef.current) {
+        if (isPanelActive && isExpandedPath(path, open, dirPrefix)) continue;
+        ctrl.abort();
+        controllersRef.current.delete(path);
+      }
+    }
     if (!isPanelActive) return;
     // On reveal or reconnect, let the deferred reveal revalidation
     // above deduplicate pending invalidations and stale open directories in a single pass.
@@ -998,18 +1113,88 @@ export const FilesPanel = memo(function FilesPanel({
         void load(dirPath, { force: true });
       } else if (
         !listing ||
+        listing.status === "loading" ||
         (revalidateStale &&
           listing.status === "ready" &&
           !isExpandedPath(dirPath, before, dirPrefix) &&
-          host.resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`)?.stale)
+          host?.resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`)?.stale)
       ) {
         void load(dirPath);
       }
     }
-  }, [dirPrefix, host.resources, isPanelActive, load, open, wsId]);
+  }, [access, dirPrefix, host?.resources, isPanelActive, load, open, wsId]);
 
-  const tabKey = useCallback((path: string) => fileKey(wsId, path), [wsId]);
+  const fileTab = useCallback((path: string) => fileKey(wsId, path), [wsId]);
+  const tabKey = access?.tabKey ?? fileTab;
   const { openFileTab, openItems } = useFileNavigation(tabKey, overlay, openDest);
+  const retryDir = useCallback(
+    (path: string) => {
+      if (isPanelActive) void load(path, { force: true, manual: true });
+    },
+    [isPanelActive, load],
+  );
+  return {
+    tree: {
+      model,
+      scope: wsId,
+      activeFilePath,
+      visible,
+      connectionLive: live,
+      tabKey,
+      openFileTab,
+      setFolderOpen,
+      collapseAll,
+      refresh: () => refreshLoadedDirs(undefined, true),
+      retryDir,
+    },
+    openItems,
+    mountedRef,
+    recheckingHost,
+    setRecheckingHost,
+  };
+}
+
+function WorkspaceFiles({
+  wsId,
+  wsPath,
+  archived,
+  unavailable,
+  activeFilePath,
+  overlay,
+  visible,
+  openDest,
+  onSendToChat,
+}: WorkspaceFilesProps) {
+  const api = useShell();
+  const host = useHostStore();
+  const t = useT();
+  const connection = useHostTree((s) => host.connectionForWorkspace?.(wsId) ?? s.connection);
+  const { tree, openItems, mountedRef, recheckingHost, setRecheckingHost } = useDirectoryTree(
+    { wsId, activeFilePath, overlay, visible },
+    host,
+    connection === "live",
+    unavailable,
+    openDest,
+  );
+  const { openFileTab, setFolderOpen } = tree;
+  const search = useWorkspaceFiles(wsId, visible && !!tree.model.needle && !unavailable);
+  const dirtyPaths = useDirtyFilePaths(wsId);
+  const changedFiles = useHostTree((s) => s.changesByWorkspace[wsId]?.data?.files ?? null);
+  const hasWriteAccess = !unavailable && !archived && (host.canWriteWorkspace?.(wsId) ?? true);
+  const canWrite = hasWriteAccess && connection === "live";
+
+  const gitStatusByPath = useMemo(() => {
+    const map = new Map<string, GitFileStatus>();
+    for (const row of changedFiles ?? []) {
+      if (!map.has(row.path) || row.area === "unstaged") map.set(row.path, row.status);
+    }
+    return map;
+  }, [changedFiles]);
+
+  useEffect(() => {
+    if (visible) scheduleWorkbenchIdlePrewarm({ files: true });
+  }, [visible]);
+
   const promptCreate = useCallback(
     (kind: "file" | "dir", baseDir = "") => {
       if (!canWrite) return;
@@ -1207,8 +1392,7 @@ export const FilesPanel = memo(function FilesPanel({
     ],
   );
 
-  const retryDir = useCallback((path: string) => void load(path, { force: true, manual: true }), [load]);
-  const hasCachedTree = Object.values(dirs).some((d) => d.status === "ready");
+  const hasCachedTree = Object.values(tree.model.dirs).some((d) => d.status === "ready");
   if (unavailable && !hasCachedTree)
     return (
       <EmptyState
@@ -1228,7 +1412,7 @@ export const FilesPanel = memo(function FilesPanel({
       if (host.directory && hostKey) {
         await host.directory.recheck(hostKey).catch(() => {});
       }
-      await refreshLoadedDirs(undefined, true);
+      await tree.refresh();
     } finally {
       if (mountedRef.current) setRecheckingHost(false);
     }
@@ -1236,17 +1420,7 @@ export const FilesPanel = memo(function FilesPanel({
 
   return (
     <FileTreePanel
-      model={model}
-      scope={wsId}
-      activeFilePath={activeFilePath}
-      visible={visible}
-      connectionLive={connection === "live"}
-      tabKey={tabKey}
-      openFileTab={openFileTab}
-      setFolderOpen={setFolderOpen}
-      collapseAll={collapseAll}
-      refresh={() => refreshLoadedDirs(undefined, true)}
-      retryDir={retryDir}
+      {...tree}
       buildMenuItems={buildMenuItems}
       workspace={{ wsId, dirtyPaths, gitStatusByPath, hasWriteAccess, canWrite, promptCreate, search }}
       notice={
@@ -1270,7 +1444,7 @@ export const FilesPanel = memo(function FilesPanel({
       }
     />
   );
-});
+}
 
 const AgentStructure = memo(function AgentStructure({
   activeAgentId,

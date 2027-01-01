@@ -5014,6 +5014,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           </section>
         ) : (
           <Composer
+            onFind={openFind}
             target={target}
             paneId={paneId}
             agentId={agent.id}

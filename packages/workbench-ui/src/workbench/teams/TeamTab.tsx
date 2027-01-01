@@ -11,8 +11,6 @@ import { useShell } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
-import { StopButton, SubmitButton } from "../ComposerButtons.tsx";
-
 import { ComposerDock, ComposerSurface, useComposerSurface } from "../ComposerSurface.tsx";
 import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
@@ -373,7 +371,6 @@ function DraftCommands({
   const text = draft.text.trim();
   const tooLong = text.length > 32000;
   const valid = !!text && !tooLong;
-  const showQueue = queued && !!text;
   const send = () => {
     if (!valid || locked) return;
     void submit(
@@ -386,6 +383,7 @@ function DraftCommands({
   const audience = {
     id: "audience",
     label: t("team.sharedShort"),
+    detail: t("team.history"),
     icon: "user" as const,
     run: () => api.overlays.toast(t("team.history")),
   };
@@ -412,46 +410,24 @@ function DraftCommands({
         onSend: send,
       }}
       toolbar={{
-        insert: [
-          ...(!start ? [{ id: "find", label: t("chat.find"), icon: "search" as const, run: onFind }] : []),
-          audience,
-        ],
-        controls: (
-          <button
-            type="button"
-            className="btn ghost sm team-audience"
-            data-tip={t("team.history")}
-            aria-label={t("team.history")}
-            onClick={audience.run}
-          >
-            <Icon name="user" cls="xs" />
-            <span className="ell">{audience.label}</span>
-          </button>
-        ),
-        children: (
-          <>
-            {(showQueue || !stoppable) && (
-              <SubmitButton
-                mode={showQueue ? "queue" : undefined}
-                sending={!!draft.busy}
-                startLabel={start ? t("composer.start") : undefined}
-                label={t(queued ? "team.queue" : "team.send")}
-                tip={start ? t("composer.start") : undefined}
-                disabled={!valid || locked}
-                onSend={send}
-              />
-            )}
-            {stoppable && (
-              <StopButton
-                stopping={stoppable.status === "stopping"}
-                aria-label={t(stoppable.status === "stopping" ? "team.stopping" : "team.stop")}
-                data-tip={t(stoppable.status === "stopping" ? "composer.stopping" : "composer.stop")}
-                disabled={locked || stoppable.status === "stopping"}
-                onClick={() => void submit({ type: "agent.stop", threadId: item, expectedTurnId: stoppable.turnId })}
-              />
-            )}
-          </>
-        ),
+        onFind: start ? undefined : onFind,
+        action: audience,
+        submit: {
+          sending: !!draft.busy,
+          mode: queued ? "queue" : undefined,
+          startLabel: start ? t("composer.start") : undefined,
+          label: t(queued ? "team.queue" : "team.send"),
+          tip: start ? t("composer.start") : undefined,
+          disabled: !valid || locked,
+        },
+        stop: stoppable
+          ? {
+              stopping: stoppable.status === "stopping",
+              disabled: locked,
+              label: t(stoppable.status === "stopping" ? "team.stopping" : "team.stop"),
+              run: () => void submit({ type: "agent.stop", threadId: item, expectedTurnId: stoppable.turnId }),
+            }
+          : undefined,
       }}
     >
       {tooLong && (

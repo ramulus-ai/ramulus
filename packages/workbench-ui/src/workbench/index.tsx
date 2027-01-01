@@ -78,7 +78,6 @@ import {
   GraphView,
   NewAgentDraft,
   ProjectDetail,
-  TeamInspector,
   TeamTab,
   TerminalView,
   WorkbenchRight,
@@ -1290,10 +1289,18 @@ function useTerminalCommands() {
   return [...sessionItems, ...wtCommands];
 }
 
-const sharedInspector: RightDef = {
-  tabs: [{ id: "shared-files", title: "right.files", icon: "file" }],
-  Render: TeamInspector,
+const inspector: RightDef = {
+  tabs: [
+    { id: "files", icon: "file", title: "right.files" },
+    { id: "changes", icon: "commit", title: "right.changes", preload: () => void ChangesPanel.preload() },
+    { id: "sessions", icon: "panels", title: "right.sessions" },
+    { id: "tree", icon: "tree", title: "right.structure" },
+  ],
+  Render: WorkbenchRight,
+  useCount,
 };
+// Only the list of available panels changes. Keep the renderer and file tab identity.
+const filesOnly: RightDef = { tabs: inspector.tabs.filter((tab) => tab.id === "files"), Render: inspector.Render };
 export function workbenchDest(): DestDef {
   return {
     id: "workbench",
@@ -1301,7 +1308,7 @@ export function workbenchDest(): DestDef {
     railLabel: "rail.workbench.short",
     icon: "panels",
     tree: "rails",
-    rightForTab: (key) => (key?.startsWith("team:") ? sharedInspector : undefined),
+    rightForTab: (key) => (key?.startsWith("team:") ? filesOnly : undefined),
     SidebarTop: WorkbenchSidebarTop,
     SidebarBody: WorkbenchSidebarBody,
     tabs: {
@@ -1415,16 +1422,7 @@ export function workbenchDest(): DestDef {
         ];
       },
     },
-    right: {
-      tabs: [
-        { id: "files", icon: "file", title: "right.files" },
-        { id: "changes", icon: "commit", title: "right.changes", preload: () => void ChangesPanel.preload() },
-        { id: "sessions", icon: "panels", title: "right.sessions" },
-        { id: "tree", icon: "tree", title: "right.structure" },
-      ],
-      Render: WorkbenchRight,
-      useCount,
-    },
+    right: inspector,
     Crumb,
     TopActions,
     HeaderAction,
