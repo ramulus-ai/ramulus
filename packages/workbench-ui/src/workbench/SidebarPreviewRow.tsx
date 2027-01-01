@@ -3,11 +3,13 @@ import type { ReactNode } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
+import { preservePreviewLinks } from "../model/ramulus-entities.ts";
 import { TreeRow, type TreeRowProps } from "../shell/TreeRow.tsx";
 import { HoverCardShell, useHoverCard } from "../ui/HoverCard.tsx";
 import { modelDisplayName, modelEffortBadge } from "./ModelPicker.tsx";
 import { textExcerpt } from "./model/entries.ts";
 import { effortSummary } from "./model/picker-labels.ts";
+import { ReferenceText } from "./ReferenceText.tsx";
 
 export interface SidebarPreview {
   icon: ReactNode;
@@ -31,7 +33,7 @@ export function useSidebarPreview(node: string, title: string, preview: () => Si
         <HoverCardShell
           ctx={ctx}
           icon={icon}
-          title={title}
+          title={<ReferenceText text={title} />}
           subtitle={summary}
           actions={
             action ? (
@@ -144,10 +146,14 @@ export function AgentExcerpt({ id, title }: { id: string; title: string }) {
     for (let i = items.length - 1; i >= 0; i--) {
       const item = items[i];
       if (item?.kind !== "agent_message" && item?.kind !== "user_message") continue;
-      const line = textExcerpt(item.text, false, 160);
+      const line = preservePreviewLinks(item.text.slice(0, 2048), (raw) => textExcerpt(raw, false, 160) ?? "");
       if (line) return line === title.trim() ? null : line;
     }
     return null;
   });
-  return excerpt ? <div className="sb-preview-excerpt">{excerpt}</div> : null;
+  return excerpt ? (
+    <div className="sb-preview-excerpt">
+      <ReferenceText text={excerpt} />
+    </div>
+  ) : null;
 }

@@ -1,5 +1,5 @@
+import { defaultWorktreeBaseRef } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
-import { defaultWorktreeBaseRef } from "./worktree-telemetry.ts";
 
 describe("defaultWorktreeBaseRef", () => {
   it("prefers the origin-tracking default branch", () => {
@@ -58,8 +58,9 @@ describe("defaultWorktreeBaseRef", () => {
     ).toBe("develop");
   });
 
-  it("uses the current branch only when default metadata is unavailable", () => {
-    expect(defaultWorktreeBaseRef(undefined, "feat/current")).toBe("feat/current");
-    expect(defaultWorktreeBaseRef(undefined, null)).toBe("HEAD");
+  it("uses the current branch only after a successful read finds no default", () => {
+    const empty = { defaultBranch: null, local: [], remote: [] };
+    expect(defaultWorktreeBaseRef(empty, "feat/current")).toBe("feat/current");
+    expect(defaultWorktreeBaseRef(empty, null)).toBe("HEAD");
   });
 });

@@ -11,7 +11,7 @@ import { createPortal } from "react-dom";
 import { formatUserError } from "../errors.ts";
 import { useHostStore } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, type IconName, InlineFileIcon } from "../icons.tsx";
 import type { SaveClientFileMode } from "../platform.ts";
 import { ShellContext } from "../shell/context.ts";
 import { type MenuItem, useOverlays } from "../ui/overlays.tsx";
@@ -435,7 +435,7 @@ function ArtifactPreview({ companionId, artifact, onClose, onJumpToMessage }: Co
         >
           <div className="att-preview-head">
             <span className="att-preview-ic" aria-hidden="true">
-              <Icon name={companionArtifactIcon(kind)} cls="sm" />
+              <InlineFileIcon path={artifact.name} fallback={companionArtifactIcon(kind)} />
             </span>
             <span
               className="att-preview-title ell"

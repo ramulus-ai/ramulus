@@ -27,6 +27,7 @@ import { I18nProvider, type T } from "../i18n.tsx";
 import { isSettingPageId, searchSettings } from "../settings/registry.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { FormTierContext, ShellContext, TabVisibilityContext } from "../shell/context.ts";
+import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../shell/environment.ts";
 import { primaryModifier } from "../shell/navigation.test-support.ts";
 import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
@@ -50,6 +51,7 @@ import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { CompanionWorkspaceMemoryView } from "./CompanionWorkspaceMemoryView.tsx";
+import { editCompanionDraft } from "./companion-draft.ts";
 import { nextDefault } from "./companion-lifecycle.tsx";
 import { createTailMotion } from "./companion-tail-motion.ts";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
@@ -773,46 +775,146 @@ it("shares warm turn reads across Talk and Overview while retaining explicit ref
   await waitFor(() => expect(reads).toHaveBeenCalledTimes(3));
 });
 
-it("keeps capability selection local to the open Companion", async () => {
+it("shows only Library entries in both capability lists and rolls back a rejected switch", async () => {
+  const ctx = mountWithShell(
+    () => (
+      <>
+        <CompanionCapabilitiesView />
+        <CompanionPanel tab="capabilities" />
+      </>
+    ),
+    "en",
+    (fixture) => {
+      vi.spyOn(fixture.companion!, "capabilities");
+    },
+  );
+  const name = "release-checklist";
+  const switches = () => screen.getAllByRole("switch", { name });
+  const states = () => switches().map((s) => s.getAttribute("aria-checked"));
+  await waitFor(() => expect(states()).toEqual(["true", "true"]));
+  expect(ctx.fixture.companion!.capabilities).not.toHaveBeenCalled();
+  expect(screen.queryByText("Built-in Skills")).toBeNull();
+  expect(screen.queryByText("Default")).toBeNull();
+  const command = vi.spyOn(ctx.fixture, "command").mockRejectedValueOnce(new Error("Save rejected"));
+  fireEvent.click(switches()[1]!);
+  expect(states()).toEqual(["false", "false"]);
+  expect(switches().every((s) => s.hasAttribute("disabled"))).toBe(true);
+  await screen.findByRole("alert");
+  expect(states()).toEqual(["true", "true"]);
+  expect(command).toHaveBeenCalledOnce();
+  fireEvent.click(switches()[1]!);
+  await waitFor(() => expect(ctx.ui.getState().companionSkillEdits).toEqual({}));
+  expect(states()).toEqual(["false", "false"]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(switches()[0]!);
+  await waitFor(() => expect(ctx.ui.getState().companionSkillEdits).toEqual({}));
+  expect(states()).toEqual(["true", "true"]);
+  expect(ctx.openTab).not.toHaveBeenCalled();
+});
+
+it("restores inherited Companion settings from the switch without a separate reset button", async () => {
   const ctx = mountWithShell(() => <CompanionCapabilitiesView />);
-
-  await screen.findByRole("heading", { name: /的能力$/ });
-  const playwright = await screen.findByRole("switch", { name: "playwright" });
-  expect(playwright.getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(playwright);
-  await waitFor(() => {
-    expect(
-      ctx.host
-        .getState()
-        .companionConfigs?.["companion-ramulus"]?.libraryBindings.find(
-          (binding) => binding.entryId === "lib-mcp-playwright",
-        )?.mode,
-    ).toBe("disable");
+  const binding = () =>
+    ctx.host
+      .getState()
+      .companionConfigs?.["companion-ramulus"]?.libraryBindings.find((item) => item.entryId === "lib-mcp-playwright");
+  const control = await screen.findByRole("switch", { name: "playwright" });
+  expect(control.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(control);
+  await waitFor(() => expect(binding()?.mode).toBe("disable"));
+  expect(screen.queryByText("默认")).toBeNull();
+  fireEvent.click(control);
+  await waitFor(() => expect(binding()).toBeUndefined());
+  expect(control.getAttribute("aria-checked")).toBe("true");
+  expect(ctx.host.getState().companionConfigs?.["companion-ramulus"]?.libraryBindings).toContainEqual({
+    entryId: "lib-skill-1",
+    mode: "enable",
+    pinnedRevision: null,
   });
+});
 
-  fireEvent.click(screen.getByRole("switch", { name: "playwright" }));
-  await waitFor(() => {
-    expect(
-      ctx.host
-        .getState()
-        .companionConfigs?.["companion-ramulus"]?.libraryBindings.find(
-          (binding) => binding.entryId === "lib-mcp-playwright",
-        )?.mode,
-    ).toBe("enable");
+it("flushes the latest text on page hide or conversation switch and cancels pending saves on clear", async () => {
+  let stream!: ReturnType<typeof useCompanionStream>;
+  let select!: (id: string) => void;
+  function Reader() {
+    const [id, setId] = useState("companion-ramulus");
+    select = setId;
+    stream = useCompanionStream(id, null, { includeDraft: false });
+    return null;
+  }
+  const { host } = mountWithShell(() => <Reader />);
+  await waitFor(() => expect(host.getState().connection).toBe("live"));
+  const save = vi.spyOn(host, "saveCompanionDraft");
+  await act(async () => {
+    stream.setDraft("early");
+    stream.setDraft("latest");
+    window.dispatchEvent(new Event("pagehide"));
+    stream.flushDraft();
   });
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenCalledWith("companion-ramulus", expect.objectContaining({ text: "latest" }));
+  await act(async () => {
+    stream.setDraft("old owner");
+    select("companion-owl");
+  });
+  expect(save).toHaveBeenLastCalledWith("companion-ramulus", expect.objectContaining({ text: "old owner" }));
+  await act(async () => {
+    stream.setDraft("sent");
+    await stream.clearDraft();
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  expect(save).toHaveBeenCalledTimes(2);
+});
 
-  const row = screen.getByRole("switch", { name: "playwright" }).closest(".companion-capability-item");
-  expect(row).not.toBeNull();
-  fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "默认" }));
-  await waitFor(() => {
-    expect(
-      ctx.host
-        .getState()
-        .companionConfigs?.["companion-ramulus"]?.libraryBindings.some(
-          (binding) => binding.entryId === "lib-mcp-playwright",
-        ),
-    ).toBe(false);
+it("previews pinned and ordinary Desktop drafts only from the current window", async () => {
+  let web!: ShellApi;
+  let desktop!: ShellApi;
+  const ctx = mountWithShell(
+    ({ api }) => {
+      web = api;
+      desktop = {
+        ...api,
+        platform: { ...api.platform, desktop: { windows: { identity: { id: "second" } } } } as ShellApi["platform"],
+      };
+      return (
+        <ShellContext.Provider value={desktop}>
+          <CompanionList />
+        </ShellContext.Provider>
+      );
+    },
+    "en",
+    (fixture) => {
+      // An active task's status takes precedence over the pinned tile's subtitle.
+      const snapshot = fixture.snapshot;
+      fixture.snapshot = async (...args) => {
+        const snap = await snapshot(...args);
+        for (const c of snap.companions ?? []) {
+          c.blockingCount = 0;
+          c.activeWorkerCount = 0;
+          c.activeDelegationCount = 0;
+        }
+        return snap;
+      };
+    },
+  );
+  await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
+  await act(async () => {
+    await ctx.host.saveCompanionDraft?.("companion-ramulus", { text: "other window", mode: "queue", matterId: null });
   });
+  expect(screen.queryByText("other window")).toBeNull();
+  act(() =>
+    ctx.ui.setState({
+      drafts: { "companion-main:companion-ramulus": "pinned text", "companion-main:companion-owl": "ordinary text" },
+    }),
+  );
+  expect(await screen.findByText("pinned text")).toBeTruthy();
+  expect(screen.getByText("ordinary text")).toBeTruthy();
+  await act(async () => editCompanionDraft(desktop, "companion-ramulus", (text) => `${text} and a reference`));
+  expect(screen.getByText("pinned text and a reference")).toBeTruthy();
+  expect(ctx.host.getState().companionDrafts?.["companion-ramulus"]?.text).toBe("other window");
+  await act(async () => editCompanionDraft(web, "companion-ramulus", (text) => `${text} updated`));
+  expect(ctx.host.getState().companionDrafts?.["companion-ramulus"]?.text).toBe("other window updated");
+  expect(screen.getByText("pinned text and a reference")).toBeTruthy();
 });
 
 describe("Companion hidden subscriptions", () => {
@@ -990,6 +1092,115 @@ describe("Companion matter handoff", () => {
     expect(start?.[2]).not.toBe(save?.[2]);
   });
 
+  it("appends the next Work page on scroll, keeps resolved matters and avoids repeated reads", async () => {
+    const template = createFixtureState().companionMatters[companionId]![0]!;
+    const matters = Array.from({ length: 43 }, (_, i) => ({
+      ...template,
+      matterId: `matter-${i}`,
+      slug: `matter-${i}`,
+      title: `Entry ${i}`,
+      status: i === 0 ? ("resolved" as const) : ("active" as const),
+      updatedAt: i,
+    }));
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private nodes = new Set<Element>();
+        private callback: IntersectionObserverCallback;
+        constructor(callback: IntersectionObserverCallback) {
+          this.callback = callback;
+        }
+        observe(node: Element) {
+          this.nodes.add(node);
+          observers.set(node, () =>
+            this.callback(
+              [{ target: node, isIntersecting: true } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            ),
+          );
+        }
+        unobserve(node: Element) {
+          observers.delete(node);
+        }
+        disconnect() {
+          for (const node of this.nodes) this.unobserve(node);
+        }
+      },
+    );
+    disposers.push(() => vi.unstubAllGlobals());
+    const { fixture, container } = mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue(matters);
+        vi.spyOn(client.companion!, "workers").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    const list = within(await screen.findByRole("list", { name: "Work" }));
+    await list.findByText("Entry 42");
+    expect(list.getAllByRole("listitem")).toHaveLength(20);
+    expect(container.querySelector(".companion-sec-toggle")).toBeNull();
+    expect(screen.queryByText("Entry 0")).toBeNull();
+    const showMore = screen.getByRole("button", { name: "Show more" });
+    const intersect = observers.get(showMore.parentElement!)!;
+    act(() => {
+      intersect();
+      intersect();
+    });
+    expect(list.getAllByRole("listitem")).toHaveLength(40);
+    fireEvent.click(showMore);
+    const all = list.getAllByRole("listitem");
+    expect(all).toHaveLength(43);
+    expect(within(all[42]!).getByText("Resolved")).toBeTruthy();
+    expect(within(all[42]!).queryByRole("button", { name: "Resolve matter" })).toBeNull();
+    expect(showMore.isConnected).toBe(false);
+    expect(fixture.companion!.matters).toHaveBeenCalledTimes(1);
+  });
+
+  it("reveals a standalone worker even when it is beyond the first Work page", async () => {
+    const template = createFixtureState().companionWorkers[companionId]![0]!;
+    const workers = Array.from({ length: 26 }, (_, i) => ({
+      ...template,
+      workerId: `worker-${i}`,
+      matterId: null,
+      title: `Job ${i}`,
+      updatedAt: i,
+    }));
+    const { ui } = mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "workers").mockResolvedValue(workers);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    await screen.findByText("Job 25");
+    expect(screen.queryByText("Job 0")).toBeNull();
+    act(() => ui.getState().set(() => ({ companionWorkerTarget: { companionId, workerId: "worker-0" } })));
+    await waitFor(() => expect(ui.getState().companionWorkerTarget).toBeNull());
+    expect(document.activeElement?.textContent).toContain("Job 0");
+  });
+
+  it("shows just one empty Work message after a failed task read recovers", async () => {
+    mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "workers").mockRejectedValueOnce(new Error("offline")).mockResolvedValue([]);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("None yet")).toBeNull();
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("None yet")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("opens the form from the Work panel in one click and keeps cancel free of side effects", async () => {
     const { host } = mountWithShell(() => <CompanionPanel tab="work" />, "en");
     const command = vi.spyOn(host, "command");
@@ -1001,6 +1212,64 @@ describe("Companion matter handoff", () => {
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(command).not.toHaveBeenCalled();
+  });
+
+  it("keeps background turns visible without duplicating them and opens recent delegation results in Overview", async () => {
+    const state = createFixtureState();
+    const task = state.companionDelegations[companionId]!.find((d) => d.status === "completed")!;
+    const wake = state.companionTurns[companionId]![0]!;
+    const { setRtab, container } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        vi.spyOn(client, "workers").mockResolvedValue([]);
+        vi.spyOn(client, "matters").mockResolvedValue([]);
+        vi.spyOn(client, "permissions").mockResolvedValue([]);
+        vi.spyOn(client, "turns").mockResolvedValue([
+          { ...wake, sourceKind: "internal_wake", status: "running", endedAt: null },
+        ]);
+        vi.spyOn(client, "delegations")
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValue([
+            {
+              ...task,
+              delegationId: "other",
+              title: "Unrelated",
+              fromCompanion: { ...task.fromCompanion, hostId: "other" },
+            },
+            {
+              ...task,
+              delegationId: "failed",
+              title: "Broken link",
+              fromCompanion: task.toCompanion,
+              toCompanion: task.fromCompanion,
+              status: "failed",
+              resultSummary: "Connection lost",
+              resultArtifacts: [],
+            },
+            task,
+          ]);
+      },
+    );
+    const failure = await screen.findByRole("alert");
+    expect(screen.queryByText("All clear")).toBeNull();
+    fireEvent.click(within(failure).getByRole("button", { name: "Retry" }));
+    const recent = within(await screen.findByRole("region", { name: "Delegations" }));
+    expect(screen.queryByText("All clear")).toBeNull();
+    expect(recent.queryByText("Unrelated")).toBeNull();
+    expect(screen.getAllByText("Background update")).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "In progress" })).getByText("Background update")).toBeTruthy();
+    expect(recent.getByText("Outbound · Completed")).toBeTruthy();
+    fireEvent.click(recent.getByText("Inbound · Failed"));
+    expect(await screen.findByText("Connection lost")).toBeTruthy();
+    expect(container.querySelector(".companion-del-reply-form")).toBeNull();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    fireEvent.click(recent.getByText(task.title));
+    expect(await screen.findByRole("button", { name: "scroll-bench.json" })).toBeTruthy();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    fireEvent.click(recent.getByText("Work"));
+    expect(setRtab).toHaveBeenCalledWith("work");
   });
 
   it("shows a lone blocked matter on cold Overview and clears it only after a successful resolution", async () => {
@@ -2089,9 +2358,9 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     await screen.findByText("审阅发布前中英文文档对齐");
     expect(await screen.findByText("E2E 日志分诊")).toBeTruthy();
 
-    // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
+    // The flat Work list retains delegation attachments as draggable file targets.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
-    await screen.findByText("发出的委派");
+    await screen.findByRole("list", { name: "事项与委派" });
     const attachment = await screen.findByRole("button", { name: "scroll-bench.json" });
     const transfer = new DataTransfer();
     fireEvent.dragStart(attachment, { dataTransfer: transfer });
@@ -2141,13 +2410,13 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       expect.objectContaining({ dest: "companion" }),
     );
 
-    // Capabilities tab: Computer is a default capability summary, without a separate control group.
+    // An older Host exposes Library switches without a separate Computer permission group.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "capabilities" } }));
     expect(screen.queryByRole("switch", { name: /电脑操控/ })).toBeNull();
     expect(document.querySelector(".companion-computer-pane")).toBeNull();
     expect(screen.queryByText(/次\/分/)).toBeNull();
 
-    // Capabilities stays a focused summary without exposing implementation-level workspace grant clutter.
+    await screen.findByRole("switch", { name: "playwright" });
     await screen.findByRole("button", { name: "能力" });
     expect(document.querySelector(".companion-capability-summary-hero")).toBeNull();
     expect(screen.queryByText("ramulus-companion-main")).toBeNull();
@@ -2613,6 +2882,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
   });
 
   it("hands off plain text immediately, protects the next draft and restores unsubmitted text on error", async () => {
+    const saved = vi.fn();
     let confirm!: () => void;
     const delayed = new Promise<void>((resolve) => {
       confirm = resolve;
@@ -2632,15 +2902,16 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
           matters={[]}
           activeMatter={null}
           draft={draft}
-          setDraft={(text, opts) =>
+          setDraft={(text, opts) => {
+            saved(text, opts);
             setDraftState({
               companionId: "companion-ramulus",
               text,
               matterId: opts?.matterId ?? null,
               mode: opts?.mode ?? "queue",
               updatedAt: Date.now(),
-            })
-          }
+            });
+          }}
           clearDraft={async () => setDraftState(null)}
           voice={voice}
           onClearMatter={() => {}}
@@ -2676,6 +2947,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     await waitFor(() => expect(editor.textContent).toBe(""));
     fail(new Error("Outbox unavailable"));
     await waitFor(() => expect(editor.textContent).toBe("下一条消息"));
+    expect(saved).toHaveBeenLastCalledWith("下一条消息", expect.objectContaining({ immediate: true }));
     expect(document.querySelector(".composer .blocked-note")).toBeTruthy();
 
     onSend.mockImplementationOnce(
@@ -2690,6 +2962,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     fail(new Error("Still unavailable"));
     await waitFor(() => expect(document.querySelector(".composer .send.morph .spin")).toBeNull());
     expect(editor.textContent).toBe("保留新草稿");
+    expect(saved.mock.calls.at(-1)?.[0]).toBe("保留新草稿");
   });
 
   it("keeps the phone empty state folded, then reveals Agent and model pickers after focus", async () => {
@@ -3246,6 +3519,13 @@ describe("Companion mode UX overhaul regressions", () => {
     await act(async () => releasePage());
     await waitFor(() => expect(screen.queryByRole("button", { name: "Load more trace entries" })).toBeNull());
 
+    const details = screen.getByRole("button", { name: "Technical details" });
+    expect(details.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(details);
+    expect(document.querySelector(".companion-turn-inline-meta")?.getAttribute("data-open")).toBe("true");
+    fireEvent.click(details);
+    expect(document.querySelector(".companion-turn-inline-meta")?.getAttribute("data-open")).toBe("false");
+
     // Raw JSON is off by default
     expect(screen.queryByRole("region", { name: "Raw JSON" })).toBeNull();
 
@@ -3256,6 +3536,8 @@ describe("Companion mode UX overhaul regressions", () => {
       expect(streamRegion.querySelector(".m.prose")).toBeNull();
       expect(streamRegion.querySelector(".tool-wrap, .act-line")).not.toBeNull();
     });
+
+    expect(screen.getByRole("button", { name: "Filter · Tools" })).toBeTruthy();
 
     // Toggling Raw JSON reveals raw events cleanly
     fireEvent.click(screen.getByRole("button", { name: /Raw JSON/ }));
@@ -3349,7 +3631,7 @@ describe("Companion mode UX overhaul regressions", () => {
           commandId: "cmd-pending-2",
           companionId: "companion-ramulus",
           commandType: "companion.send",
-          payload: { text: "still sending now", mode: "queue" },
+          payload: { text: "> [reply:m-companion-1|Ramulus] Quoted answer\n\nstill sending now", mode: "queue" },
           status: "sending",
           attemptCount: 1,
           errorCode: null,
@@ -3362,36 +3644,54 @@ describe("Companion mode UX overhaul regressions", () => {
         },
       ];
 
+      const echo: CompanionPublicMessage = {
+        ...messages[0]!,
+        messageId: "m-user-2",
+        seq: 3,
+        turnId: "t-2",
+        clientCommandId: "cmd-pending-2",
+        createdAt: Date.now(),
+        text: String(staleAcceptedOutbox[1]!.payload.text),
+      };
+      const confirmed = [...messages, echo];
       function Harness() {
+        const [received, setReceived] = useState(false);
         const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
         const stream = useCompanionStream("companion-ramulus");
         const voice = useCompanionVoice();
         if (!summary) return null;
         return (
-          <CompanionStream
-            hostId="local"
-            companion={summary}
-            messages={messages}
-            status="ready"
-            error={null}
-            hasOlder={false}
-            hasNewer={false}
-            loadingOlder={false}
-            loadingNewer={false}
-            loadOlder={stream.loadOlder}
-            loadNewer={stream.loadNewer}
-            reload={stream.reload}
-            scrollAnchorSeq={null}
-            setScrollAnchorSeq={stream.setScrollAnchorSeq}
-            outbox={staleAcceptedOutbox}
-            disconnectNoticeVisible={false}
-            voice={voice}
-            onAnswerChoice={stream.answerChoice}
-            onReconcileOutbox={stream.reconcileOutbox}
-            onRetryOutbox={stream.retryOutbox}
-            onDismissOutbox={stream.dismissOutbox}
-            onUsePrompt={() => {}}
-          />
+          <>
+            <button type="button" onClick={() => setReceived(true)}>
+              echo
+            </button>
+            <CompanionStream
+              hostId="local"
+              companion={summary}
+              messages={received ? confirmed : messages}
+              activity={received ? "thinking" : null}
+              replyTurnId={received ? "t-2" : null}
+              status="ready"
+              error={null}
+              hasOlder={false}
+              hasNewer={false}
+              loadingOlder={false}
+              loadingNewer={false}
+              loadOlder={stream.loadOlder}
+              loadNewer={stream.loadNewer}
+              reload={stream.reload}
+              scrollAnchorSeq={null}
+              setScrollAnchorSeq={stream.setScrollAnchorSeq}
+              outbox={staleAcceptedOutbox}
+              disconnectNoticeVisible={false}
+              voice={voice}
+              onAnswerChoice={stream.answerChoice}
+              onReconcileOutbox={stream.reconcileOutbox}
+              onRetryOutbox={stream.retryOutbox}
+              onDismissOutbox={stream.dismissOutbox}
+              onUsePrompt={() => {}}
+            />
+          </>
         );
       }
 
@@ -3407,7 +3707,18 @@ describe("Companion mode UX overhaul regressions", () => {
 
       // Active sending outbox renders as a unified right-aligned user bubble
       expect(screen.getByText("still sending now")).toBeTruthy();
-      expect(document.querySelector(".companion-msg.is-user.companion-outbox-entry")).not.toBeNull();
+      const pending = document.querySelector<HTMLElement>(".companion-msg.is-user.companion-outbox-entry")!;
+      expect(within(pending).getByRole("button", { name: /Ramulus.*Quoted answer/ })).toBeTruthy();
+      expect(within(pending).getByRole("status", { name: "Sending…" })).toBeTruthy();
+      expect(pending.textContent).not.toContain("[reply:");
+
+      // The message event can arrive before the receipt. The echo takes over in one commit.
+      fireEvent.click(screen.getByRole("button", { name: "echo" }));
+      expect(screen.getAllByText("still sending now")).toHaveLength(1);
+      expect(screen.getAllByText("Quoted answer")).toHaveLength(1);
+      expect(document.querySelector(".companion-outbox-entry")).toBeNull();
+      expect(document.querySelector(".companion-reply-status")).toBeNull();
+      await waitFor(() => expect(document.querySelector(".companion-reply-status")).toBeTruthy());
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
@@ -3452,6 +3763,29 @@ describe("Companion mode UX overhaul regressions", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("confirms deletion of the selected Companion from Overview and keeps the workspace files", async () => {
+    const { host, container } = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-hero-compact-acts")).toBeTruthy());
+    const header = within(container.querySelector<HTMLElement>(".companion-hero-compact-acts")!);
+    const command = vi.spyOn(host, "command");
+    expect(header.queryByRole("button", { name: "Pause Companion" })).toBeNull();
+    const remove = header.getByRole("button", { name: "Delete" });
+    fireEvent.click(remove);
+    const dialog = await screen.findByRole("dialog", { name: /Delete.*Ramulus/ });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(command).not.toHaveBeenCalled();
+
+    fireEvent.click(remove);
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+        "companion.delete",
+        { companionId: "companion-ramulus", deleteFiles: false },
+      ]),
+    );
   });
 
   it("renders CompanionPanel (compact header, zero 2x2 Bento, live Delegation card, inline Recent Turns) and redesigned CompanionSettingsView with tone presets, standing rules, Library bindings, and Host Defaults switches", async () => {
@@ -4055,7 +4389,7 @@ describe("CompanionStream live updates", () => {
     let pushNextMessage!: (msg: CompanionPublicMessage) => void;
     let replaceMessages!: (messages: CompanionPublicMessage[]) => void;
 
-    function Harness() {
+    function Harness({ typing = false }: { typing?: boolean }) {
       const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
       const stream = useCompanionStream("companion-ramulus");
       const voice = useCompanionVoice();
@@ -4071,6 +4405,7 @@ describe("CompanionStream live updates", () => {
           hostId="local"
           companion={{ ...summary, lastReadSeq: 1 }}
           messages={msgs}
+          activity={typing ? "thinking" : null}
           status="ready"
           error={null}
           hasOlder={false}
@@ -4102,6 +4437,95 @@ describe("CompanionStream live updates", () => {
       replaceMessages: (messages: CompanionPublicMessage[]) => replaceMessages(messages),
     };
   }
+
+  it("keeps trigger and task metadata out of the transcript without stripping body text or alerts", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, replaceMessages } = liveStream();
+    const { container, host } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const user: CompanionPublicMessage = {
+      ...makeCompanionMessage(1, "Keep trig-missing in my message"),
+      role: "user",
+      intent: null,
+    };
+    const digest: CompanionPublicMessage = {
+      ...makeCompanionMessage(2, "Morning notes"),
+      sourceKind: "trigger",
+      sourceLabel: "trig-morning-brief",
+      intent: "digest",
+    };
+    const reply: CompanionPublicMessage = {
+      ...makeCompanionMessage(3, "The garden is ready"),
+      sourceKind: "trigger",
+      sourceLabel: "trig-missing",
+    };
+    const alert: CompanionPublicMessage = {
+      ...makeCompanionMessage(4, "> [reply:cmsg-3|Garden] The garden is ready\n\nPlease confirm"),
+      sourceKind: "schedule",
+      sourceLabel: "Private task name",
+      intent: "alert",
+      urgency: "urgent",
+      choices: [{ id: "water", label: "Water now", chosen: false }],
+    };
+    act(() => replaceMessages([user, digest, reply, alert]));
+    const stream = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    expect(stream.textContent).not.toContain(digest.sourceLabel);
+    await act(async () => {
+      await host.loadCompanionTriggers?.(digest.companionId);
+    });
+    const rule = host
+      .getState()
+      .companionTriggers?.[digest.companionId]?.find((t) => t.triggerId === digest.sourceLabel);
+    expect(rule).toBeDefined();
+    expect(stream.textContent).not.toContain(rule!.title);
+    expect(stream.textContent).not.toContain("Private task name");
+    expect(stream.textContent).not.toContain("Digest");
+    expect(stream.querySelector(".companion-msg-overline")).toBeNull();
+    expect(stream.querySelector(".companion-msg-user-bubble")?.textContent).toContain(user.text);
+    expect(stream.querySelector(".companion-msg.is-companion")?.textContent).toContain(digest.text);
+    expect(stream.querySelectorAll(".companion-msg.is-companion")).toHaveLength(3);
+    expect(stream.textContent?.match(/trig-missing/g)).toHaveLength(1);
+    const warning = within(stream).getByRole("article", { name: "Alert" });
+    expect(warning.querySelector(".companion-msg-quote-chip")?.textContent).toContain(reply.text);
+    expect(warning.querySelector('[data-urgency="urgent"]')?.textContent).toContain("Please confirm");
+    expect(within(warning).getByRole("button", { name: "Water now" })).toBeTruthy();
+    expect(warning.querySelector(".companion-msg-trace-btn")).toBeTruthy();
+  });
+
+  it("keeps a keyboard menu on touch phones without mounting hidden desktop shortcuts", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, replaceMessages } = liveStream();
+    const phone = buildDeviceEnvironment("mobile", "web", {
+      primaryPointer: "coarse",
+      canHover: false,
+      lastInput: "touch",
+      keyboardMode: "virtual",
+    });
+    const { container } = mountWithShell(
+      () => (
+        <FormTierContext.Provider value="mobile">
+          <DeviceEnvironmentContext.Provider value={phone}>
+            <Harness />
+          </DeviceEnvironmentContext.Provider>
+        </FormTierContext.Provider>
+      ),
+      "en",
+    );
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const user = { ...makeCompanionMessage(1, "Question"), role: "user" as const, intent: null };
+    act(() => replaceMessages([user, makeCompanionMessage(2, "Answer")]));
+    const toggles = container.querySelectorAll<HTMLButtonElement>(".companion-msg-more");
+    expect(toggles).toHaveLength(2);
+    expect(
+      container.querySelector(".companion-msg-icon-btn:not(.companion-msg-more), .companion-msg-trace-btn"),
+    ).toBeNull();
+    const toggle = toggles[1]!;
+    toggle.focus();
+    fireEvent.click(toggle, { detail: 0 });
+    const copy = await screen.findByRole("menuitem", { name: "Copy" });
+    fireEvent.keyDown(copy, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(toggle));
+  });
 
   it("renders separated replacements in a batch that edits or appends the tail", async () => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
@@ -4244,12 +4668,12 @@ describe("CompanionStream live updates", () => {
     const inner = document.createElement("div");
     for (const step of [1000 / 60, 1000 / 120]) {
       const motion = createTailMotion();
-      motion.grow(inner, 20, false);
+      motion.move(inner, 20);
       now += 32;
       tick(now);
       const moving = motion.offset;
       const count = schedule.mock.calls.length;
-      motion.grow(inner, 12, false);
+      motion.move(inner, 12);
       expect(schedule).toHaveBeenCalledTimes(count);
       expect(motion.offset).toBeCloseTo(moving + 12);
       // A new ease from rest would barely move during the next millisecond.
@@ -4265,10 +4689,85 @@ describe("CompanionStream live updates", () => {
       }
       expect(motion.offset).toBe(0);
       expect(inner.style.translate).toBe("");
-      motion.grow(inner, 400, true);
-      expect(motion.offset).toBe(26);
+      motion.move(inner, -52);
+      now += 32;
+      tick(now);
+      expect(motion.offset).toBeLessThan(0);
+      motion.move(inner, 25);
+      for (let i = 0; i < 40 && motion.offset; i++) {
+        const previous = motion.offset;
+        now += step;
+        tick(now);
+        expect(Math.abs(motion.offset)).toBeLessThan(Math.abs(previous));
+        expect(motion.offset * previous).toBeGreaterThanOrEqual(0);
+      }
+      expect(motion.offset).toBe(0);
+      motion.move(inner, 400);
+      expect(motion.offset).toBe(36);
       motion.cancel();
       expect(inner.style.translate).toBe("");
+    }
+  });
+
+  it("fits a full photo into a growing reply and leaves the caption, dots and history in order", () => {
+    let now = 100;
+    let tick!: FrameRequestCallback;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      tick = cb;
+      return 1;
+    });
+    const viewport = document.createElement("div");
+    viewport.innerHTML = `
+      <div style="--motion-surface:180ms">
+        <div>
+          <div class="companion-vrow" style="padding-bottom:7px"></div>
+          <div class="companion-vrow" style="padding-top:7px">
+            <article class="companion-msg is-companion">Photo<div class="companion-artifacts-grid"></div></article>
+          </div>
+        </div>
+        <div class="companion-reply-status" style="top:26px"></div>
+      </div>`;
+    const inner = viewport.firstElementChild as HTMLElement;
+    const list = inner.firstElementChild as HTMLElement;
+    const previous = list.firstElementChild as HTMLElement;
+    const incoming = list.lastElementChild as HTMLElement;
+    const photo = incoming.firstElementChild as HTMLElement;
+    Object.defineProperty(viewport, "clientHeight", { value: 760 });
+    Object.defineProperty(photo, "offsetHeight", { value: 340 });
+    document.body.append(viewport);
+    const motion = createTailMotion();
+    try {
+      motion.move(inner, 344, incoming, list);
+      const shift = () => Number.parseFloat(previous.style.translate.split(" ")[1] ?? "0");
+      expect(Number(photo.style.scale)).toBeCloseTo(0.25);
+      expect(shift()).toBeCloseTo(263);
+      expect(motion.offsetFor(list)).toBe(36);
+      expect(inner.lastElementChild?.getAttribute("style")).toContain("-26px");
+      let travel = motion.offset + shift();
+      for (let i = 1; i <= 11; i++) {
+        now += 1000 / 60;
+        tick(now);
+        const current = motion.offset + shift();
+        expect(current).toBeLessThan(travel);
+        expect(travel - current).toBeLessThan(45);
+        travel = current;
+      }
+      expect(travel).toBe(0);
+      expect(photo.style.scale).toBe("");
+      expect(photo.style.transformOrigin).toBe("");
+      motion.move(inner, -170, null, list, true);
+      expect(motion.offset).toBe(-170);
+      now += 90;
+      tick(now);
+      expect(motion.offset).toBeCloseTo(-85);
+      motion.move(inner, 190, null, list, true);
+      expect(shift() + motion.offset).toBeCloseTo(105);
+      motion.cancel();
+      expect([previous.style.translate, photo.style.scale, inner.style.translate]).toEqual(["", "", ""]);
+    } finally {
+      motion.cancel();
+      viewport.remove();
     }
   });
 
@@ -4283,19 +4782,119 @@ describe("CompanionStream live updates", () => {
     document.body.append(inner);
     const motion = createTailMotion();
     try {
-      motion.grow(inner, 56, false, incoming);
+      motion.move(inner, 56, incoming);
       expect(motion.offset).toBe(36);
       expect(previous.style.translate).toBe("0 14px");
       expect(incoming.style.translate).toBe("");
       motion.cancel();
       expect(previous.style.translate).toBe("");
       previous.style.paddingBottom = incoming.style.paddingTop = "2px";
-      motion.grow(inner, 56, false, incoming);
+      motion.move(inner, 56, incoming);
       expect(previous.style.translate).toBe("");
     } finally {
       motion.cancel();
       inner.remove();
     }
+  });
+
+  it("retargets the gaps around a follow-up in one frame without translating every virtual row", () => {
+    const inner = document.createElement("div");
+    inner.innerHTML =
+      '<div><div class="companion-vrow" style="padding-bottom:10px"></div></div><div class="companion-outbox-entry" style="padding:10px 0"></div><div class="companion-reply-status" style="margin-top:10px;top:26px"></div>';
+    const list = inner.firstElementChild as HTMLElement;
+    const pending = list.nextElementSibling as HTMLElement;
+    const dots = inner.lastElementChild as HTMLElement;
+    document.body.append(inner);
+    const motion = createTailMotion();
+    try {
+      motion.move(inner, 64, pending, list);
+      expect(motion.offsetFor(list)).toBe(64);
+      expect(list.style.translate).toBe("0 28px");
+      expect(list.firstElementChild?.getAttribute("style")).not.toContain("translate");
+      expect(pending.style.translate).toBe("0 14px");
+      expect(dots.style.translate).toBe("0 -26px");
+      motion.move(inner, 52, dots, list);
+      expect(motion.offsetFor(list)).toBe(50);
+      expect(pending.style.translate).toBe("0 14px");
+    } finally {
+      motion.cancel();
+      inner.remove();
+    }
+    expect([list, pending, dots].map((node) => node.style.translate)).toEqual(["", "", ""]);
+  });
+
+  it("shares vertical travel with the dots only when the full follow-up entrance fits beside them", () => {
+    const inner = document.createElement("div");
+    inner.innerHTML = `
+      <div class="companion-vrow" style="padding-bottom:2px"></div>
+      <div class="companion-outbox-entry" style="padding:2px 0 7px">
+        <div class="companion-msg-row"><div class="companion-msg-user-bubble"></div></div>
+      </div>
+      <div class="companion-reply-status" style="margin-top:10px;top:26px">
+        <div class="companion-typing-bubble"></div>
+      </div>`;
+    const entry = inner.querySelector<HTMLElement>(".companion-outbox-entry")!;
+    const row = entry.firstElementChild!;
+    const bubble = row.firstElementChild!;
+    const dots = inner.lastElementChild!.firstElementChild!;
+    Object.defineProperty(row, "clientWidth", { value: 420, configurable: true });
+    Object.defineProperty(bubble, "offsetHeight", { value: 36 });
+    Object.defineProperty(dots, "offsetHeight", { value: 38 });
+    Object.defineProperty(dots, "offsetWidth", { value: 100 });
+    Object.defineProperty(bubble, "offsetWidth", { value: 120, configurable: true });
+    document.body.append(inner);
+    const motion = createTailMotion();
+    try {
+      motion.move(inner, 76, entry);
+      expect(entry.style.translate).toBe("0 40px");
+      motion.cancel();
+      // On a touch phone display: contents flattens the row and removes the footer.
+      Object.defineProperty(entry, "clientWidth", { value: 360 });
+      Object.defineProperty(row, "clientWidth", { value: 0 });
+      motion.move(inner, 76, entry);
+      expect(entry.style.translate).toBe("0 40px");
+      motion.cancel();
+      Object.defineProperty(bubble, "offsetWidth", { value: 280 });
+      motion.move(inner, 76, entry);
+      expect(entry.style.translate).toBe("0 11px");
+    } finally {
+      motion.cancel();
+      inner.remove();
+    }
+  });
+
+  it("eases both edges of a typing status even when scrollTop has already been clamped", async () => {
+    const { Harness } = liveStream();
+    let toggle!: (next: boolean) => void;
+    function Chat() {
+      const [typing, setTyping] = useState(false);
+      toggle = setTyping;
+      return <Harness typing={typing} />;
+    }
+    const { container } = mountWithShell(() => <Chat />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    let height = 1200;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+      scrollTop: { value: 800, writable: true },
+    });
+    fireEvent.scroll(scroll);
+    height += 52;
+    act(() => toggle(true));
+    expect(scroll.scrollTop).toBe(852);
+    expect(inner.style.translate).toBe("0 36px");
+    height -= 52;
+    scroll.scrollTop = 800;
+    act(() => toggle(false));
+    expect(scroll.scrollTop).toBe(800);
+    expect(inner.style.translate).toMatch(/^0 -/);
+    fireEvent.wheel(scroll, { deltaY: -15 });
+    expect(inner.style.translate).toBe("");
+    expect(scroll.dataset.pin).toBe("reading");
+    expect(scroll.scrollTop).toBe(800);
   });
 
   it("reattaches a kept transcript after layout and preserves a reader's position across interruptions", async () => {
@@ -4354,6 +4953,132 @@ describe("CompanionStream live updates", () => {
     } finally {
       globalThis.ResizeObserver = original;
     }
+  });
+
+  it("measures streaming edits on a resize, keeping insertions pinned synchronously", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    const original = globalThis.ResizeObserver;
+    let resize!: () => void;
+    globalThis.ResizeObserver = class extends original {
+      private notify: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        super(cb);
+        this.notify = () => cb([], this);
+      }
+      override observe(element: Element) {
+        if (element.classList.contains("companion-stream-inner")) resize = this.notify;
+        super.observe(element);
+      }
+    };
+    try {
+      const { container } = mountWithShell(() => <Harness />, "en");
+      await waitFor(() => expect(resize).toBeDefined());
+      const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+      let height = 1200;
+      const measure = vi.fn(() => height);
+      Object.defineProperties(scroll, {
+        clientHeight: { value: 400 },
+        scrollHeight: { get: measure },
+        scrollTop: { value: 800, writable: true },
+      });
+      act(() => resize());
+      measure.mockClear();
+      act(() => pushNextMessage(makeCompanionMessage(2, "Same line")));
+      expect(measure).not.toHaveBeenCalled();
+      height += 25;
+      act(() => pushNextMessage(makeCompanionMessage(2, "Same line\nWrapped")));
+      act(() => resize());
+      expect(scroll.scrollTop).toBe(825);
+      expect(container.querySelector<HTMLElement>(".companion-stream-inner")?.style.translate).toBe("0 25px");
+      height += 56;
+      act(() => pushNextMessage(makeCompanionMessage(3, "New reply")));
+      expect(scroll.scrollTop).toBe(881);
+    } finally {
+      globalThis.ResizeObserver = original;
+    }
+  });
+
+  it("excludes a virtual spacer correction when an existing row gains a new reply", async () => {
+    let height = 4200;
+    let spacer = 3600;
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => height);
+    vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset.rowKey === "cmsg-2" ? spacer : 0;
+    });
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector('[data-row-key="cmsg-2"]')).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    const row = inner.querySelector<HTMLElement>('[data-row-key="cmsg-2"]')!;
+    expect(row.parentElement?.style.position).toBe("relative");
+    expect(scroll.scrollTop).toBe(3800);
+    spacer -= 2222;
+    height += 25 - 2222;
+    scroll.scrollTop = height - 400;
+    act(() => pushNextMessage(makeCompanionMessage(3, "New line")));
+    expect(row.isConnected).toBe(true);
+    expect(scroll.dataset.pin).toBe("latest");
+    expect(scroll.scrollTop).toBe(1603);
+    expect(inner.style.translate).toBe("0 25px");
+  });
+
+  it("keeps a shrinking virtual tail pinned but releases an upward scroll of the same size", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    await waitFor(() => expect(container.querySelector(".companion-vrow")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    let height = 1200;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+      scrollTop: { value: 800, writable: true },
+    });
+    fireEvent.scroll(scroll);
+    height += 50;
+    act(() => pushNextMessage(makeCompanionMessage(2, "New reply")));
+    expect(scroll.scrollTop).toBe(850);
+
+    // A shorter measured range clamps the scroll offset before ResizeObserver.
+    height -= 60;
+    scroll.scrollTop = 780;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("latest");
+    expect(scroll.scrollTop).toBe(790);
+
+    scroll.scrollTop = 780;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("reading");
+    height += 50;
+    act(() => pushNextMessage(makeCompanionMessage(3, "Another reply")));
+    expect(scroll.scrollTop).toBe(780);
+  });
+
+  it("keeps the latest message pinned through a viewport reflow until a reading gesture", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    Object.defineProperties(scroll, {
+      clientWidth: { value: 390, writable: true },
+      clientHeight: { value: 780, writable: true },
+      scrollHeight: { value: 5120, writable: true },
+      scrollTop: { value: 4340, writable: true },
+    });
+    act(() => pushNextMessage(makeCompanionMessage(2, "A long reply")));
+    // The browser clamps the phone offset as the wider pane reflows. A
+    // subsequent measurement has already moved the bottom by another 255px.
+    Object.assign(scroll, { clientWidth: 798, clientHeight: 951, scrollHeight: 4080, scrollTop: 2874 });
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("latest");
+    expect(scroll.scrollTop).toBe(3129);
+    fireEvent.wheel(scroll, { deltaY: -255 });
+    scroll.scrollTop = 2874;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("reading");
+    expect(scroll.scrollTop).toBe(2874);
   });
 
   it("eases only live growth, cancels on scroll and skips reduced motion", async () => {

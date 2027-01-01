@@ -65,7 +65,7 @@ import { pluginPreview, unavailablePluginCommand } from "./plugins/preview.ts";
 import type { CommandStore, CompanionHostModule, WorkspaceDirectory } from "./ports.ts";
 import type { Scheduler } from "./scheduling/scheduler.ts";
 import type { SpecCommand, SpecService } from "./spec/service.ts";
-import type { WorktreeService } from "./worktree.ts";
+import { inlineWorktreeInput, type WorktreeService } from "./worktree.ts";
 import type { WorktreeDiscoveryService } from "./worktree-discovery.ts";
 
 export { CommandError } from "./command-error.ts";
@@ -128,6 +128,7 @@ export interface CommandContext {
     workspaceIds?: readonly string[];
     capabilities?: readonly string[];
     deviceGrant?: DeviceGrant | null;
+    revalidate?: () => boolean;
     /** Verified by the receiving Host against the device's dispatch workspace scope. */
     peerAssignmentId?: string;
     agentPrincipal?: AgentPrincipal | null;
@@ -1310,17 +1311,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
             {
               type: "worktree.create",
               commandId: `${cmd.commandId}:wt`,
-              sourceWorkspaceId: cmd.createWorktree.sourceWorkspaceId ?? srcAgent.workspaceId,
-              branch: cmd.createWorktree.branch,
-              createBranch: cmd.createWorktree.createBranch ?? true,
-              baseRef: cmd.createWorktree.baseRef ?? null,
-              path: cmd.createWorktree.path ?? null,
-              name: cmd.createWorktree.name ?? null,
-              projectId: null,
-              grantToCaller: true,
-              carryChanges: cmd.createWorktree.carryChanges ?? "none",
-              includeUntracked: cmd.createWorktree.includeUntracked ?? true,
-              runBootstrap: cmd.createWorktree.runBootstrap ?? true,
+              ...inlineWorktreeInput(cmd.createWorktree, srcAgent.workspaceId),
             },
             callerPrincipal?.agentId ?? srcAgent.id,
           )
@@ -1376,6 +1367,9 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
             | "failed"
             | "skipped"
             | undefined) ?? null;
+        const sparsePaths = createRes?.operationId
+          ? repo.worktreeOp(createRes.operationId)?.sparseCheckout?.paths
+          : undefined;
         const milestone = worktrees.recordTransferMilestone({
           sourceAgentId: srcAgent.id,
           targetAgentId: forked.agentId,
@@ -1388,6 +1382,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           bootstrapTerminalId: createRes?.bootstrapTerminalId ?? null,
           bootstrapCommand: createRes?.bootstrapCommand ?? null,
           bootstrapChecksum: createRes?.bootstrapChecksum ?? null,
+          ...(sparsePaths ? { sparsePaths } : {}),
           message:
             cmd.summary?.trim() ||
             createRes?.sourceCleanupWarning ||
@@ -1429,10 +1424,21 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           ...(bootstrapStatus ? { bootstrapStatus } : {}),
           ...(createRes?.bootstrapTerminalId ? { bootstrapTerminalId: createRes.bootstrapTerminalId } : {}),
           ...(createRes?.copiedFiles ? { copiedFiles: createRes.copiedFiles } : {}),
+          ...(createRes?.sparsePaths ? { sparsePaths: createRes.sparsePaths } : {}),
           ...(createRes?.sourceCleanupWarning ? { sourceCleanupWarning: createRes.sourceCleanupWarning } : {}),
         };
       };
     }
+    case "worktree.sparse.set":
+    case "worktree.sparse.add":
+      return need(ctx.worktrees, "Worktree service").prepareSparseCheckout(
+        cmd,
+        ctx.authority?.agentPrincipal?.agentId ?? null,
+        ctx.authority?.revalidate,
+      );
+    case "worktree.deps.prepare":
+    case "worktree.deps.install":
+      return () => need(ctx.worktrees, "Worktree service").installDependencies(cmd, ctx.authority?.revalidate);
     case "worktree.bootstrap.trust":
       return () => need(ctx.worktrees, "Worktree service").trustBootstrap(cmd);
     case "worktree.linkAgent": {

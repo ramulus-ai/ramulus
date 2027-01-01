@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+Use `readSkillMarketPage` to read from the active primary Host. It prefers `librarySkillsMarketPage` and accepts an older Host’s array response in the same request. Clients that only implement `librarySkillsMarket` remain supported. Follow `nextPage` until it is null and retry the current page on `offline`.
+
 The inspector reuses the session slash command catalog and invalidates the Agent context when Skill evidence arrives. The optional `agentSkill` read routes to the Agent’s own Host and fetches the adopted guide on demand.
 
 The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
@@ -338,7 +340,9 @@ For a transient failure opening an observed remote conversation on a live connec
 
 The store retries a transient SSE focus update once with the latest selection. A missing stream, a focus timeout (at most five seconds by default), or a second transport failure reopens the stream with that selection. If an Agent finishes after the stream skipped events, the store can fetch its reply even before the focus update completes. Contiguous notifications and read markers alone do not trigger another message request.
 
-An accepted `agent.markRead` receipt clears the unread flag for the same Agent revision even if SSE is still catching up. A newer Agent event wins. Companion messages have a 32 ms cache budget. Drafts and memory load independently, and a late message page retains live changes received during the read.
+An accepted `agent.markRead` receipt clears the unread flag for the same Agent revision even if SSE is still catching up. A newer Agent event wins. Drafts and memory load independently.
+
+After accepting a cached Host tree, the store can restore the Companion inbox from the same Host, data epoch and grant while the snapshot is pending. A fresh snapshot or scope purge supersedes this read. A Companion `cacheOnly` read warms scoped storage without opening the conversation or contacting the Host. Opening allows up to 32 ms for local messages. A silent startup restore allows up to 240 ms while connecting. A cold read requests the latest 12 messages on constrained connections, 20 on LAN or same-origin web connections, or 50 locally. Explicit limits, history and recovery keep their own page sizes. The cache stores the Host event cursor alongside the messages. Reopening asks for changes since that cursor and merges concurrent live events. Older cache entries without a cursor still display immediately and revalidate with a full page.
 
 An accepted `agent.answer` receipt settles the matching question in the open conversation immediately. The store leaves the event cursors intact and respects any withdrawal or answer already received. If both the receipt and event are still outstanding after 1.5 seconds on a live connection, the store reads that item once. A `request_closed` receipt also triggers a background check of that item if it is still pending, sharing any read in progress. Only a terminal Host item updates the conversation during these checks. The client never resends the answer or infers the outcome of the original command from this read.
 
@@ -400,7 +404,7 @@ Skill and package installations translate scoped workspace IDs for the owning Ho
 
 After a stream drops, the store resumes from its last applied durable event. A missed live delta may leave an item behind until a full item update arrives. The Host periodically flushes growing items during a turn and persists their final state on completion. If the Host rejects the cursor (`410`) or reports a new `x-ramulus-instance-id`, the store fetches a fresh snapshot and reloads active conversations. Companion message recovery preserves the loaded history window and limits recovery to three observed conversations per Host. Other Companion conversations revalidate when observed again. A committed send receipt retires its outbox entry. Unknown outcomes retain the original command ID for receipt recovery.
 
-The phone inbox calls `HostStore.restoreCachedCompanionDraft` to read a preview from the current Host, data epoch and grant. The read shares invalidation with the conversation cache. It never loads a transcript or sends a read receipt.
+The Companion list calls `HostStore.restoreCachedCompanionDraft` to read a preview from the current Host, data epoch and grant. The read shares invalidation with the conversation cache. It never loads a transcript or sends a read receipt. Local edits and clears update the subscribed view immediately. Their promises settle after the corresponding cache operation.
 
 Companion detail subscriptions track each Companion’s messages, trigger runs, notifications and cached memory. A change to one Companion preserves the scoped projections for other Companions on the same Host. Tree subscribers also receive the shared defaults and the records used by the graph and permissions views.
 
@@ -459,6 +463,26 @@ When the verified Host instance reports that its Computer daemon is unavailable,
 `HostClient` and `HostDirectory` also expose typed GenUI surface APIs (`publishAgentGenui`, `listAgentGenui`, `publishCompanionGenui`, `listCompanionGenui`, `getGenui` with conditional ETag/`304` caching and multi-Host ID routing).
 
 [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
+
+## Worktree requests and receipt recovery
+
+Use `workspaceSparseChoices` to list committed package paths and root directories for the selected ref. Pass the returned commit to the preview and as `expectedSparseCommit` on scoped creation. Use `workspaceSparsePlan` to preview tracked directories or committed package dependencies and `workspaceSparseCheckout` to inspect a checkout. The Host directory routes these reads by Workspace. Explicit sparse creation without a base refresh uses `/api/commands/worktree-sparse` with the usual command ID and receipt. An older Host's 404 yields `sparse_checkout_unavailable`. The SDK never retries as a full checkout. Ordinary commands retain their original URL.
+
+For a directory-only plan pass `{ packages: [], paths: ["src/api"] }`. Clients with resilient decoders that predate the `sparse` operation kind may skip these operation records and advance the event cursor with a diagnostic. Use an updated client to inspect or reconcile sparse operations.
+
+A `worktree.create` request with `refreshBase: true` uses `/api/commands/worktree-refresh`, including when it carries a sparse selection. This route uses the same command ID and receipt. A 404 becomes `worktree_refresh_unavailable` and stops the request so an older Host cannot silently create from an outdated ref.
+
+Send the reviewed commit and current cone paths in `worktree.sparse.add.review`. Reviewed directory or package additions and `worktree.deps.install` with `onlyIfMissing: true` use `/api/commands/worktree-expand`. A 404 stops the operation with `sparse_checkout_unavailable`. Preserve the original command ID and payload for receipt recovery. Unreviewed CLI additions and ordinary installs keep their existing route.
+
+`workspaceSparseFile` checks one repository-relative file on its owning Host. File additions use `/api/commands/worktree-expand-file` so older Hosts cannot discard the file check. A 404 ends the request without retrying a directory expansion.
+
+`worktreeDependencies(workspaceId, packages)` reads the current checkout and returns link counts and issues. Route the workspace through the same Host directory as `workspaceSparsePlan`. The optional install recipe identifies the lockfile blob and the filtered pnpm command. Never infer store availability from the lockfile alone.
+
+When present, `worktreeDependencies(...).paths` includes the committed package closure. With older Hosts, request `workspaceSparsePlan` at the checked commit if needed. Always read back the affected file or scope after a guarded addition, including when a receipt was recovered.
+
+Pass `workspaceId`, `packages` and the checked `commit` to `worktree.deps.prepare`. The SDK uses `POST /api/commands` with the long operation timeout. The SDK never retries it as the operator command `worktree.deps.install`, even on older Hosts. If the outcome is uncertain, recover the original receipt by command ID and payload.
+
+Match the receipt to the Workspace and commit. For `review_required`, inspect the reason. For `prepared` or `reused`, read `worktreeDependencies` again at the same commit. Local link status alone cannot verify that a package builds or runs.
 
 ## Regional standby
 

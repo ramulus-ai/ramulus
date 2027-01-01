@@ -37,10 +37,11 @@ import {
 } from "@ramulus/core";
 import { resolveLocalePreference, translateLoaded } from "@ramulus/i18n/runtime";
 import { use, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
-import { agentLogo } from "../assets.ts";
+import { agentLogo, fileIconImages, usesFileIcon } from "../assets.ts";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { HostContext } from "../host.tsx";
 import { TabVisibilityContext, useTabHidden } from "../shell/context.ts";
+import { displayHost } from "../workbench/browser/url-host.ts";
 import type { InlineTokenIconKind } from "../workbench/inline-token-icons.tsx";
 import { fileLocationSuffix } from "./file-reference.ts";
 import {
@@ -189,10 +190,42 @@ const UNDERSCORE_ENTITY_PREFIXES = ENTITY_ID_PREFIXES.filter((p) => p.endsWith("
 const CJK_STOP_PUNCT = "。，；：！？）】》」』、";
 
 const URI_TAIL = `(?:&amp;|[^&\\s<>\\)\\]"'\`,;${CJK_STOP_PUNCT}]|&(?!amp;))+`;
-export const DRAFT_URI_RE = new RegExp(
-  `(?:^|\\s)(\\[(?:\\\\.|[^\\]\\\\\\n])+\\]\\(ramulus://[^\\s)]+\\)|ramulus://${URI_TAIL})`,
+// Compact previews keep a Markdown alias and its destination in a single span, even in CJK prose.
+const PREVIEW_LINK = new RegExp(
+  String.raw`\[((?:\\.|[^[\]\\\n])+)\]\(((?:ramulus://|artifact:)[^\s)]+)\)|(?<![\w./%=-])(?:ramulus://|artifact:)${URI_TAIL}`,
   "gi",
 );
+
+export function* previewLinks(text: string) {
+  if (!/ramulus:\/\/|artifact:/i.test(text)) return;
+  for (const match of text.matchAll(PREVIEW_LINK)) {
+    const href = match[2] ?? trimEntityPunctuation(match[0]);
+    const target = parseRamulusUri(href);
+    if (!target) continue;
+    const label = match[1]?.replace(/\\([[\]\\`*_<>])/g, "$1");
+    const start = match.index;
+    yield { start, end: start + (match[2] ? match[0].length : href.length), href, target, label };
+  }
+}
+
+/** Plain-text cleanup would discard link destinations before a preview can resolve their icons. */
+export function preservePreviewLinks(text: string, format: (input: string) => string): string {
+  // Use one unused private-use character per link so ellipsis can never cut a marker in half.
+  const links = new Map<string, string>();
+  let masked = "";
+  let last = 0;
+  let next = 0xe000;
+  for (const { start, end } of previewLinks(text)) {
+    while (next <= 0xf8ff && text.includes(String.fromCharCode(next))) next++;
+    if (next > 0xf8ff) break;
+    const token = String.fromCharCode(next++);
+    masked += text.slice(last, start) + token;
+    links.set(token, text.slice(start, end));
+    last = end;
+  }
+  if (!links.size) return format(text);
+  return format(masked + text.slice(last)).replace(/[\uE000-\uF8FF]/g, (token) => links.get(token) ?? token);
+}
 
 const PROSE_TOKEN_RE = new RegExp(
   [
@@ -400,15 +433,15 @@ function computeEntityIndexTag(
     }
   }
   for (const cs of state?.computerSessions ?? []) {
-    sigParts.push(`cs:${cs.id}:${cs.state}:${cs.customTitle ?? cs.target.label ?? cs.target.appName ?? ""}`);
+    sigParts.push(`cs:${cs.id}:${cs.state}:${cs.customTitle ?? cs.name ?? cs.target.label ?? cs.target.appName ?? ""}`);
   }
   for (const tm of state?.terminals ?? []) {
     sigParts.push(
-      `tm:${tm.id}:${tm.running ? 1 : 0}:${tm.exitCode ?? ""}:${tm.customTitle ?? tm.oscTitle ?? tm.title}`,
+      `tm:${tm.id}:${tm.running ? 1 : 0}:${tm.exitCode ?? ""}:${tm.customTitle ?? tm.name ?? tm.oscTitle ?? tm.title}`,
     );
   }
   for (const br of state?.browserSessions ?? []) {
-    sigParts.push(`br:${br.id}:${br.state}:${br.customTitle ?? br.title}:${br.url ?? ""}`);
+    sigParts.push(`br:${br.id}:${br.state}:${br.customTitle ?? br.name ?? br.title}:${br.url ?? ""}`);
   }
   let histCount = 0;
   for (const hs of extraHistorySessions ?? []) {
@@ -1413,7 +1446,7 @@ export function resolveRamulusUriTarget(
 
     case "computer": {
       const cs = indexedEntity(index.computerSessions, target.sessionId, target.hostId);
-      const csLabel = cs?.customTitle || cs?.target.label || cs?.target.appName || undefined;
+      const csLabel = cs?.customTitle || cs?.name || cs?.target.label || cs?.target.appName || undefined;
       const label = pickLabel(explicitLabel, csLabel, target.sessionId);
       const rawId = unscopeIdentifier(cs?.id ?? target.sessionId);
       return {
@@ -1431,7 +1464,7 @@ export function resolveRamulusUriTarget(
 
     case "terminal": {
       const tm = indexedEntity(index.terminals, target.terminalId, target.hostId);
-      const tmLabel = tm?.customTitle || tm?.oscTitle || tm?.title || undefined;
+      const tmLabel = tm?.customTitle || tm?.name || tm?.oscTitle || tm?.title || undefined;
       const label = pickLabel(explicitLabel, tmLabel, target.terminalId);
       const rawId = unscopeIdentifier(tm?.id ?? target.terminalId);
       const statusTone: EntityStatusTone | undefined = tm
@@ -1458,7 +1491,7 @@ export function resolveRamulusUriTarget(
 
     case "browser": {
       const br = indexedEntity(index.browserSessions, target.sessionId, target.hostId);
-      const brLabel = br?.customTitle || br?.title || br?.url || undefined;
+      const brLabel = br?.customTitle || br?.name || br?.title || (br?.url ? displayHost(br.url) : undefined);
       const label = pickLabel(explicitLabel, brLabel, target.sessionId);
       const rawId = unscopeIdentifier(br?.id ?? target.sessionId);
       const statusTone: EntityStatusTone | undefined = br
@@ -1477,7 +1510,7 @@ export function resolveRamulusUriTarget(
         icon: "browser",
         label,
         ...(statusTone ? { statusTone } : {}),
-        tooltip: [brLabel ?? label, br?.url, br?.state, rawId].filter(Boolean).join(" · "),
+        tooltip: [brLabel ?? label, br?.state, rawId].filter(Boolean).join(" · "),
         uri: canonicalUri,
         rawId,
         found: Boolean(br),
@@ -1517,7 +1550,12 @@ export function resolveRamulusUriTarget(
     }
 
     case "diff": {
-      const name = target.path ? target.path.split("/").pop() || target.path : "Changes";
+      const name = target.path
+        ? target.path.split("/").pop() || target.path
+        : translateLoaded(
+            resolveLocalePreference(typeof document !== "undefined" ? document.documentElement.lang : undefined),
+            "right.changes",
+          );
       const label = pickLabel(explicitLabel, name, target.path ?? target.workspaceId);
       return {
         kind: "diff",
@@ -1547,13 +1585,14 @@ export function resolveRamulusUriTarget(
     case "pair":
     case "invite":
     case "share": {
+      const label = pickLabel(explicitLabel, undefined, "Ramulus");
       return {
         kind: "host",
         icon: "host",
-        label: explicitLabel?.trim() || "Ramulus Link",
-        tooltip: canonicalUri,
+        label,
+        tooltip: label,
         uri: canonicalUri,
-        rawId: canonicalUri,
+        rawId: "",
         found: true,
         target,
       };
@@ -1615,7 +1654,10 @@ export function resolveInlineRamulusIdentifier(
   // 1. Explicit `ramulus://...`, `artifact:...`
   const uriTarget = parseRamulusUri(trimmed);
   if (uriTarget) {
-    return resolveRamulusUriTarget(uriTarget, index);
+    const resolved = resolveRamulusUriTarget(uriTarget, index);
+    // A session's display name and navigation target may come from its owning Agent.
+    // Retain the session link for selection and context-menu copy.
+    return uriTarget.kind === "session" ? { ...resolved, uri: formatRamulusUri(uriTarget) } : resolved;
   }
 
   if (trimmed.length > 320) return null;
@@ -1678,21 +1720,19 @@ function escapeHtml(value: string): string {
   });
 }
 
-/**
- * Serializes a `ResolvedRamulusEntity` into an accessible, streaming-safe `.inline-material` capsule `<a>` tag
- * matching Ramulus's generous-radius visual language.
- */
-export function buildEntityChipHtml(
-  resolved: ResolvedRamulusEntity,
-  iconSvgHtml: string,
-  opts?: { rawHref?: string | undefined },
-): string {
-  const href = opts?.rawHref ?? resolved.uri;
+/** File paths select bundled artwork and never become image sources. */
+export function renderFileIconHtml(path: string): string {
+  return fileIconImages(path)
+    .map(({ className, src }) => `<img class="${className}" src="${escapeHtml(src)}" alt="" draggable="false" />`)
+    .join("");
+}
+
+/** Only bundled artwork may enter serialized message HTML. */
+export function renderEntityMarkHtml(resolved: ResolvedRamulusEntity, iconSvgHtml: string) {
+  if (usesFileIcon(resolved.kind, resolved.rawId)) return { html: renderFileIconHtml(resolved.rawId), hasLogo: false };
   const statusDot = resolved.statusTone
     ? `<span class="im-status-dot" data-tone="${escapeHtml(resolved.statusTone)}" aria-hidden="true"></span>`
     : "";
-  const badgeHtml = resolved.badge ? `<span class="im-badge">${escapeHtml(resolved.badge)}</span>` : "";
-  const kindCls = resolved.kind === "workspace" || resolved.kind === "worktree_op" ? "worktree" : resolved.kind;
   const execLogo =
     resolved.executor && (resolved.kind === "agent" || resolved.kind === "session")
       ? agentLogo(resolved.executor)
@@ -1700,12 +1740,25 @@ export function buildEntityChipHtml(
   const renderedIcon = execLogo
     ? `<img class="im-exec-img${execLogo.mono ? " is-mono" : ""}" src="${escapeHtml(execLogo.src)}" alt="" draggable="false" />`
     : iconSvgHtml;
+  return { html: renderedIcon + statusDot, hasLogo: Boolean(execLogo) };
+}
+
+/** Serializes a resolved reference into an accessible, streaming-safe inline link. */
+export function buildEntityChipHtml(
+  resolved: ResolvedRamulusEntity,
+  iconSvgHtml: string,
+  opts?: { rawHref?: string | undefined },
+): string {
+  const href = opts?.rawHref ?? resolved.uri;
+  const badgeHtml = resolved.badge ? `<span class="im-badge">${escapeHtml(resolved.badge)}</span>` : "";
+  const kindCls = resolved.kind === "workspace" || resolved.kind === "worktree_op" ? "worktree" : resolved.kind;
+  const mark = renderEntityMarkHtml(resolved, iconSvgHtml);
   const classes = [
     "inline-material",
     "is-entity",
     `is-${escapeHtml(kindCls)}`,
     "has-ico",
-    execLogo ? "has-exec-logo" : "",
+    mark.hasLogo ? "has-exec-logo" : "",
     resolved.found ? "is-live" : "is-unresolved",
     resolved.isNativeOnly ? "is-native-session" : "",
     resolved.isPriorNativeSession ? "is-prior-session" : "",
@@ -1713,5 +1766,5 @@ export function buildEntityChipHtml(
     .filter(Boolean)
     .join(" ");
 
-  return `<a href="#" class="${classes}" data-ramulus-href="${escapeHtml(href)}" data-ramulus-kind="${escapeHtml(resolved.kind)}" data-ramulus-id="${escapeHtml(resolved.rawId)}" title="${escapeHtml(resolved.tooltip)}"><span class="im-ico" aria-hidden="true">${renderedIcon}${statusDot}</span><span class="im-lbl">${escapeHtml(resolved.label)}</span>${badgeHtml}</a>`;
+  return `<a href="#" class="${classes}" data-ramulus-href="${escapeHtml(href)}" data-ramulus-kind="${escapeHtml(resolved.kind)}" data-ramulus-id="${escapeHtml(resolved.rawId)}" title="${escapeHtml(resolved.tooltip)}"><span class="im-ico" aria-hidden="true">${mark.html}</span><span class="im-lbl">${escapeHtml(resolved.label)}</span>${badgeHtml}</a>`;
 }

@@ -81,7 +81,12 @@ import {
   resolveModelSwitchTier,
   resolvePreferredModelConfig,
 } from "../state/composer-memory.ts";
-import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import {
+  type DraftMaterial,
+  draftBlobStore,
+  reviewedDraftDefault,
+  revokeDraftMaterialUrls,
+} from "../state/draft-store.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
 import { resolveShortcutEvent } from "../state/shortcuts.ts";
@@ -163,7 +168,7 @@ import { PlanDock } from "./PlanDock.tsx";
 import { useImageLightbox } from "./rich/ImageLightbox.tsx";
 import { isLocalMediaHost, isSaveDataEnabled, shouldLoadFullInlineAttachment } from "./rich/image-policy.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
-import { UserMessageContent } from "./UserMessageContent.tsx";
+import { CompactInlineText, UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 import { useComposerDictation } from "./use-composer-dictation.ts";
 import {
@@ -285,10 +290,12 @@ export interface ComposerProps {
     offlineQueueable?: boolean;
     allowEditing?: boolean;
     action?: { label: string; run: (() => void) | "permissions" };
+    secondaryAction?: { label: string; run: () => void };
   } | null;
   newDraft?: boolean;
   startLabel?: string;
   contextUsage?: Agent["lastContextUsage"];
+  draftAccountPreview?: string | null;
   draftAuth?: import("@ramulus/core").AgentAuthOverride | null | undefined;
   /** Open the destination picker on submit, keeping the editable draft intact. */
   onSendReviewRequired?: (() => void) | undefined;
@@ -839,7 +846,19 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         const tokensChanged = nextTokens !== undefined && !sameMentionTokens(curTokens, nextTokens);
         if (!textChanged && !tokensChanged) return {};
         const patch: Partial<UiState> = {};
-        if (textChanged) patch.drafts = { ...s.drafts, [p.target]: v };
+        if (textChanged) {
+          patch.drafts = { ...s.drafts, [p.target]: v };
+          // Pin or release the account with the text, before the first keystroke paints.
+          // A pending send still owns its review until the receipt is reconciled.
+          if (p.draftAccountPreview !== undefined && !s.submissions[p.target] && Boolean(curDraft) !== Boolean(v)) {
+            const current = composerOf(s, p.target);
+            const hasInput = Boolean(v || s.draftMaterials[p.target]?.length);
+            const reviewedDefault = reviewedDraftDefault(current, hasInput, p.draftAccountPreview);
+            if (reviewedDefault !== (current.reviewedDefault ?? null)) {
+              patch.comp = { ...s.comp, [p.target]: { ...current, reviewedDefault } };
+            }
+          }
+        }
         if (tokensChanged) {
           const map = { ...s.draftTokens };
           if (nextTokens.length === 0) delete map[p.target];
@@ -848,7 +867,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         }
         return patch;
       }),
-    [p.target, ui],
+    [p.draftAccountPreview, p.target, ui],
   );
 
   const updateMaterials = useCallback(
@@ -1682,10 +1701,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       preparingTarget.current = controller;
       setPreparingWorkspace(true);
       submission.setError(null);
+      const initialScope = api.host.scopeForResource?.(p.workspaceId);
+      const authority = initialScope ? cacheScopeKey(initialScope) : null;
       const unchanged = () => {
         const latest = ui.getState();
+        const scope = api.host.scopeForResource?.(overrideWorkspaceId ?? p.workspaceId);
         return (
           !controller.signal.aborted &&
+          (scope ? cacheScopeKey(scope) : null) === authority &&
           (latest.drafts[p.target] ?? "") === draft &&
           (latest.draftMaterials[p.target] ?? EMPTY_MATERIALS) === sendMaterials &&
           (latest.comp[p.target]?.workspaceId ?? p.workspaceId) === (overrideWorkspaceId ?? p.workspaceId)
@@ -2228,7 +2251,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 return (
                   <div key={item.id} className="outbox-row" data-status={item.status}>
                     <div className="outbox-copy">
-                      <span className="outbox-text ell">{item.text || "—"}</span>
+                      <span className="outbox-text ell">
+                        <CompactInlineText text={item.text || "—"} mentions={item.mentions} />
+                      </span>
                       {(isFailed || unconfirmed) && item.error ? (
                         <span className="outbox-err ell" role="alert">
                           {item.error}
@@ -2660,10 +2685,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         }
                       }}
                     >
-                      <span className={`material-symbol${isFileSnippet ? " is-file-icon" : ""}`}>
+                      <span className={`material-symbol${isFileSnippet || mat.kind === "file" ? " is-file-icon" : ""}`}>
                         {mat.kind === "file" && mat.status === "uploading" ? (
                           <span className="spin" />
-                        ) : isFileSnippet ? (
+                        ) : isFileSnippet || mat.kind === "file" ? (
                           <FileIcon name={snippetBaseName} />
                         ) : (
                           <Icon name={iconName} />
@@ -3392,6 +3417,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   {p.blocked.action.label}
                 </button>
               ) : null}
+              {p.blocked.secondaryAction && (
+                <button type="button" className="link-btn" onClick={p.blocked.secondaryAction.run}>
+                  {p.blocked.secondaryAction.label}
+                </button>
+              )}
             </div>
           ) : showReadiness && exec ? (
             <div className={probing ? "blocked-note" : "blocked-note err"} role="status">

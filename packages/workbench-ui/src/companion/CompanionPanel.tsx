@@ -7,7 +7,6 @@ import { RevealFileButton } from "../workbench/rich/FileActions.tsx";
 import "./companion-dest-styles.ts";
 import {
   type CompanionArtifact,
-  type CompanionDelegation,
   type CompanionMatter,
   type CompanionPublicMessage,
   type CompanionSummary,
@@ -18,23 +17,12 @@ import {
   companionPreviewText,
   defaultCompanionExecutor,
   type FileEntry,
-  isCompanionLibraryEntryEnabled,
 } from "@ramulus/core";
-import {
-  Component,
-  type ErrorInfo,
-  memo,
-  type ReactNode,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { Component, type ErrorInfo, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { scheduleKey } from "../destinations/plan-time.ts";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { keyType } from "../shell/api.ts";
@@ -44,7 +32,9 @@ import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
 import { findExecutorByRawKey } from "../state/composer-memory.ts";
 import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { KeepAlivePanels, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
+import { KeepAlivePanels, usePanelVisible, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
+import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
+import { ServiceBrandSvg } from "../ui/ServiceBrandIcon.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
@@ -61,11 +51,13 @@ import {
   companionArtifactIcon,
 } from "./CompanionArtifactPreviewModal.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
-import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
+import { CompanionDelegationCard, delegationTone } from "./CompanionDelegationCard.tsx";
 import { openCompanionDelegationWizard } from "./CompanionDelegationWizard.tsx";
 import { CompanionStatusLabel, useCompanionStatus } from "./CompanionList.tsx";
 import { newMatterFromPanel } from "./CompanionMatterDialog.tsx";
+import { PanelRow, WorkSubtitle } from "./CompanionPanelRow.tsx";
 import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
+import { CompanionSkillList } from "./CompanionSkillList.tsx";
 import { CompanionTabButton } from "./CompanionTabButton.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
@@ -74,20 +66,21 @@ import { useWorkerWorkspaces, WorkerWorkspaceLink, workerDestination } from "./C
 import { CompanionWorkspacesPane } from "./CompanionWorkspacesPane.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
-import { recentCompanionTurns, unarchivedCompanionMatters } from "./companion-panel-model.ts";
-import { formatShortDuration, turnStatusKey, workerDisplayStatus } from "./display-status.ts";
+import { companionWorkItems, recentCompanionTurns } from "./companion-panel-model.ts";
+import { sameCompanionRef } from "./companion-ref.ts";
+import { formatShortDuration, isBackgroundTurnActive, turnStatusKey, workerDisplayStatus } from "./display-status.ts";
 import {
   companionMatterDropKey,
   companionStudioKey,
   companionTabKeyForView,
   companionTurnKey,
+  openCompanionSkillMarket,
   openCompanionViewTab,
 } from "./keys.ts";
 import { useMatterStatus } from "./matter-status.ts";
 import { reminderSourceLabel, reminderState } from "./reminder-status.ts";
 import {
   companionWorkError,
-  rawCompanionId,
   toCompanionRef,
   useCompanionActions,
   useCompanionArtifacts,
@@ -106,6 +99,7 @@ import {
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
 import { useCompanionComposio } from "./use-companion-composio.ts";
+import { useCompanionSkills } from "./use-companion-skills.ts";
 
 function useActiveCompanion(): CompanionSummary | null {
   const { selectedCompanion, primaryCompanion } = useCompanionsDirectory();
@@ -238,7 +232,7 @@ export const CompanionPanel = memo(function CompanionPanel({
                 title={t("companion.panel.errorTitle")}
                 retryLabel={t("common.retry")}
               >
-                <CompanionWorkDelegationsPane key={companion.companionId} companion={companion} />
+                <CompanionWorkPane key={companion.companionId} companion={companion} />
               </PanelErrorBoundary>
             ),
           },
@@ -250,7 +244,10 @@ export const CompanionPanel = memo(function CompanionPanel({
                 title={t("companion.panel.errorTitle")}
                 retryLabel={t("common.retry")}
               >
-                <CompanionCapabilitySummaryPane key={companion.companionId} companion={companion} />
+                <CompanionCapabilityPane
+                  key={JSON.stringify([companion.hostId, companion.dataEpoch, companion.companionId])}
+                  companion={companion}
+                />
               </PanelErrorBoundary>
             ),
           },
@@ -295,132 +292,6 @@ export const CompanionPanel = memo(function CompanionPanel({
 
 // ── Shared right-sidebar primitives ───────────────────────────────────────────
 
-function PanelSection({
-  title,
-  count,
-  tone,
-  defaultOpen = true,
-  reveal = false,
-  actions,
-  children,
-}: {
-  title: string;
-  count?: number;
-  tone?: "attention" | "working";
-  defaultOpen?: boolean;
-  reveal?: boolean;
-  actions?: ReactNode;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  useLayoutEffect(() => {
-    if (reveal) setOpen(true);
-  }, [reveal]);
-  return (
-    <section className="companion-sec" data-tone={tone}>
-      <div className="companion-sec-head">
-        <button type="button" className="companion-sec-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          <span className="companion-sec-title">{title}</span>
-          {count !== undefined ? <span className="companion-sec-count num">{count}</span> : null}
-          <span className="companion-sec-chev" data-open={open ? "true" : undefined} aria-hidden="true">
-            <Icon name="chev" cls="xs" />
-          </span>
-        </button>
-        {actions ? <span className="companion-sec-acts">{actions}</span> : null}
-      </div>
-      <SidebarCollapse open={open} instant={reveal}>
-        <div className="companion-sec-body">{children}</div>
-      </SidebarCollapse>
-    </section>
-  );
-}
-
-function PanelRow({
-  tabKey,
-  icon,
-  iconTone,
-  spinning = false,
-  title,
-  subtitle,
-  related,
-  tooltip,
-  meta,
-  dimmed = false,
-  actions,
-  onClick,
-  onContextMenu,
-  rowRef,
-}: {
-  tabKey?: string | undefined;
-  icon: IconName | React.ReactElement;
-  iconTone?: "attention" | "working" | "ok" | "error" | "brand" | "muted" | undefined;
-  spinning?: boolean | undefined;
-  title: string;
-  subtitle?: string | undefined;
-  related?: ReactNode;
-  tooltip?: string | undefined;
-  meta?: ReactNode;
-  dimmed?: boolean | undefined;
-  actions?: ReactNode;
-  onClick?: (() => void) | undefined;
-  onContextMenu?: ((e: React.MouseEvent<HTMLElement>) => void) | undefined;
-  rowRef?: React.Ref<HTMLDivElement> | undefined;
-}) {
-  const hasActions = Boolean(actions);
-  const leading =
-    typeof icon === "string" ? (
-      <span className="companion-orow-ic" data-tone={iconTone} aria-hidden="true">
-        {spinning ? <span className="companion-orow-spin" /> : <Icon name={icon} cls="xs" />}
-      </span>
-    ) : (
-      icon
-    );
-  const content = (
-    <>
-      {leading}
-      <span className="companion-orow-copy">
-        <span className="companion-orow-title ell">{title}</span>
-        {subtitle ? <span className="companion-orow-sub ell">{subtitle}</span> : null}
-      </span>
-      {meta !== undefined && meta !== null ? <span className="companion-orow-meta num">{meta}</span> : null}
-    </>
-  );
-
-  const main = (
-    <div
-      ref={rowRef}
-      tabIndex={rowRef !== undefined ? -1 : undefined}
-      className="companion-orow"
-      data-dimmed={dimmed ? "true" : undefined}
-      data-has-actions={hasActions ? "true" : undefined}
-      title={tooltip ?? title}
-    >
-      {onClick ? (
-        <CompanionTabButton
-          tabKey={tabKey}
-          dragTitle={title}
-          className="companion-orow-main"
-          onClick={onClick}
-          onContextMenu={onContextMenu}
-        >
-          {content}
-        </CompanionTabButton>
-      ) : (
-        <div className="companion-orow-main">{content}</div>
-      )}
-      {actions ? <span className="companion-orow-acts">{actions}</span> : null}
-    </div>
-  );
-  return related ? (
-    <div className="companion-related-row">
-      {main}
-      {related}
-    </div>
-  ) : (
-    main
-  );
-}
-
 function WorkerPanelRow({
   companion,
   worker,
@@ -447,7 +318,18 @@ function WorkerPanelRow({
       rowRef={rowRef}
       icon={<CompanionWorkAvatar companion={companion} status={status} showMark={false} />}
       title={worker.title}
-      subtitle={worker.workspaceRef ? undefined : (worker.latestProgress ?? undefined)}
+      subtitle={
+        overview ? (
+          worker.workspaceRef ? undefined : (
+            worker.latestProgress
+          )
+        ) : (
+          <WorkSubtitle icon="clock" label={t("companion.worker.title")}>
+            {t(`companion.worker.status.${status}`)}
+            {!worker.workspaceRef && worker.latestProgress ? ` · ${worker.latestProgress}` : null}
+          </WorkSubtitle>
+        )
+      }
       related={
         worker.workspaceRef ? (
           <WorkerWorkspaceLink
@@ -458,7 +340,7 @@ function WorkerPanelRow({
         ) : null
       }
       tooltip={worker.latestProgress ?? worker.title}
-      meta={t(`companion.worker.status.${status}`)}
+      meta={overview ? t(`companion.worker.status.${status}`) : undefined}
       tabKey={tabKey}
       onClick={tabKey || overview ? open : undefined}
       actions={actions}
@@ -544,7 +426,10 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
   const turnState = useCompanionTurns(companion.companionId, 40);
   const delegationState = useCompanionDelegations(companion.companionId);
   const { turns } = turnState;
-  const { delegations, replyDelegation } = delegationState;
+  const self = toCompanionRef(companion);
+  const delegations = delegationState.delegations.filter(
+    (d) => sameCompanionRef(d.fromCompanion, self) || sameCompanionRef(d.toCompanion, self),
+  );
   const matterState = useCompanionMatters(companion.companionId, { visible: true });
   const { matters, resolveMatter } = matterState;
   const recentTurns = useMemo(() => recentCompanionTurns(turns), [turns]);
@@ -604,15 +489,25 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
   } else if (route.kind === "delegation") {
     const del = delegations.find((d) => d.delegationId === route.delegationId) ?? null;
     detail = (
-      <DelegationDetailPane
-        del={del}
-        onBack={() => setRoute({ kind: "overview" })}
-        onReply={async (delegationId, text) => {
-          const res = await replyDelegation(delegationId, text);
-          if (!res.error) setRoute({ kind: "overview" });
-          return res;
-        }}
-      />
+      <div className="companion-page">
+        <PageBar title={t("companion.inspector.delegations")} onBack={() => setRoute({ kind: "overview" })} />
+        <div className="companion-page-body companion-detail-pane">
+          {del ? (
+            <CompanionDelegationCard
+              delegation={del}
+              currentCompanionId={companion.companionId}
+              currentHostId={companion.hostId}
+              targets={delegationState.targets}
+              variant="panel"
+              onReply={delegationState.replyDelegation}
+              onCancel={delegationState.cancelDelegation}
+              onOpenArtifact={(relPath) => openFile(relPath, { companionId: companion.companionId })}
+            />
+          ) : (
+            <p className="companion-quiet-note">{t("companion.delegate.unavailable")}</p>
+          )}
+        </div>
+      </div>
     );
   } else if (route.kind === "matter") {
     const matter = matters.find((m) => m.matterId === route.matterId) ?? null;
@@ -654,7 +549,8 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
             <ActivityOverview
               companion={companion}
               turnState={turnState}
-              delegationState={delegationState}
+              delegationState={{ ...delegationState, delegations }}
+              onOpenDelegation={(delegationId) => setRoute({ kind: "delegation", delegationId })}
               matterState={matterState}
               onOpenMatter={(matterId) => setRoute({ kind: "matter", matterId })}
               questions={questions}
@@ -688,7 +584,7 @@ function CompanionHeroCard({
   const t = useT();
   const status = useCompanionStatus(companion);
   const summary = useCompanionSummary(toCompanionRef(companion));
-  const { setView, openStudio, pauseCompanion, resumeCompanion } = useCompanionActions();
+  const { setView, openStudio, deleteCompanion } = useCompanionActions();
   const { patted, patTier, squished, bubble, pat, pressHandlers } = usePatReaction(
     summary.species.id,
     summary.locale,
@@ -699,7 +595,6 @@ function CompanionHeroCard({
     needsAttention && status.pose !== "sleeping" && status.pose !== "failed" ? "waiting" : status.pose,
     turns,
   );
-  const isPaused = companion.status === "paused";
   const metaParts = [runtimeLabel, showHost ? hostName : ""].filter(Boolean);
 
   return (
@@ -768,27 +663,15 @@ function CompanionHeroCard({
           >
             <Icon name="sliders" cls="xs" />
           </CompanionTabButton>
-          {isPaused ? (
-            <button
-              type="button"
-              className="ibtn sm is-accent"
-              aria-label={t("companion.enableNow")}
-              data-tip={t("companion.enableNow")}
-              onClick={() => void resumeCompanion(companion.companionId)}
-            >
-              <Icon name="play" cls="xs" />
-            </button>
-          ) : companion.status !== "archived" ? (
-            <button
-              type="button"
-              className="ibtn sm"
-              aria-label={t("companion.cfg.pauseAction")}
-              data-tip={t("companion.cfg.pauseAction")}
-              onClick={() => void pauseCompanion(companion.companionId)}
-            >
-              <Icon name="pause" cls="xs" />
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="ibtn sm"
+            aria-label={t("common.delete")}
+            data-tip={t("common.delete")}
+            onClick={() => void deleteCompanion(companion.companionId)}
+          >
+            <Icon name="trash" cls="xs" />
+          </button>
         </div>
       </div>
 
@@ -816,12 +699,30 @@ function MatterReadState({ state }: { state: ReturnType<typeof useCompanionMatte
   return state.hasData ? null : <SurfacePending variant="lines" labelKey="common.loading" />;
 }
 
+function DelegationReadState({ state }: { state: ReturnType<typeof useCompanionDelegations> }) {
+  const t = useT();
+  if (state.error) {
+    return (
+      <div className="notice err" role="alert">
+        <span>
+          {t("companion.inspector.delegations")} · {state.error}
+        </span>
+        <button className="btn xs" type="button" onClick={() => void state.refresh()}>
+          {t("common.retry")}
+        </button>
+      </div>
+    );
+  }
+  return state.hasData ? null : <SurfacePending variant="lines" labelKey="common.loading" />;
+}
+
 function ActivityOverview({
   companion,
   turnState,
   delegationState,
   matterState,
   onOpenMatter,
+  onOpenDelegation,
   questions,
   onOpenHistory,
   onOpenQuestion,
@@ -831,6 +732,7 @@ function ActivityOverview({
   delegationState: ReturnType<typeof useCompanionDelegations>;
   matterState: ReturnType<typeof useCompanionMatters>;
   onOpenMatter: (matterId: string) => void;
+  onOpenDelegation: (delegationId: string) => void;
   questions: readonly CompanionPublicMessage[];
   onOpenHistory: () => void;
   onOpenQuestion: (messageId: string) => void;
@@ -852,14 +754,17 @@ function ActivityOverview({
   const showHost = hostGroups.length > 1;
 
   const waiting = delegations.filter((d) => d.status === "needs_input");
-  const liveDelegations = delegations.filter(
-    (d) => d.status === "pending_delivery" || d.status === "accepted" || d.status === "running",
-  );
+  const liveDelegations = delegations.filter((d) => delegationTone(d.status) === "working");
+  const pastDelegations = delegations
+    .filter((d) => d.status !== "needs_input" && delegationTone(d.status) !== "working")
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const background = turns.filter(isBackgroundTurnActive);
   const recentTurns = useMemo(() => recentCompanionTurns(turns), [turns]);
+  const historyPreview = recentTurns.filter((turn) => turn !== activeTurn && !isBackgroundTurnActive(turn));
 
   const blocked = matterState.matters.filter((m) => m.status === "blocked");
   const needsCount = permissions.length + questions.length + waiting.length + blocked.length;
-  const progressCount = (activeTurn ? 1 : 0) + liveWorkers.length + liveDelegations.length;
+  const progressCount = (activeTurn ? 1 : 0) + background.length + liveWorkers.length + liveDelegations.length;
 
   const openGraph = (coordinationId: string | null) => {
     if (coordinationId) api.openTab(graphKey(coordinationId), { dest: "companion", beside: true });
@@ -994,6 +899,14 @@ function ActivityOverview({
                   }
                 />
               ) : null}
+              {background.map((turn) => (
+                <TurnRow
+                  key={turn.turnId}
+                  companionId={companion.companionId}
+                  turn={turn}
+                  onOpen={() => peekRun(turn.turnId, companion.companionId)}
+                />
+              ))}
               {liveWorkers.map((w) => (
                 <WorkerPanelRow
                   key={w.workerId}
@@ -1051,12 +964,60 @@ function ActivityOverview({
         ) : null}
 
         <MatterReadState state={matterState} />
-        {matterState.hasData && !matterState.error && needsCount === 0 && progressCount === 0 ? (
-          <section className="companion-panel-card companion-all-clear-card">
-            <div className="companion-panel-card-title" title={t("companion.panel.allClearSub")}>
-              <Icon name="check" cls="xs" />
-              <span>{t("companion.panel.allClear")}</span>
+        <DelegationReadState state={delegationState} />
+        {pastDelegations.length > 0 ? (
+          <section
+            className="companion-panel-card companion-delegations-card"
+            aria-label={t("companion.inspector.delegations")}
+          >
+            <button
+              type="button"
+              className="companion-panel-card-head companion-panel-card-link"
+              onClick={() => openPanel("work")}
+            >
+              <span className="companion-panel-card-title">
+                {t("companion.inspector.delegations")}
+                <span className="companion-sec-count num">{pastDelegations.length.toLocaleString(locale)}</span>
+              </span>
+              <span className="companion-panel-card-head-side">
+                {t("companion.panel.work")}
+                <Icon name="chev" cls="xs" />
+              </span>
+            </button>
+            <div className="companion-sec-body">
+              {pastDelegations.slice(0, 3).map((del) => {
+                const tone = delegationTone(del.status);
+                const direction = sameCompanionRef(del.fromCompanion, toCompanionRef(companion))
+                  ? t("companion.panel.outboundDelegations")
+                  : t("companion.panel.inboundDelegations");
+                return (
+                  <PanelRow
+                    key={del.delegationId}
+                    icon={tone === "ok" ? "check" : tone === "error" ? "info" : "x"}
+                    iconTone={tone}
+                    title={del.title}
+                    subtitle={[direction, t(`companion.delegate.status.${del.status}`)].join(" · ")}
+                    meta={formatShortWhen(del.updatedAt, locale)}
+                    onClick={() => onOpenDelegation(del.delegationId)}
+                  />
+                );
+              })}
             </div>
+          </section>
+        ) : null}
+        {matterState.hasData &&
+        !matterState.error &&
+        delegationState.hasData &&
+        !delegationState.error &&
+        needsCount === 0 &&
+        progressCount === 0 ? (
+          <section className="companion-panel-card companion-all-clear-card">
+            {!pastDelegations.some((d) => d.status === "unknown") && (
+              <div className="companion-panel-card-title" title={t("companion.panel.allClearSub")}>
+                <Icon name="check" cls="xs" />
+                <span>{t("companion.panel.allClear")}</span>
+              </div>
+            )}
             <div className="companion-action-grid companion-quick-strip">
               <button
                 type="button"
@@ -1114,7 +1075,7 @@ function ActivityOverview({
                 </span>
               </button>
               <div className="companion-sec-body">
-                {recentTurns.slice(0, 3).map((turn) => (
+                {historyPreview.slice(0, 3).map((turn) => (
                   <TurnRow
                     key={turn.turnId}
                     companionId={companion.companionId}
@@ -1194,70 +1155,6 @@ function QuestionDetailPane({
             <button type="button" className="link-btn companion-detail-link" onClick={onOpenInTalk}>
               {t("companion.panel.openInTalk")}
             </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function DelegationDetailPane({
-  del,
-  onBack,
-  onReply,
-}: {
-  del: CompanionDelegation | null;
-  onBack: () => void;
-  onReply: (delegationId: string, text: string) => Promise<{ error: string | null }>;
-}) {
-  const t = useT();
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-  const submit = () => {
-    if (!del) return;
-    const text = draft.trim();
-    if (!text) return;
-    setBusy(true);
-    void onReply(del.delegationId, text)
-      .then((res) => {
-        if (!res.error) setDraft("");
-      })
-      .finally(() => setBusy(false));
-  };
-  return (
-    <div className="companion-page">
-      <PageBar title={del?.title ?? t("companion.panel.needsYou")} onBack={onBack} />
-      <div className="companion-page-body companion-detail-pane">
-        {!del ? (
-          <p className="companion-quiet-note">{t("companion.panel.allClear")}</p>
-        ) : (
-          <>
-            <div className="companion-detail-meta">
-              <span>{t(`companion.delegate.mode.${del.transportMode}`)}</span>
-            </div>
-            {del.needsInputPrompt ? <p className="companion-detail-prose">{del.needsInputPrompt}</p> : null}
-            <form
-              className="companion-reply"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submit();
-              }}
-            >
-              <input
-                className="input"
-                placeholder={t("companion.delegate.reply")}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="companion-reply-send"
-                aria-label={t("companion.delegate.reply")}
-                disabled={!draft.trim() || busy}
-              >
-                {busy ? <span className="spin" /> : <Icon name="arrowUp" cls="sm" />}
-              </button>
-            </form>
           </>
         )}
       </div>
@@ -1375,49 +1272,73 @@ function TurnRow({ companionId, turn, onOpen }: { companionId: string; turn: Com
   );
 }
 
-// ── Flat Tab 3: Matters, Workers & Delegations ────────────────────────────────
+const WORK_PAGE_SIZE = 20;
 
-function CompanionWorkDelegationsPane({ companion }: { companion: CompanionSummary }) {
+function CompanionWorkPane({ companion }: { companion: CompanionSummary }) {
   const api = useShell();
   const t = useT();
   const { setView, openFile } = useCompanionActions();
   const matterState = useCompanionMatters(companion.companionId, { visible: true });
   const { matters, resolveMatter } = matterState;
   const reportFailure = useCompanionWorkFeedback();
-  const { workers, startWorker, sendWorker, stopWorker, archiveWorker } = useCompanionWorkers(companion.companionId);
+  const workerState = useCompanionWorkers(companion.companionId);
+  const { workers, startWorker, sendWorker, stopWorker, archiveWorker } = workerState;
   const workerWorkspaces = useWorkerWorkspaces(companion);
-  const { delegations, targets, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
+  const delegationState = useCompanionDelegations(companion.companionId);
+  const { delegations, targets, replyDelegation, cancelDelegation } = delegationState;
 
   const matterStatus = useMatterStatus(companion.companionId, workers, delegations);
-  const unarchivedMatters = useMemo(() => unarchivedCompanionMatters(matters), [matters]);
-  const openMatters = unarchivedMatters.filter((m) => m.status === "active" || m.status === "blocked");
+  const items = useMemo(
+    () => companionWorkItems(companion, matters, workers, delegations),
+    [companion, matters, workers, delegations],
+  );
+  const visible = usePanelVisible();
+  const [limit, setLimit] = useState(WORK_PAGE_SIZE);
+  const scroller = useRef<HTMLDivElement>(null);
+  const more = useRef<HTMLDivElement>(null);
+  const hasMore = limit < items.length;
+  useEffect(() => {
+    const node = more.current;
+    if (!visible || !node || !hasMore || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting))
+          setLimit((current) => Math.max(current, limit + WORK_PAGE_SIZE));
+      },
+      { root: scroller.current, rootMargin: "0px 0px 128px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [visible, hasMore, limit]);
+
   const target = useUi((s) => s.companionWorkerTarget);
   const targetId = target?.companionId === companion.companionId && !target.matterId ? target.workerId : null;
-  const liveWorkers = workers.filter((w) => w.status !== "stopped" && w.status !== "archived");
+  const targetIndex = targetId ? items.findIndex((row) => row.kind === "worker" && row.item.workerId === targetId) : -1;
   const targetRow = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!targetId) return;
+    if (!visible || targetIndex < 0) return;
+    // A jump from Talk or Projects can target a later page, even before the first read finishes.
+    if (targetIndex >= limit) {
+      setLimit(targetIndex + 1);
+      return;
+    }
     const frame = requestAnimationFrame(() => {
-      targetRow.current?.scrollIntoView({ block: "nearest" });
-      targetRow.current?.focus({ preventScroll: true });
-      if (api.ui.getState().companionWorkerTarget === target) {
-        api.ui.getState().set(() => ({ companionWorkerTarget: null }));
-      }
+      const row = targetRow.current;
+      if (!row || api.ui.getState().companionWorkerTarget !== target) return;
+      row.scrollIntoView({ block: "nearest" });
+      row.focus({ preventScroll: true });
+      api.ui.getState().set(() => ({ companionWorkerTarget: null }));
     });
     return () => cancelAnimationFrame(frame);
-  }, [api.ui, target, targetId]);
-  const rawSelfId = rawCompanionId(companion.companionId);
-  const outbound = delegations.filter(
-    (d) => rawCompanionId(d.fromCompanion.companionId) === rawSelfId && d.fromCompanion.hostId === companion.hostId,
-  );
-  const inbound = delegations.filter(
-    (d) => rawCompanionId(d.toCompanion.companionId) === rawSelfId && d.toCompanion.hostId === companion.hostId,
-  );
+  }, [api.ui, target, targetIndex, limit, visible]);
 
+  const reads = [matterState, workerState, delegationState];
+  const pending = reads.some((state) => !state.hasData && !state.error);
+  const empty = !items.length && !pending && !reads.some((state) => state.error);
   return (
-    <div className="companion-activity">
+    <div ref={scroller} className="companion-activity">
       <div className="companion-activity-body">
-        <div className="companion-action-grid">
+        <div className="companion-work-tools companion-action-grid">
           <button
             type="button"
             className="btn sm"
@@ -1434,183 +1355,158 @@ function CompanionWorkDelegationsPane({ companion }: { companion: CompanionSumma
             <Icon name="reply" cls="sm" />
             <span>{t("companion.panel.newDelegation")}</span>
           </button>
+          <CompanionTabButton
+            tabKey={companionTabKeyForView(companion.companionId, "matters")}
+            dragTitle={t("companion.view.matters")}
+            className="ibtn sm"
+            aria-label={t("companion.view.matters")}
+            data-tip={t("companion.view.matters")}
+            onClick={() => setView("matters", { companionId: companion.companionId })}
+          >
+            <Icon name="list" cls="sm" />
+          </CompanionTabButton>
         </div>
-
-        <PanelSection
-          title={t("companion.panel.matters")}
-          {...(matterState.hasData ? { count: openMatters.length } : {})}
-          actions={
-            <CompanionTabButton
-              tabKey={companionTabKeyForView(companion.companionId, "matters")}
-              dragTitle={t("companion.view.matters")}
-              className="ibtn sm"
-              aria-label={t("companion.view.matters")}
-              data-tip={t("companion.view.matters")}
-              onClick={() => setView("matters", { companionId: companion.companionId })}
-            >
-              <Icon name="arrowDiag" cls="xs" />
-            </CompanionTabButton>
-          }
-        >
-          <MatterReadState state={matterState} />
-          {openMatters.length === 0 && matterState.hasData && !matterState.error ? (
-            <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p>
-          ) : (
-            openMatters.map((m) => (
-              <PanelRow
-                key={m.matterId}
-                tabKey={companionMatterDropKey(companion.companionId, m.slug)}
-                icon={<CompanionWorkAvatar companion={companion} status={m.status} />}
-                title={m.title}
-                tooltip={m.fileRelPath}
-                meta={t(matterStatus(m))}
-                onClick={() => {
-                  setView("matters", { companionId: companion.companionId, matterSlug: m.slug });
-                }}
-                actions={
-                  <>
-                    {m.fileRelPath ? (
-                      <CompanionTabButton
-                        tabKey={fileKey(companionFsWorkspaceId(companion.companionId), m.fileRelPath)}
-                        dragTitle={m.fileRelPath}
-                        className="ibtn sm"
-                        aria-label={t("genui.kit.open")}
-                        data-tip={t("genui.kit.open")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openFile(m.fileRelPath, { companionId: companion.companionId });
-                        }}
-                      >
-                        <Icon name="file" cls="xs" />
-                      </CompanionTabButton>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="ibtn sm"
-                      aria-label={t("companion.matter.resolve")}
-                      data-tip={t("companion.matter.resolve")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void resolveMatter(m.matterId).then(reportFailure);
-                      }}
-                    >
-                      <Icon name="check" cls="xs" />
-                    </button>
-                  </>
-                }
-              />
-            ))
-          )}
-          {unarchivedMatters.length > openMatters.length ? (
-            <CompanionTabButton
-              tabKey={companionTabKeyForView(companion.companionId, "matters")}
-              dragTitle={t("companion.view.matters")}
-              className="companion-sec-more"
-              onClick={() => setView("matters", { companionId: companion.companionId })}
-            >
-              <span>{t("companion.panel.allMatters", { n: unarchivedMatters.length })}</span>
-              <Icon name="chev" cls="xs" />
-            </CompanionTabButton>
-          ) : null}
-        </PanelSection>
-
-        <PanelSection title={t("companion.worker.title")} count={liveWorkers.length} reveal={targetId !== null}>
-          {liveWorkers.length === 0 ? (
-            <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p>
-          ) : (
-            liveWorkers.map((w) => (
-              <WorkerPanelRow
-                key={w.workerId}
-                rowRef={w.workerId === targetId ? targetRow : null}
-                companion={companion}
-                worker={w}
-                workspaces={workerWorkspaces}
-                actions={
-                  <>
-                    <WorkerActionsButton
-                      variant="panel"
-                      companion={companion}
-                      worker={w}
-                      onSend={sendWorker}
-                      onStop={stopWorker}
-                    />
-                    {w.status === "running" || w.status === "queued" ? (
-                      <button
-                        type="button"
-                        className="ibtn sm"
-                        aria-label={t("companion.worker.stop")}
-                        onClick={() => void stopWorker(w.workerId).then(reportFailure)}
-                      >
-                        <Icon name="stop" cls="xs" />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="ibtn sm"
-                        aria-label={t("companion.worker.archive")}
-                        onClick={() => void archiveWorker(w.workerId).then(reportFailure)}
-                      >
-                        <Icon name="archive" cls="xs" />
-                      </button>
-                    )}
-                  </>
-                }
-              />
-            ))
-          )}
-        </PanelSection>
-
-        <PanelSection
-          title={t("companion.panel.outboundDelegations")}
-          count={outbound.length}
-          {...(outbound.some((d) => d.status === "needs_input") ? { tone: "attention" as const } : {})}
-        >
-          {outbound.length === 0 ? (
-            <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p>
-          ) : (
-            <div className="companion-del-stack">
-              {outbound.map((d) => (
+        {matterState.error ? <MatterReadState state={matterState} /> : null}
+        {delegationState.error ? <DelegationReadState state={delegationState} /> : null}
+        {workerState.error ? (
+          <div className="notice err" role="alert">
+            <span>
+              {t("companion.worker.title")} · {workerState.error}
+            </span>
+            <button className="btn xs" type="button" onClick={() => void workerState.refresh()}>
+              {t("common.retry")}
+            </button>
+          </div>
+        ) : null}
+        {pending && !items.length ? <SurfacePending variant="lines" labelKey="common.loading" /> : null}
+        {empty ? <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p> : null}
+        <ul className="companion-work-list" aria-label={t("companion.panel.work")}>
+          {items.slice(0, limit).map((row) => {
+            if (row.kind === "matter") {
+              const m = row.item;
+              return (
+                <li key={`matter:${m.matterId}`}>
+                  <PanelRow
+                    dimmed={m.status === "resolved"}
+                    tabKey={companionMatterDropKey(companion.companionId, m.slug)}
+                    icon={<CompanionWorkAvatar companion={companion} status={m.status} />}
+                    title={m.title}
+                    tooltip={[m.title, m.fileRelPath].filter(Boolean).join(" · ")}
+                    subtitle={
+                      <WorkSubtitle icon="goal" label={t("companion.panel.matters")}>
+                        {t(matterStatus(m))}
+                      </WorkSubtitle>
+                    }
+                    onClick={() => {
+                      setView("matters", { companionId: companion.companionId, matterSlug: m.slug });
+                    }}
+                    actions={
+                      <>
+                        {m.fileRelPath ? (
+                          <CompanionTabButton
+                            tabKey={fileKey(companionFsWorkspaceId(companion.companionId), m.fileRelPath)}
+                            dragTitle={m.fileRelPath}
+                            className="ibtn sm"
+                            aria-label={t("genui.kit.open")}
+                            data-tip={t("genui.kit.open")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openFile(m.fileRelPath, { companionId: companion.companionId });
+                            }}
+                          >
+                            <Icon name="file" cls="xs" />
+                          </CompanionTabButton>
+                        ) : null}
+                        {m.status !== "resolved" ? (
+                          <button
+                            type="button"
+                            className="ibtn sm"
+                            aria-label={t("companion.matter.resolve")}
+                            data-tip={t("companion.matter.resolve")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void resolveMatter(m.matterId).then(reportFailure);
+                            }}
+                          >
+                            <Icon name="check" cls="xs" />
+                          </button>
+                        ) : null}
+                      </>
+                    }
+                  />
+                </li>
+              );
+            }
+            if (row.kind === "worker") {
+              const w = row.item;
+              return (
+                <li key={`worker:${w.workerId}`}>
+                  <WorkerPanelRow
+                    rowRef={w.workerId === targetId ? targetRow : null}
+                    companion={companion}
+                    worker={w}
+                    workspaces={workerWorkspaces}
+                    actions={
+                      <>
+                        <WorkerActionsButton
+                          variant="panel"
+                          companion={companion}
+                          worker={w}
+                          onSend={sendWorker}
+                          onStop={stopWorker}
+                        />
+                        {w.status === "running" || w.status === "queued" ? (
+                          <button
+                            type="button"
+                            className="ibtn sm"
+                            aria-label={t("companion.worker.stop")}
+                            onClick={() => void stopWorker(w.workerId).then(reportFailure)}
+                          >
+                            <Icon name="stop" cls="xs" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ibtn sm"
+                            aria-label={t("companion.worker.archive")}
+                            onClick={() => void archiveWorker(w.workerId).then(reportFailure)}
+                          >
+                            <Icon name="archive" cls="xs" />
+                          </button>
+                        )}
+                      </>
+                    }
+                  />
+                </li>
+              );
+            }
+            const d = row.item;
+            return (
+              <li key={`delegation:${d.delegationId}`}>
                 <CompanionDelegationCard
-                  key={d.delegationId}
                   delegation={d}
                   currentCompanionId={companion.companionId}
                   currentHostId={companion.hostId}
                   targets={targets}
-                  variant="panel"
+                  variant="work"
                   onReply={replyDelegation}
                   onCancel={cancelDelegation}
                   onOpenArtifact={(relPath) => openFile(relPath, { companionId: companion.companionId })}
                 />
-              ))}
-            </div>
-          )}
-        </PanelSection>
-
-        <PanelSection
-          title={t("companion.panel.inboundDelegations")}
-          count={inbound.length}
-          defaultOpen={inbound.length > 0}
-        >
-          {inbound.length === 0 ? (
-            <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p>
-          ) : (
-            <div className="companion-del-stack">
-              {inbound.map((d) => (
-                <CompanionDelegationCard
-                  key={d.delegationId}
-                  delegation={d}
-                  currentCompanionId={companion.companionId}
-                  currentHostId={companion.hostId}
-                  targets={targets}
-                  variant="panel"
-                  onReply={replyDelegation}
-                  onCancel={cancelDelegation}
-                  onOpenArtifact={(relPath) => openFile(relPath, { companionId: companion.companionId })}
-                />
-              ))}
-            </div>
-          )}
-        </PanelSection>
+              </li>
+            );
+          })}
+        </ul>
+        {hasMore ? (
+          <div ref={more} className="companion-work-more">
+            <LoadMoreButton
+              className="sm"
+              label={t("tree.showMore")}
+              pending={false}
+              onClick={() => setLimit(limit + WORK_PAGE_SIZE)}
+            />
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -1812,46 +1708,33 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
   );
 }
 
-// ── Capability summary ─────────────────────────────────────────────────────────
+// ── Capabilities ─────────────────────────────────────────────────────────────
 
-function CompanionCapabilitySummaryPane({ companion }: { companion: CompanionSummary }) {
+function CompanionCapabilityPane({ companion }: { companion: CompanionSummary }) {
   const api = useShell();
   const t = useT();
   const selected = useUi((s) => s.selectedCompanionRef);
-  const { config, hostDefaults } = useSelectedCompanionConfig(companion.companionId);
-  useEnsureDeferredSnapshot(true, "library");
-  const library = useHostTree((s) => s.library);
+  const { config, hostDefaults, error, refresh } = useSelectedCompanionConfig(companion.companionId);
+  const current = (!selected || sameCompanionRef(selected, companion)) && sameCompanionRef(config, companion);
+  const model = useCompanionSkills(current ? config : null, hostDefaults);
   const { status: composio, reason } = useCompanionComposio(companion, selected);
-
-  const enabledCapabilities = useMemo(() => {
-    return library.filter((entry) => {
-      if (entry.disabled || entry.offHere || (entry.resource.kind !== "skill" && entry.resource.kind !== "mcp")) {
-        return false;
-      }
-      return isCompanionLibraryEntryEnabled(
-        hostDefaults?.libraryBindings ?? [],
-        config?.libraryBindings ?? [],
-        entry.id,
-      );
-    });
-  }, [config?.libraryBindings, hostDefaults?.libraryBindings, library]);
-
   const title = t("companion.view.capabilities");
-  const enabled = t("companion.panel.bentoEnabled", { n: enabledCapabilities.length });
-  const connectorStatus = reason
-    ? t(reason)
-    : composio?.connected
-      ? t("companion.cfg.composioConnectedApps", {
-          count: composio.toolkits.filter((toolkit) => toolkit.status === "connected").length,
-        })
-      : t("library.connectors.connectCta");
+  const enabled = current ? t("companion.panel.bentoEnabled", { n: model.enabledCount }) : undefined;
+  const connectorStatus = composio?.connected
+    ? t("companion.cfg.composioConnectedApps", {
+        count: composio.toolkits.filter((toolkit) => toolkit.status === "connected").length,
+      })
+    : t("companion.cfg.composioDisconnected");
   const tabKey = companionTabKeyForView(companion.companionId, "capabilities");
   const open = () => openCompanionViewTab(api, "capabilities", { companionId: companion.companionId });
   const connector = (
     <>
-      <Icon name="link" />
-      <span>
-        <b>{t("library.connectors.composioTitle")}</b>
+      <ServiceBrandSvg slug="composio" className="companion-composio-mark" />
+      <span className="companion-composio-copy">
+        <strong>
+          {t("library.connectors.composioTitle")}
+          {reason ? <span>{t(reason)}</span> : null}
+        </strong>
         <span>{connectorStatus}</span>
       </span>
     </>
@@ -1860,21 +1743,47 @@ function CompanionCapabilitySummaryPane({ companion }: { companion: CompanionSum
   return (
     <div className="companion-activity">
       <div className="companion-activity-body companion-capability-summary">
-        <CompanionTabButton
-          tabKey={tabKey}
-          dragTitle={title}
-          aria-label={title}
-          aria-description={enabled}
-          className="companion-capability-row"
-          onClick={open}
-        >
-          <Icon name="sliders" />
-          <span>
-            <b>{title}</b>
+        <div className="companion-capability-actions">
+          <CompanionTabButton
+            tabKey={tabKey}
+            dragTitle={title}
+            aria-label={title}
+            aria-description={enabled}
+            className="companion-capability-open"
+            onClick={open}
+          >
+            <strong>{t("companion.cfg.skillsAndTools")}</strong>
             <span>{enabled}</span>
-          </span>
-          <Icon name="chev" cls="xs" />
-        </CompanionTabButton>
+            <Icon name="chev" cls="xs" />
+          </CompanionTabButton>
+          {model.canAddSkills ? (
+            <button
+              type="button"
+              className="ibtn"
+              aria-label={t("library.add.skill")}
+              data-tip={t("library.add.skill")}
+              onClick={() => openCompanionSkillMarket(api, companion.companionId)}
+            >
+              <Icon name="plus" cls="sm" />
+            </button>
+          ) : null}
+        </div>
+        {current ? (
+          <>
+            {!model.online ? <span role="status">{t("companion.hostOfflineBanner")}</span> : null}
+            <CompanionSkillList model={model} disabled={!model.online} />
+            {model.empty && model.online ? <span>{t("companion.cfg.noCompanionCaps")}</span> : null}
+          </>
+        ) : error ? (
+          <div className="notice err" role="alert">
+            {error}
+            <button type="button" className="btn xs ghost" onClick={() => void refresh()}>
+              {t("common.retry")}
+            </button>
+          </div>
+        ) : (
+          <span role="status">{t(config ? "ws.unavailableTag" : "common.loading")}</span>
+        )}
         {composio ? (
           <CompanionTabButton
             tabKey={tabKey}
@@ -2071,8 +1980,14 @@ function CompanionFilesView({
                       <PanelRow
                         key={art.artifactId}
                         tabKey={art.sourceRelPath ? fileKey(wsId, art.sourceRelPath) : undefined}
-                        icon={companionArtifactIcon(classifyCompanionArtifactPreview(art))}
-                        iconTone="brand"
+                        icon={
+                          <span className="companion-orow-ic" data-tone="brand" aria-hidden="true">
+                            <InlineFileIcon
+                              path={art.name}
+                              fallback={companionArtifactIcon(classifyCompanionArtifactPreview(art))}
+                            />
+                          </span>
+                        }
                         title={art.name}
                         subtitle={[formatImageBytes(art.sizeBytes), formatShortWhen(art.createdAt, locale)]
                           .filter(Boolean)

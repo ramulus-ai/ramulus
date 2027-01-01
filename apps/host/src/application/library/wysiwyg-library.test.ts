@@ -26,7 +26,7 @@ import { createApp } from "../../server.ts";
 import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
 import { executeCommand } from "../commands.ts";
 
-function makeIsolatedHost(prefix: string) {
+function makeIsolatedHost(prefix: string, skillsMarketFetch: typeof fetch = (input, init) => fetch(input, init)) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const home = join(root, "home");
   mkdirSync(join(home, ".claude"), { recursive: true });
@@ -43,7 +43,7 @@ function makeIsolatedHost(prefix: string) {
       webDist: null,
       hostName: "WYSIWYG Test",
     },
-    { adapters: [adapter], probeOnStart: false, nativeSyncHome: home },
+    { adapters: [adapter], probeOnStart: false, nativeSyncHome: home, skillsMarketFetch },
   );
   const send = (command: Command) => executeCommand(host, command);
   const cleanup = async () => {
@@ -1426,6 +1426,7 @@ it("Enforces Ramulus-Agent 403 security redlines across all new WYSIWYG Library 
       { method: "GET", path: Routes.librarySkillFiles("fake-id") },
       { method: "POST", path: Routes.librarySkillFileChange("fake-id"), body: "{}" },
       { method: "GET", path: `${Routes.librarySkillsMarketPreview}?repo=foo/bar&name=baz` },
+      { method: "GET", path: `${Routes.librarySkillsMarket}?paged=1` },
     ];
 
     for (const check of checks) {
@@ -1525,6 +1526,45 @@ it("Aggregates multi-agent handOverNativeSkills without conflicts and preserves 
     );
     const importedHook = host.snapshot().library.find((e) => e.id === hookEntryId);
     expect(importedHook?.targets).toEqual([]);
+  } finally {
+    await cleanup();
+  }
+});
+
+it("preserves full leaderboard pages and continuation metadata through filters, retries and older requests", async () => {
+  const skills = Array.from({ length: 200 }, (_, i) => ({
+    source: "example/repo",
+    skillId: `skill-${i}`,
+    name: `skill-${i}`,
+    isOfficial: i === 199,
+  }));
+  const fetchPage = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ skills, hasMore: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ skills: skills.slice(0, 1), hasMore: false }))
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(Response.json({ skills: [], hasMore: false }));
+  const { host, cleanup } = makeIsolatedHost("ramulus-market-pages-", fetchPage);
+  try {
+    const app = createApp(host);
+    const read = async (query: string) =>
+      (
+        await app.request(`${Routes.librarySkillsMarket}?${query}`, {
+          headers: { Authorization: `Bearer ${host.token}` },
+        })
+      ).json();
+    expect(await read("")).toHaveLength(200);
+    expect(await read("paged=1&tab=official")).toMatchObject({ items: [{ name: "skill-199" }], nextPage: 1 });
+    expect(fetchPage).toHaveBeenCalledOnce();
+    expect(await read("paged=1&page=21")).toEqual({ items: [], nextPage: null, offline: true });
+    expect(await read("paged=1&page=21")).toMatchObject({ items: [{ name: "skill-0" }], nextPage: null });
+    expect(fetchPage.mock.calls[2]?.[0]).toBe("https://skills.sh/api/skills/all-time/21");
+    expect(await read("paged=1&tab=hot")).toMatchObject({
+      offline: true,
+      items: expect.arrayContaining([expect.objectContaining({ source: "featured" })]),
+    });
+    expect(await read("paged=1&tab=hot")).toEqual({ items: [], nextPage: null });
   } finally {
     await cleanup();
   }

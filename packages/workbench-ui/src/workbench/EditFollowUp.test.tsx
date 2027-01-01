@@ -129,6 +129,26 @@ describe("queued message editor", () => {
     expect(draft()).toBe("另一条草稿");
   });
 
+  it("preserves linked Agent and file labels across edit, preview, save and reopen", async () => {
+    const { queue, open, entry } = await setup();
+    await queue();
+    const text = "请 [审阅](ramulus://agent/a-wiki) 查看 ramulus://file/w-main/src/App.tsx#L18-L24。";
+    setText(await open(), text);
+    expect((await find(".queue-editor .is-file .im-lbl")).textContent).toBe("App.tsx:18-24");
+    fireEvent.click($(".queue-editor .rich-seg button:last-child")!);
+    expect((await find(".q-preview .is-agent .im-lbl")).textContent).toBe("审阅");
+    fireEvent.click($(".queue-editor .rich-seg button:first-child")!);
+    fireEvent.click(save());
+    await closed();
+    expect(entry().text).toBe(text);
+    expect((await find(".q-text .is-file")).dataset.ramulusHref).toBe("ramulus://file/w-main/src/App.tsx#L18-L24");
+    expect($(".q-text .is-agent .logo")).toBeTruthy();
+    expect($(".q-text")?.textContent).not.toContain("ramulus://");
+    const input = await open();
+    expect(input.querySelector(".is-file .rm-ficon")).toBeTruthy();
+    expect(input.querySelector(".is-agent .im-lbl")?.textContent).toBe("审阅");
+  });
+
   it("accepts a reference with Enter and keeps the selected token through saving and reopening", async () => {
     const { queue, open, entry, edits } = await setup();
     await queue();

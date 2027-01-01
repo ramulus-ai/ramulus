@@ -849,6 +849,10 @@
   color: var(--secondary);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
+.rb-wb .struct-hero-refs .inline-material {
+  margin: 0 auto 0 0;
+  font-size: var(--text-nav);
+}
 .rb-wb .struct-hero-refs code {
   flex: 1;
   min-width: 0;

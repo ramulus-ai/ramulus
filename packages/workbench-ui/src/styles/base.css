@@ -4897,6 +4897,18 @@ fieldset {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.mi .mi-value:has(.inline-material) {
+  align-items: center;
+  flex-wrap: nowrap;
+}
+.mi .mi-value > .inline-material {
+  margin: 0;
+  flex-shrink: 1;
+}
+.mi .mi-value:has(.inline-material) > span:first-child {
+  flex-shrink: 0;
+  max-width: 100%;
+}
 .mi .mi-value code {
   min-width: 0;
   max-width: 100%;

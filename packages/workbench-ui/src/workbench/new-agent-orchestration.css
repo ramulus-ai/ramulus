@@ -275,9 +275,71 @@
   width: 100%;
   border-radius: var(--radius-pill);
 }
+.wt-draft-advanced,
+.wt-draft-setting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  font-size: var(--text-meta);
+}
+.wt-draft-advanced {
+  min-height: 32px;
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 4%, transparent);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+.wt-draft-advanced > :first-child {
+  margin-inline-end: auto;
+  flex: none;
+}
+.wt-draft-advanced .ell {
+  color: var(--brand-accent);
+}
+.wt-draft-advanced .i {
+  flex: none;
+}
+.wt-draft-setting {
+  justify-content: space-between;
+}
+.wt-draft-setting > span {
+  flex: none;
+}
+.wt-draft-options .wt-pop-carry {
+  font-size: var(--text-meta);
+}
+/* Keep focused controls above the sticky footer when the sheet scrolls. */
+.dlg.wiz .dlg-b:has(.wt-draft-options) {
+  scroll-padding-block-end: calc(80px + var(--sab-eff, 0px));
+}
+@media (pointer: coarse) {
+  .wt-draft-advanced {
+    min-height: 44px;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .wt-draft-advanced:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+}
+.wt-pop-carry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .wt-pop-foot {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--glass-divider);
 }
 .wt-pop-foot .orch-foot-done {
   min-height: 30px;

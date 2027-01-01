@@ -61,6 +61,7 @@ import {
   type CustomAvatarWorkshopProps,
 } from "./CustomAvatarWorkshop.tsx";
 import { COMPANION_BACKDROP_PRESETS, useCompanionBackdrop } from "./companion-backdrop.ts";
+import { editCompanionDraft } from "./companion-draft.ts";
 import {
   toCompanionRef,
   useCompanionActions,
@@ -594,15 +595,11 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
 
   const handleCraftWithCompanion = useCallback(
     async (prompt: string) => {
-      if (!companionId || !hostStore.saveCompanionDraft) return;
-      const prior = hostStore.getState().companionDrafts?.[companionId];
-      const text = prior?.text?.endsWith(prompt) ? prior.text : [prior?.text, prompt].filter(Boolean).join("\n\n");
+      if (!companionId) return;
       try {
-        await hostStore.saveCompanionDraft(companionId, {
-          text,
-          matterId: prior?.matterId ?? null,
-          mode: prior?.mode ?? "queue",
-        });
+        await editCompanionDraft(api, companionId, (text) =>
+          text.endsWith(prompt) ? text : [text, prompt].filter(Boolean).join("\n\n"),
+        );
       } catch (err) {
         api.overlays.toast(t("set.perm.saveFailed", { message: err instanceof Error ? err.message : String(err) }), {
           kind: "err",
@@ -612,7 +609,7 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
       setView("talk", { companionId });
       api.overlays.toast(t("companion.custom.agentDraftReady"), { kind: "ok" });
     },
-    [api.overlays, hostStore, companionId, setView, t],
+    [api, companionId, setView, t],
   );
 
   const handleQuickShareCopy = async () => {

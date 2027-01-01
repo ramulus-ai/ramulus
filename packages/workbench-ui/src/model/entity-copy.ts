@@ -9,6 +9,7 @@ import {
   type HistorySessionSummary,
   isHostFsWorkspaceId,
   type NativeRef,
+  parseRamulusUri,
   type RamulusUriTarget,
   splitHostScope,
   unscopeIdentifier,
@@ -16,8 +17,10 @@ import {
 import { copyClientText } from "../platform-io.ts";
 import type { ShellApi } from "../shell/api.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
+import { renderInlineTokenPreview } from "../workbench/inline-token-icons.tsx";
 import { absoluteFilePath, type FileTarget, fileLocationSuffix, fileReferenceUri } from "./file-reference.ts";
 import { agentNativeSessions } from "./native-sessions.ts";
+import { EMPTY_ENTITY_INDEX, entityIndexForState, resolveRamulusUriTarget } from "./ramulus-entities.ts";
 
 type CopyApi = Pick<ShellApi, "host" | "overlays" | "platform" | "t">;
 
@@ -53,13 +56,23 @@ function copyAction(api: CopyApi, text: string, confirmation: string, uri?: stri
   return run;
 }
 
-export function copyUriItem(api: CopyApi, uri: string): MenuItem {
-  return {
+export function copyUriItem(api: CopyApi, uri: string, title?: string): MenuItem {
+  const item: MenuItem = {
     label: api.t("sessions.copyUri"),
     icon: "link",
-    ...(/^ramulus:\/\/(?:invite|pair|share)\b/i.test(uri) ? {} : { preview: uri }),
     run: copyAction(api, uri, api.t("sessions.uriCopied")),
   };
+  const target = parseRamulusUri(uri);
+  if (!target || target.kind === "invite" || target.kind === "pair" || target.kind === "share") return item;
+
+  // Only the presentation follows the current title. A managed native session can resolve to
+  // its owning Agent, but the clipboard must still point at the specific session.
+  const index =
+    target.kind === "file" || target.kind === "diff" || target.kind === "artifact"
+      ? EMPTY_ENTITY_INDEX
+      : entityIndexForState(api.host.getState());
+  const resolved = resolveRamulusUriTarget(target, index, title);
+  return { ...item, preview: resolved.label, previewContent: renderInlineTokenPreview(resolved) };
 }
 
 const idLabels = {
@@ -223,7 +236,7 @@ export function historyCopyItems(api: CopyApi, session: HistorySessionSummary): 
   if (nativeRef?.nativeId) {
     const uri = nativeReferenceUri(nativeRef, hostId);
     items.push(copyIdItem(api, nativeRef.nativeId, "native", uri));
-    if (!agentId) items.push(copyUriItem(api, uri));
+    if (!agentId) items.push(copyUriItem(api, uri, session.title));
   }
   return items;
 }

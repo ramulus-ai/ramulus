@@ -4,9 +4,10 @@
 
 /* ── 1. Talk Stage, Matter Context Banner & Reconnect Notices ─────────────── */
 .companion-talk-stage {
+  --message-action-size: 28px;
   --companion-measure: var(--reading-width, 780px);
   --companion-col-width: var(--companion-measure);
-  --companion-bubble-width: min(74%, 604px);
+  --companion-bubble-width: min(80%, 656px);
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -31,7 +32,7 @@
 }
 
 :root:is([data-reading-width="wide"], [data-reading-width="full"]) .companion-talk-stage {
-  --companion-bubble-width: min(76%, 760px);
+  --companion-bubble-width: min(82%, 760px);
 }
 
 .companion-talk-stage > :not(.companion-backdrop-layer):not(.companion-stage-drop-overlay) {
@@ -129,7 +130,8 @@
 }
 
 .companion-stream-wrap {
-  --companion-user-bg: var(--companion-bubble-light-bg, var(--companion-user-theme-bg, var(--surface-user-message)));
+  --companion-user-tone: var(--companion-bubble-light-bg, var(--companion-user-theme-bg, var(--surface-user-message)));
+  --companion-user-bg: color-mix(in oklab, var(--companion-user-tone) 60%, var(--companion-user-border));
   --companion-user-ink: var(--companion-bubble-light-ink, var(--companion-user-theme-ink, var(--text)));
   --companion-user-border: var(--companion-bubble-light-border, var(--companion-user-theme-border, var(--border)));
   --companion-user-accent: var(
@@ -267,7 +269,7 @@
 }
 
 :root[data-appearance="dark"] .companion-stream-wrap {
-  --companion-user-bg: var(--companion-bubble-dark-bg, var(--companion-user-theme-bg, var(--surface-user-message)));
+  --companion-user-tone: var(--companion-bubble-dark-bg, var(--companion-user-theme-bg, var(--surface-user-message)));
   --companion-user-ink: var(--companion-bubble-dark-ink, var(--companion-user-theme-ink, var(--text)));
   --companion-user-border: var(--companion-bubble-dark-border, var(--companion-user-theme-border, var(--border)));
   --companion-user-accent: var(--companion-bubble-dark-accent, var(--companion-user-theme-accent, var(--brand-accent)));
@@ -389,6 +391,11 @@
 .companion-stream-scroll.is-empty {
   display: flex;
   flex-direction: column;
+}
+
+.companion-stream-scroll > .surface-pending {
+  position: absolute;
+  inset: 0;
 }
 
 .companion-stream-inner,
@@ -600,6 +607,9 @@
 }
 
 .companion-reply-status {
+  /* Reserve a line of travel for the answer above the indicator. */
+  position: relative;
+  top: 26px;
   display: flex;
   margin-block: 10px 4px;
 }
@@ -849,15 +859,11 @@
   }
 }
 
-/* ── 3. Date Dividers & Ramulbot-Inspired Companion Chat Bubbles ──────────── */
+/* ── 3. Date dividers and message groups ──────────────────────────────── */
 .companion-vrow,
 .companion-outbox-entry {
-  padding: 10px 0;
+  padding: 7px 0;
   width: 100%;
-}
-
-:where(:root[data-tier="mobile"]) :is(.companion-vrow, .companion-outbox-entry) {
-  padding-block: 10px;
 }
 
 .companion-vrow:focus-within {
@@ -1148,92 +1154,47 @@ div.companion-worker-card .companion-worker-name {
   gap: 4px;
 }
 
+/* The bubble takes its natural width first. Use only the remaining space
+   for message actions, including in a narrow pane on a wide screen. */
 .companion-msg-row {
   position: relative;
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  max-width: 100%;
+  align-items: center;
+  width: 100%;
+  gap: 4px;
 }
 
 .companion-msg-row.is-user {
   justify-content: flex-end;
-  width: 100%;
 }
 
-.companion-msg-row.is-companion {
-  justify-content: flex-start;
-  width: 100%;
-}
-
-.companion-msg-row.is-companion[data-has-genui="true"] {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-}
-
-.companion-msg-row.is-companion[data-has-genui="true"] > .companion-msg-side-meta {
-  flex-direction: row;
+.companion-msg-tools {
+  container: message-tools / inline-size;
+  flex: 1 0 var(--message-action-size);
+  min-width: 0;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px 8px;
-  padding: 2px 2px 0;
-  transform: translateY(2px);
+  gap: 0 6px;
+  max-width: 100%;
+  color: var(--secondary);
 }
 
-.companion-msg-row.is-companion[data-has-genui="true"] .companion-msg-trace-btn {
-  margin-left: 0;
+.is-user > .companion-msg-tools {
+  justify-content: flex-end;
 }
 
-.companion-msg-side-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  padding-bottom: 6px;
-  opacity: 0;
-  transform: translateX(3px);
-  pointer-events: none;
-  transition:
-    opacity var(--motion-feedback) var(--ease-standard),
-    transform var(--motion-feedback) var(--ease-expo);
-}
-
-.companion-msg-side-meta {
+.companion-msg-actions {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  flex: 0 1 auto;
-  min-width: 0;
-  opacity: 0;
-  transform: translateX(-3px);
-  pointer-events: none;
-  transition:
-    opacity var(--motion-feedback) var(--ease-standard),
-    transform var(--motion-feedback) var(--ease-expo);
-}
-
-.companion-msg-side-row {
-  display: inline-flex;
   align-items: center;
-  gap: 2px;
-}
-
-/* Short replies leave room for a single line of actions. Let the activity
-   link wrap beside longer replies without pushing the bubble off its edge. */
-@container pane (width > 540px) {
-  .companion-msg-row.is-companion:not([data-has-genui]) > .companion-msg-side-meta {
-    flex: 1 1 0;
-    min-width: min-content;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: 0 8px;
-  }
+  justify-content: center;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .companion-msg-icon-btn {
-  width: 26px;
-  height: 26px;
+  width: var(--message-action-size);
+  height: var(--message-action-size);
   border-radius: var(--radius-round);
   display: inline-grid;
   place-items: center;
@@ -1266,9 +1227,8 @@ div.companion-worker-card .companion-worker-name {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  max-width: 168px;
+  max-width: min(168px, 100%);
   padding: 2px 6px 2px 7px;
-  margin-left: -4px;
   border-radius: var(--radius-pill);
   font-size: var(--text-micro);
   color: var(--secondary);
@@ -1293,141 +1253,83 @@ div.companion-worker-card .companion-worker-name {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .companion-msg:hover .companion-msg-side-tools,
-  .companion-msg:focus-within .companion-msg-side-tools,
-  .companion-msg:hover .companion-msg-side-meta,
-  .companion-msg:focus-within .companion-msg-side-meta {
-    opacity: 1;
-    transform: none;
-    pointer-events: auto;
+  .companion-msg-tools {
+    transition: opacity var(--motion-feedback) var(--ease-standard);
   }
-  .companion-msg-icon-btn:hover {
-    background: var(--hover);
-    color: var(--text);
+  @container pane (width > 680px) {
+    .companion-vrow
+      .companion-msg:not(:hover, :focus-within)
+      .companion-msg-tools:not(:has(.is-ok, [aria-expanded="true"])) {
+      opacity: 0;
+      pointer-events: none;
+    }
   }
+  .companion-msg-icon-btn:hover,
   .companion-msg-trace-btn:hover {
     background: var(--hover);
     color: var(--text);
   }
 }
 
-.companion-msg-touch-meta,
-.btn.companion-msg-actions-toggle {
-  display: none;
-}
-
-.btn.companion-msg-actions-toggle:focus-visible {
-  height: auto;
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.companion-msg-actions-toggle:not(:focus-visible) {
-  position: absolute;
-  width: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  pointer-events: none;
-}
-
-@media (hover: none), (pointer: coarse) {
-  .btn.companion-msg-actions-toggle {
-    display: inline-flex;
-  }
-  .companion-msg-side-tools,
-  .companion-msg-side-meta {
+@container message-tools (width < 230px) {
+  .companion-msg-hover-time,
+  .companion-msg-icon-btn.is-extra,
+  .companion-msg-trace-btn {
     display: none;
   }
-  .companion-msg-touch-meta {
+}
+
+:root:is([data-pointer="coarse"], [data-hover="none"]) {
+  .companion-talk-stage {
+    --message-action-size: 44px;
+  }
+  .companion-msg-hover-time,
+  .companion-msg-icon-btn.is-extra,
+  .companion-msg-trace-btn {
     display: none;
-    max-width: 100%;
   }
-  .companion-msg[data-revealed="true"] .companion-msg-touch-meta {
-    display: flex;
-    animation: fade var(--motion-feedback) var(--ease-standard);
-  }
-  .companion-msg-touch-meta.is-user {
-    justify-content: flex-end;
-  }
-  .companion-msg-touch-meta.is-companion {
-    justify-content: flex-start;
-  }
-  .companion-msg-touch-pill {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 2px 4px;
-    padding: 3px 6px 3px 9px;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--hairline);
-    background: color-mix(in srgb, var(--raised) 90%, var(--inset));
-    font-size: var(--text-micro);
-    color: var(--secondary);
-  }
-  .companion-msg-touch-time {
-    font-variant-numeric: tabular-nums;
-    padding-right: 4px;
-    opacity: 0.85;
+  /* Long press is the touch equivalent of More. Preserve a real menu
+     trigger for keyboard and assistive users on the same device. */
+  .companion-msg-row:not(.is-attachment) .companion-msg-more {
+    position: absolute;
+    background: var(--raised);
+    &:not(:focus-visible) {
+      clip-path: inset(50%);
+      pointer-events: none;
+    }
   }
 }
 
-:root[data-pointer="coarse"] .companion-msg-actions-toggle {
-  display: inline-flex;
+/* Narrow panes use hold/right-click. Keep one keyboard entry point without
+   adding a column, a hit target over the message, or height to short rows. */
+@container pane (max-width: 680px) {
+  .companion-msg-row {
+    gap: 0;
+  }
+  .companion-msg-tools,
+  .companion-msg-actions {
+    display: contents;
+  }
+  .companion-msg-actions > :not(.companion-msg-more),
+  .companion-msg-trace-btn {
+    display: none;
+  }
+  .companion-msg-more {
+    position: absolute;
+    inset-inline-end: 0;
+    background: var(--raised);
+    &:not(:focus-visible) {
+      clip-path: inset(50%);
+      pointer-events: none;
+    }
+  }
+  .companion-msg-row.is-user .companion-msg-more {
+    inset-inline: 0 auto;
+  }
 }
 
-:root[data-pointer="coarse"] .companion-msg-side-tools,
-:root[data-pointer="coarse"] .companion-msg-side-meta {
-  display: none;
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-meta {
-  display: none;
-  max-width: 100%;
-}
-
-:root[data-pointer="coarse"] .companion-msg[data-revealed="true"] .companion-msg-touch-meta {
-  display: flex;
-  animation: fade var(--motion-feedback) var(--ease-standard);
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-meta.is-user {
-  justify-content: flex-end;
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-meta.is-companion {
-  justify-content: flex-start;
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-pill {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 4px;
-  padding: 3px 6px 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--hairline);
-  background: color-mix(in srgb, var(--raised) 90%, var(--inset));
-  font-size: var(--text-micro);
-  color: var(--secondary);
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-time {
-  font-variant-numeric: tabular-nums;
-  padding-right: 4px;
-  opacity: 0.85;
-}
-
-.companion-msg-touch-pill {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.companion-msg-touch-pill .companion-msg-foot-btn {
-  min-height: 44px;
-  min-width: min(44px, 100%);
-  max-width: 100%;
-  overflow-wrap: anywhere;
+.companion-msg :is(.companion-msg-user-bubble, .companion-msg-bubble)[data-holding] {
+  box-shadow: inset 0 0 0 2px var(--chrome-selection-border);
 }
 
 /* Center one line in 36px at the default type size. Keep at least 5px of
@@ -1449,7 +1351,7 @@ div.companion-worker-card .companion-worker-name {
 .companion-msg-user-bubble {
   max-width: var(--companion-bubble-width);
   min-width: 0;
-  padding: 9px 15px;
+  padding: 8px 13px;
   border-radius: var(--radius-message);
   background: color-mix(in srgb, var(--companion-user-bg) var(--message-density), transparent);
   color: var(--companion-user-ink);
@@ -1458,19 +1360,10 @@ div.companion-worker-card .companion-worker-name {
   line-height: 1.56;
   text-wrap: pretty;
   overflow-wrap: anywhere;
-  box-shadow:
-    inset 0 0 0 1px color-mix(in oklab, var(--companion-user-border) 78%, transparent),
-    0 1px 2px color-mix(in srgb, var(--text) 4%, transparent);
   transition:
     border-radius var(--motion-feedback) var(--ease-standard),
     opacity var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard);
-}
-
-:root[data-appearance="dark"] .companion-msg-user-bubble {
-  box-shadow:
-    inset 0 0 0 1px color-mix(in oklab, var(--companion-user-border) 68%, transparent),
-    inset 0 1px 0 color-mix(in oklab, var(--companion-user-ink) 7%, transparent);
 }
 
 /* Harmonized ink & inline-token styling inside soft-tinted Companion user bubbles */
@@ -1572,11 +1465,11 @@ div.companion-worker-card .companion-worker-name {
 
 .companion-msg-user-bubble[data-group-prev="true"],
 .companion-msg-user-bubble[data-has-quote="true"] {
-  border-top-right-radius: var(--radius-mark);
+  border-top-right-radius: var(--radius-nav);
 }
 
 .companion-msg-user-bubble[data-group-next="true"] {
-  border-bottom-right-radius: var(--radius-mark);
+  border-bottom-right-radius: var(--radius-nav);
 }
 
 .companion-msg-delivered {
@@ -1595,10 +1488,10 @@ div.companion-worker-card .companion-worker-name {
   height: 11px;
 }
 
-/* Companion bubble: clean, borderless soft-surface pebble matching Ramulbot rhythm in Ramulus tones */
+/* Companion replies share the stage tint and reserve a rim for alerts. */
 .companion-msg-bubble {
   max-width: var(--companion-bubble-width);
-  padding: 10px 14px;
+  padding: 9px 12px;
   border-radius: var(--radius-message);
   background: color-mix(in srgb, var(--companion-reply-bg) var(--message-density), transparent);
   color: var(--text);
@@ -1620,7 +1513,7 @@ div.companion-worker-card .companion-worker-name {
   border: 1px solid var(--hairline);
 }
 
-.companion-msg-bubble[data-intent="progress"] .md p {
+.companion-msg-bubble .md p {
   text-wrap: pretty;
 }
 
@@ -1637,43 +1530,21 @@ div.companion-worker-card .companion-worker-name {
 
 .companion-msg-bubble[data-group-prev="true"],
 .companion-msg-bubble[data-has-quote="true"] {
-  border-top-left-radius: var(--radius-mark);
+  border-top-left-radius: var(--radius-nav);
 }
 
 .companion-msg-bubble[data-group-next="true"] {
-  border-bottom-left-radius: var(--radius-mark);
+  border-bottom-left-radius: var(--radius-nav);
+}
+
+.companion-msg-bubble[data-intent="alert"] {
+  border-color: color-mix(in oklab, var(--status-attention) 48%, transparent);
 }
 
 .companion-msg-bubble[data-intent="alert"][data-urgency="urgent"] {
   background: color-mix(in oklab, var(--status-error) 7%, var(--stage-card));
   border-color: color-mix(in oklab, var(--status-error) 34%, transparent);
   box-shadow: var(--elevation-raised);
-}
-
-.companion-msg-overline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding-left: 6px;
-  font-size: var(--text-micro);
-  font-weight: var(--weight-medium);
-  color: var(--draft-label, var(--secondary));
-}
-
-:root:not([data-tier="mobile"]) .companion-msg-overline {
-  padding-left: 12px;
-  font-size: var(--text-caption);
-}
-
-/* Separate a new source from the preceding bubble in a group. */
-:root:not([data-tier="mobile"]) .companion-vrow[data-group-prev="true"] .companion-msg-overline {
-  margin-top: 6px;
-}
-
-.companion-msg-overline > span + span::before {
-  content: "·";
-  margin-right: 6px;
-  opacity: 0.6;
 }
 
 .companion-msg-body {
@@ -1918,13 +1789,41 @@ div.companion-worker-card .companion-worker-name {
 }
 
 /* The message sets the measure before the player or SVG has intrinsic dimensions. */
-.companion-msg-bubble:has(.companion-artifacts-grid, .rich-mermaid) {
+.companion-msg-bubble:has(.rich-mermaid) {
   width: 100%;
 }
-:root .companion-msg-bubble .companion-msg-body .companion-artifacts-grid {
-  width: 100%;
-  max-width: 100%;
-  margin-block: 10px;
+/* Keep the preview at its previous desktop measure even when prose can spread wider. */
+.companion-msg-bubble:has(.companion-artifacts-grid) {
+  width: min(100%, 604px);
+}
+/* Keep text on the prose inset. Give embedded surfaces just one narrow rim,
+   including when there is no caption on either side. */
+.companion-msg-bubble .companion-msg-body .md > .companion-artifacts-grid {
+  width: auto;
+  max-width: none;
+  margin: 8px -6px;
+}
+.companion-msg-bubble .companion-msg-body .md > .companion-artifacts-grid:first-child {
+  margin-top: 0;
+}
+.companion-msg-bubble .companion-msg-body .md > .companion-artifacts-grid:last-child {
+  margin-bottom: 0;
+}
+.companion-msg-body .md-block > .genui-shell {
+  margin-inline: -6px;
+  max-width: none;
+}
+.companion-msg-body .md > .md-block:last-child > .genui-shell {
+  margin-bottom: 0;
+}
+/* On touch the GenUI toolbar takes part in layout and needs no hover clearance. */
+@media (hover: none), (pointer: coarse) {
+  .companion-msg-body .md > .md-block > .genui-shell {
+    margin-top: var(--space-1);
+  }
+  .companion-msg-body .md > .md-block:first-child > .genui-shell {
+    margin-top: 0;
+  }
 }
 .companion-inline-card {
   grid-column: 1 / -1;
@@ -2217,36 +2116,6 @@ div.companion-worker-card .companion-worker-name {
 @media (hover: hover) and (pointer: fine) {
   .companion-ref-pill:hover {
     background: var(--hover-strong);
-    color: var(--text);
-  }
-}
-
-.companion-msg-foot-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-radius: var(--radius-pill);
-  color: var(--secondary);
-  font-size: var(--text-micro);
-  font-variant-numeric: tabular-nums;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard);
-}
-
-.companion-msg-foot-btn.is-trace {
-  background: color-mix(in srgb, var(--text) 5%, transparent);
-  color: var(--text);
-}
-
-.companion-msg-foot-btn.is-ok {
-  color: var(--status-accepted);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .companion-msg-foot-btn:hover {
-    background: var(--hover);
     color: var(--text);
   }
 }
@@ -2754,7 +2623,7 @@ div.companion-worker-card .companion-worker-name {
 }
 
 .companion-msg-quote-chip.is-user {
-  border-bottom-right-radius: var(--radius-mark);
+  border-bottom-right-radius: var(--radius-nav);
 }
 
 .companion-msg-quote-chip.is-user .companion-msg-quote-bar {
@@ -2766,7 +2635,7 @@ div.companion-worker-card .companion-worker-name {
 }
 
 .companion-msg-quote-chip.is-companion {
-  border-bottom-left-radius: var(--radius-mark);
+  border-bottom-left-radius: var(--radius-nav);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -2878,14 +2747,6 @@ div.companion-worker-card .companion-worker-name {
 .companion-composer-cap-warn > .i {
   color: var(--status-attention);
   flex: none;
-}
-
-.companion-msg-inline-link {
-  color: var(--brand-accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in oklab, var(--brand-accent) 44%, transparent);
-  text-underline-offset: 2px;
-  cursor: pointer;
 }
 
 /* ── 7c. Inline Native Permission Approval & Structured Failure Cards ─────── */
@@ -3127,7 +2988,7 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-/* On touch tablets (hover: none / pointer: coarse), side hover rails are hidden — let bubbles breathe wider. */
+/* Let auxiliary cards use the extra reading space on touch tablets. */
 @media (hover: none), (pointer: coarse) {
   @container pane (max-width: 680px) {
     .companion-msg-user-bubble,
@@ -3161,124 +3022,48 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-/* Genuinely narrow split panes: let bubbles breathe wider and seat hover actions cleanly in-flow
-   at the bottom of each message (after any artifacts, choices, or refs — never an absolutely
-   positioned bordered pill overlapping adjacent content or slicing a bubble from its attachments). */
-@container pane (max-width: 540px) {
-  .companion-msg-user-bubble,
-  .companion-msg-quote-chip.is-user,
-  .companion-outbox-recovery {
-    max-width: 86%;
+.companion-msg-sending {
+  display: inline-flex;
+  flex: none;
+  width: var(--message-action-size);
+  height: max(36px, var(--message-action-size));
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+}
+.companion-outbox-entry .companion-artifacts-grid:has(.companion-msg-sending) {
+  position: relative;
+}
+.companion-artifacts-grid > .companion-msg-sending {
+  position: absolute;
+  inset-inline-end: 100%;
+  bottom: 0;
+}
+.companion-msg-sending .loading-dots {
+  --loading-dot-size: 3px;
+}
+@container pane (max-width: 680px) {
+  /* The pending indicator fits the bubble's existing opposite margin. */
+  .companion-msg-sending {
+    width: min(8%, 28px);
+    height: auto;
   }
+}
+@container pane (max-width: 540px) {
   .companion-worker-card,
-  .companion-msg-bubble,
-  .companion-msg-quote-chip.is-companion,
   .companion-choice-row,
   .companion-artifacts-grid,
   .companion-refs-row,
   .companion-failure-card {
     max-width: 92%;
   }
-  .companion-msg-user-group,
-  .companion-msg-row.is-user,
-  .companion-msg-companion-lead,
-  .companion-msg-row.is-companion {
-    display: contents;
-  }
-  .companion-msg-overline,
-  .companion-msg-quote-chip.is-companion {
-    margin-bottom: -4px;
-  }
-  .companion-msg-quote-chip.is-user {
-    margin-bottom: -2px;
-  }
-  .companion-msg-side-tools {
-    order: 10;
-    align-self: flex-end;
-    min-height: 24px;
-    padding: 0 2px;
-    margin-top: -4px;
-    transform: translateY(2px);
-  }
-  .companion-msg-side-tools .companion-msg-hover-time {
-    order: -1;
-    margin-right: 2px;
-  }
-  .companion-msg-side-meta {
-    order: 10;
-    align-self: flex-start;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px 8px;
-    min-height: 22px;
-    padding: 0 2px;
-    margin-top: -4px;
-    transform: translateY(2px);
-  }
-  .companion-msg-icon-btn {
-    width: 24px;
-    height: 24px;
-  }
-  .companion-msg-trace-btn {
-    margin-left: 0;
-  }
-}
-
-@media (pointer: coarse) {
-  .companion-msg-icon-btn {
-    position: relative;
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
-  }
-  .companion-msg-icon-btn::after {
-    content: "";
-    position: absolute;
-    inset: -4px;
-  }
-  .companion-msg-trace-btn {
-    position: relative;
-    min-height: 34px;
-    padding-inline: 10px;
-  }
-  .companion-msg-trace-btn::after {
-    content: "";
-    position: absolute;
-    inset: -5px 0;
-  }
-}
-:root[data-pointer="coarse"] {
-  .companion-msg-icon-btn {
-    position: relative;
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
-  }
-  .companion-msg-icon-btn::after {
-    content: "";
-    position: absolute;
-    inset: -4px;
-  }
-  .companion-msg-trace-btn {
-    position: relative;
-    min-height: 34px;
-    padding-inline: 10px;
-  }
-  .companion-msg-trace-btn::after {
-    content: "";
-    position: absolute;
-    inset: -5px 0;
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  @container pane (max-width: 540px) {
+  @container pane (max-width: 680px) {
     .companion-vrow:not(.is-date),
     .companion-outbox-entry {
-      padding: 6px 0 2px;
+      padding-block: 7px;
     }
     .companion-vrow[data-group-prev="true"],
     .companion-outbox-entry[data-group-prev="true"] {
@@ -3286,10 +3071,7 @@ div.companion-worker-card .companion-worker-name {
     }
     .companion-vrow[data-group-next="true"],
     .companion-outbox-entry[data-group-next="true"] {
-      padding-bottom: 0;
-    }
-    .companion-reply-status[data-continuing="true"] {
-      margin-block-start: 4px;
+      padding-bottom: 2px;
     }
   }
 }
@@ -3570,14 +3352,26 @@ div.companion-worker-card .companion-worker-name {
   max-width: 82%;
 }
 
-:root[data-tier="mobile"] .companion-worker-card,
 :root[data-tier="mobile"] .companion-msg-bubble,
-:root[data-tier="mobile"] .companion-msg-quote-chip.is-companion,
+:root[data-tier="mobile"] .companion-msg-quote-chip.is-companion {
+  max-width: calc(100% - 20px);
+}
+
+:root[data-tier="mobile"] .companion-worker-card,
 :root[data-tier="mobile"] .companion-choice-row,
 :root[data-tier="mobile"] .companion-artifacts-grid,
 :root[data-tier="mobile"] .companion-refs-row,
 :root[data-tier="mobile"] .companion-failure-card {
   max-width: 88%;
+}
+
+/* Keep the same measure across local sends, Host echoes and quoted replies. */
+@container pane (max-width: 680px) {
+  :root
+    .companion-talk-stage
+    :is(.companion-msg-user-bubble, .companion-msg-bubble, .companion-msg-quote-chip, .companion-outbox-recovery) {
+    max-width: 92%;
+  }
 }
 
 :root[data-tier="mobile"] .companion-art-modal-backdrop {
@@ -3804,8 +3598,13 @@ div.companion-worker-card .companion-worker-name {
   line-height: 1.48;
 }
 
-.companion-del-result > .i {
+.companion-del-card[data-tone="ok"] .companion-del-result > .i {
   color: var(--status-accepted);
+}
+.companion-del-card[data-tone="error"] .companion-del-result > .i {
+  color: var(--status-error);
+}
+.companion-del-result > .i {
   margin-top: 2px;
   flex: none;
 }
@@ -3885,8 +3684,8 @@ div.companion-worker-card .companion-worker-name {
   .companion-choice-pill,
   .companion-artifact-thumb,
   .companion-stream-pager-pill,
-  .companion-msg-side-tools,
-  .companion-msg-side-meta,
+  .companion-msg-tools,
+  .companion-msg-icon-btn,
   .composer.companion-composer,
   .composer.companion-composer[data-companion-capsule="true"] > .composer-surface {
     transition: none;

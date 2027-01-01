@@ -5,7 +5,9 @@ import type { LowBandwidthMode } from "@ramulus/client";
 import {
   type AutoResumeSettings,
   BuiltinSkillsPolicy,
+  Command,
   type CommandOf,
+  type CompanionLibraryBinding,
   type CompanionRef,
   type ComputerTouchMode,
   DEFAULT_AUTO_RESUME_SETTINGS,
@@ -84,6 +86,7 @@ import {
   type TypographyPrefs,
   type TypographyPresetId,
 } from "./typography.ts";
+import { type DraftWorktreeTarget, restoreWorktreeTarget } from "./worktree-draft.ts";
 
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
@@ -645,6 +648,15 @@ export interface ComposerPrefs extends DraftAccountState {
   fast?: boolean;
   /** Drafts may be retargeted before the first send. */
   workspaceId: string | null;
+  draftWorktree?: DraftWorktreeTarget | undefined;
+  /** Receipt lookup only. Never replay a checkout from persisted UI state. */
+  pendingWorktree?:
+    | {
+        command: CommandOf<"worktree.create">;
+        scope: string;
+        install?: CommandOf<"worktree.deps.prepare" | "worktree.deps.install">;
+      }
+    | undefined;
   /** Persisted per-draft collaboration Suite name (null = vanilla single-agent). */
   suite?: string | null;
   /** Persisted per-draft role Profile name (null = Suite entry role or default vanilla). */
@@ -1053,6 +1065,10 @@ export interface UiState {
   computerPrefs: ComputerLocalPrefs;
   /** Explicit opt-in for this window only. Never restore or sync it. */
   companionPreviewAccepted: boolean;
+  /** Only while browsing Market from a Companion in this window. */
+  marketReturnCompanionId: string | null;
+  /** Pending switches shared by the Inspector and page until the command settles. Never persisted. */
+  companionSkillEdits: Record<string, CompanionLibraryBinding[]>;
   /** Companion v2.0 destination navigation state. */
   companionView: CompanionViewId;
   selectedCompanionRef: CompanionRef | null;
@@ -1914,6 +1930,8 @@ type ExcludedUiKeys =
   | "draftMaterials"
   | "newDraftStash"
   | "companionPreviewAccepted"
+  | "marketReturnCompanionId"
+  | "companionSkillEdits"
   | "companionPeekRunId"
   | "companionWorkerTarget"
   | "nav"
@@ -2118,6 +2136,14 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   for (const [key, value] of Object.entries(rawComp)) {
     if (!value || typeof value !== "object") continue;
     const row = value as Partial<ComposerPrefs>;
+    const attempt = row.pendingWorktree;
+    const draftWorktree = typeof row.workspaceId === "string" && restoreWorktreeTarget(row.draftWorktree);
+    const checkout = attempt && typeof attempt.scope === "string" ? Command.safeParse(attempt.command) : null;
+    const setup = attempt?.install ? Command.safeParse(attempt.install) : null;
+    const install =
+      setup?.success && (setup.data.type === "worktree.deps.install" || setup.data.type === "worktree.deps.prepare")
+        ? setup.data
+        : null;
     const edit = !pluginPreview || restrictedPluginBuild ? undefined : row.pluginEdit;
     const creation = !pluginPreview || restrictedPluginBuild || edit ? undefined : row.pluginCreation;
     const reference =
@@ -2152,6 +2178,10 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           }
         : {}),
       ...defaultComposer(),
+      ...(draftWorktree ? { draftWorktree } : {}),
+      ...(checkout?.success && checkout.data.type === "worktree.create" && attempt
+        ? { pendingWorktree: { command: checkout.data, scope: attempt.scope, ...(install ? { install } : {}) } }
+        : {}),
       ...readDraftAccount(row),
       perm: isPermissionMode(row.perm) ? row.perm : null,
       executor: typeof row.executor === "string" ? row.executor : null,
@@ -2211,7 +2241,9 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   const rtab = Object.fromEntries(Object.entries(rawRtab).filter(([k]) => k !== "goals" && k !== "wiki"));
   const rawFilter = p.filter && typeof p.filter === "object" && !Array.isArray(p.filter) ? p.filter : current.filter;
   const filter = Object.fromEntries(
-    Object.entries(rawFilter).filter(([k]) => k !== "goals" && k !== "goals:seg" && k !== "wiki"),
+    Object.entries(rawFilter).filter(
+      ([k]) => k !== "goals" && k !== "goals:seg" && k !== "wiki" && k !== "library:returnCompanion",
+    ),
   );
   const closed = Array.isArray(p.closed)
     ? p.closed.filter(
@@ -2279,6 +2311,8 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     newDraftStash: current.newDraftStash,
     nav: current.nav,
     companionPreviewAccepted: current.companionPreviewAccepted,
+    marketReturnCompanionId: current.marketReturnCompanionId,
+    companionSkillEdits: current.companionSkillEdits,
     companionView:
       typeof p.companionView === "string" && (COMPANION_VIEW_IDS as readonly string[]).includes(p.companionView)
         ? (p.companionView as CompanionViewId)
@@ -2410,6 +2444,8 @@ export function createUiStore(
     browserData: defaultBrowserData(),
     computerPrefs: defaultComputerLocalPrefs(),
     companionPreviewAccepted: false,
+    marketReturnCompanionId: null,
+    companionSkillEdits: {},
     companionView: "talk",
     selectedCompanionRef: null,
     companionPeekRunId: null,
@@ -2442,6 +2478,12 @@ export function createUiStore(
       set((s) => {
         const patch = fn(s);
         let nextPatch = patch;
+        if (
+          s.marketReturnCompanionId &&
+          ((patch.dest && patch.dest !== "library") || (patch.filter && patch.filter["library:sec"] !== "market"))
+        ) {
+          nextPatch = { ...nextPatch, marketReturnCompanionId: null };
+        }
         if (patch.prefs && patch.prefs !== s.prefs) {
           if (patch.prefs.prefsUpdatedAt === s.prefs.prefsUpdatedAt && !syncedPrefsEqual(s.prefs, patch.prefs)) {
             nextPatch = { ...nextPatch, prefs: { ...patch.prefs, prefsUpdatedAt: Date.now() } };

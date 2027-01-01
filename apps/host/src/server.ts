@@ -254,6 +254,8 @@ import {
   type VoiceTranscribeResult,
   type WorkspaceChangesStreamEvent,
   type WorktreeDiscoveryStreamEvent,
+  WorktreeSparseFilePath,
+  WorktreeSparsePath,
 } from "@ramulus/core";
 import type { HangWatchdogHandle } from "@ramulus/host-service/hang-watchdog";
 import type { MaintenancePort } from "@ramulus/host-service/runtime";
@@ -270,6 +272,7 @@ import { AgentSoftwareError } from "./agents/software.ts";
 import {
   type AgentPrincipal,
   agentWithoutAccounts,
+  commandRoutes,
   executorForAgent,
   turnWithoutAccounts,
   visibleReports,
@@ -4953,7 +4956,8 @@ export function createApp(
       rawTab === "popular" || rawTab === "trending" || rawTab === "hot" || rawTab === "official" ? rawTab : undefined;
     const rawPage = c.req.query("page");
     const page = rawPage != null && /^\d+$/.test(rawPage) ? Number(rawPage) : undefined;
-    return c.json(await host.skillsSource.searchMarket(q, c.req.raw.signal, { tab, page }));
+    const result = await host.skillsSource.searchMarketPage(q, c.req.raw.signal, { tab, page });
+    return c.json(c.req.query("paged") === "1" ? result : result.items);
   });
 
   app.get(Routes.librarySkillsMarketPreview, async (c) => {
@@ -6170,7 +6174,73 @@ export function createApp(
   app.get("/api/workspaces/:id/worktrees", async (c) => {
     const id = c.req.param("id");
     if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
-    return c.json(await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.listWorktrees(id)));
+    const list = await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.listWorktrees(id));
+    return c.json(list.filter((entry) => !entry.workspaceId || allowedWorkspace(c, host, entry.workspaceId)));
+  });
+
+  app.get("/api/workspaces/:id/sparse-checkout", async (c) => {
+    const id = c.req.param("id");
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    return c.json(await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.inspectSparseCheckout(id)));
+  });
+
+  app.get("/api/workspaces/:id/sparse-file", async (c) => {
+    const id = c.req.param("id");
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    const query = z.tuple([WorktreeSparseFilePath]).safeParse(c.req.queries("file"));
+    if (!query.success) return fail(c, 400, "invalid_sparse_path", "Provide one repository-relative file");
+    c.header("cache-control", "no-store");
+    return c.json(
+      await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.inspectSparseFile(id, query.data[0])),
+    );
+  });
+
+  app.get("/api/workspaces/:id/sparse-choices", async (c) => {
+    const id = c.req.param("id");
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    const ref = z
+      .string()
+      .trim()
+      .min(1)
+      .max(220)
+      .safeParse(c.req.query("ref") ?? "HEAD");
+    if (!ref.success) return fail(c, 400, "invalid_sparse_ref", "Invalid Git revision");
+    c.header("cache-control", "no-store");
+    return c.json(await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.sparseChoices(id, ref.data)));
+  });
+
+  app.get("/api/workspaces/:id/sparse-plan", async (c) => {
+    const id = c.req.param("id");
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    const query = z
+      .object({
+        packages: z.array(WorktreeSparsePath).max(128),
+        paths: z.array(WorktreeSparsePath).max(128),
+        ref: z.string().trim().min(1).max(200).optional(),
+      })
+      .refine(({ packages, paths }) => packages.length + paths.length > 0)
+      .safeParse({
+        packages: c.req.queries("package") ?? [],
+        paths: c.req.queries("path") ?? [],
+        ref: c.req.query("ref"),
+      });
+    if (!query.success)
+      return fail(c, 400, "invalid_sparse_plan", "Provide package names or directories and an optional Git revision");
+    const { packages, paths, ref } = query.data;
+    return c.json(
+      await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.planSparseCheckout(id, packages, paths, ref)),
+    );
+  });
+
+  app.get("/api/workspaces/:id/worktree-dependencies", async (c) => {
+    const id = c.req.param("id");
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    const packages = z.array(WorktreeSparsePath).min(1).max(128).safeParse(c.req.queries("package"));
+    if (!packages.success) return fail(c, 400, "invalid_dependency_selection", "Select at least one package");
+    c.header("cache-control", "no-store");
+    return c.json(
+      await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.checkDependencies(id, packages.data)),
+    );
   });
 
   app.get("/api/workspaces/:id/worktree-bootstrap", async (c) => {
@@ -9038,7 +9108,7 @@ export function createApp(
   });
 
   // ── commands ──
-  app.post(Routes.commands, limitBody(COMMAND_BODY_BYTES), async (c) => {
+  app.on("POST", [...commandRoutes], limitBody(COMMAND_BODY_BYTES), async (c) => {
     const parsed = Command.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success)
       return fail(c, 400, "invalid_command", formatZodIssue(parsed.error, "Invalid command parameters"));
@@ -9133,6 +9203,10 @@ export function createApp(
                   workspaceIds: grant.workspaceIds,
                   capabilities: grant.capabilities,
                   deviceGrant: grant,
+                  revalidate: () => {
+                    const current = host.devices.liveGrant(grant.id);
+                    return !!current && allowsCommand(host, current, parsed.data);
+                  },
                   ...(parsed.data.type === "agent.create" &&
                   parsed.data.assignmentId &&
                   parsed.data.coordinationId &&

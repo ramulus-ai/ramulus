@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+`MarketSkillPage` carries Skill results and a nullable `nextPage` supplied before category filtering. The optional `offline` flag distinguishes directory failures from a successful final page. Only requests opting into pagination receive this envelope.
+
 `AgentContextView.skillActivity` is optional. Each entry groups evidence for one Skill, turn and action. A structured request, a successful guide read and a successful invocation are distinct. Missing records cannot establish non-use.
 
 [Workbench extensions](src/plugins/extensions.ts) define literal tab, theme and model provider metadata. The virtual author SDK and installation contract use the same fields. Restricted builds reject all three.
@@ -424,6 +426,24 @@ Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-1
 - Workspace dependencies: none
 
 [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
+
+## Worktree contracts
+
+`defaultWorktreeBaseRef` and `shouldRefreshWorktreeBase` share the repository default and origin refresh rules between Workbench and CLI. The optional `WorktreeDependencyCheck.paths` contains the committed target and dependency directories so callers can compare the current scope without rescanning manifests.
+
+`worktree.create` accepts `refreshBase: true` for new branches from `origin/<branch>`. The Host fetches that branch before checking `expectedSparseCommit`. Omit the flag for a local revision, an existing branch or a pinned commit.
+
+Optional `sparsePackages` and `sparsePaths` apply to direct and inline Worktree creation. `WorktreeSparsePlan` describes the commit, target packages, local dependencies and combined directories. `WorktreeSparseCheckout` describes the effective scope. Operations may carry the requested revision or previous scope for recovery. The directory write limit does not truncate externally configured scopes on read. A confirmed remote checkout records `Assignment.remoteWorktreeSourceWorkspaceId` so dispatch can recheck the source grant on retry.
+
+`WorktreeSparseChoices` identifies the commit, selectable packages and root directories. `expectedSparseCommit` is optional on `worktree.create` and requires an explicit scope. `WorktreeDependencyPlan` is optional on sparse plans. `WorktreeDependencyCheck` distinguishes missing links, verified links, no required local links and blocked input. It provides no evidence about third-party packages or test results.
+
+`worktree.sparse.add` accepts an optional `review` with `commit` and `currentPaths`. `additionalSparsePaths` removes covered and nested cone roots.
+
+`WorktreeSparseFile` describes one file at the current commit. Only `excluded` carries a suggested `directory` and `currentPaths`. Send `review.file` with an empty `paths` array and no packages. The Host derives the folder and returns `checkedFile` after verifying the file on disk.
+
+`worktree.deps.prepare` takes `workspaceId`, a `packages` list of 1 to 128 selectors and a full `commit` hash. The Host enforces offline pnpm with a frozen lockfile and scripts disabled. A separate command type prevents older Hosts from treating preparation as a regular install.
+
+The operator-only `worktree.deps.install` adds `offline` and `ignoreScripts` flags. With `onlyIfMissing` it can return `links_verified` without starting a terminal. The managed terminal keeps `TerminalInfo.purpose` set to `worktree-deps` even after a rename.
 
 ## Magpie
 

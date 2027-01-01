@@ -2,11 +2,12 @@
 // surfaces task brief, causal lineage navigation, inline CrossAgentQuestion replies,
 // structured AgentReport findings/artifacts with workspace-aware jumps, and live actions.
 import "./orchestration-cards.css";
-import { type CrossAgentQuestion, contextRefToRamulusUri, shortenIdentifier, unscopeIdentifier } from "@ramulus/core";
+import { type ContextRef, type CrossAgentQuestion, contextRefToRamulusUri, shortenIdentifier } from "@ramulus/core";
 import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useConversation, useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { ExecLogo, ExecMark, Icon } from "../icons.tsx";
+import { ExecLogo, ExecMark, Icon, InlineFileIcon } from "../icons.tsx";
+import { resolveInlineRamulusIdentifier, useScopedRamulusEntityIndex } from "../model/ramulus-entities.ts";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { copyClientText } from "../platform-io.ts";
 import { openPairRemoteHostDialog } from "../settings/host/HostConnections.tsx";
@@ -35,6 +36,47 @@ import type { DisplayGraphStatus, EnrichedGraph, EnrichedGraphNode } from "./mod
 import type { FileLocationRange } from "./rich/workspace-href.ts";
 import { useNow } from "./use-now.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
+
+function ContextReference({
+  item,
+  onOpen,
+}: {
+  item: Exclude<ContextRef, { kind: "file" }>;
+  onOpen: (uri: string) => void;
+}) {
+  const uri = contextRefToRamulusUri(item);
+  const index = useScopedRamulusEntityIndex(uri);
+  if (item.kind === "commit") {
+    return <EntityIdChip icon="worktree" label={shortenIdentifier(item.rev, 10)} rawId={item.rev} copyable />;
+  }
+  if (!uri) return null;
+  const entity = resolveInlineRamulusIdentifier(uri, index);
+  if (!entity) return null;
+  const label =
+    item.kind === "artifact"
+      ? item.label
+      : item.kind === "spec"
+        ? item.relPath
+        : item.kind === "terminal" || item.kind === "browser"
+          ? item.name
+          : item.kind === "computer"
+            ? item.targetLabel
+            : item.kind === "diff"
+              ? item.paths?.[0]
+              : undefined;
+  return (
+    <EntityIdChip
+      icon={entity.icon}
+      label={label || entity.label}
+      rawId={entity.rawId}
+      href={uri}
+      tooltip={entity.tooltip}
+      executor={entity.executor}
+      statusTone={entity.statusTone}
+      onClick={() => onOpen(uri)}
+    />
+  );
+}
 
 export function graphStatusLabel(
   t: ReturnType<typeof useT>,
@@ -817,58 +859,12 @@ export function GraphInspectorBody({
                             className="orch-chip is-btn mono"
                             onClick={() => actions.onOpenFile(ref.workspaceId, ref.path, ref.lines?.[0])}
                           >
-                            <Icon name="file" cls="xs" />
+                            <InlineFileIcon path={ref.path} />
                             <span>{ref.path}</span>
                           </button>
                         );
                       }
-                      const uri = contextRefToRamulusUri(ref);
-                      const label =
-                        ref.kind === "artifact"
-                          ? ref.label
-                          : ref.kind === "agent"
-                            ? shortenIdentifier(unscopeIdentifier(ref.agentRef.agentId), 14)
-                            : ref.kind === "report"
-                              ? shortenIdentifier(unscopeIdentifier(ref.reportId), 14)
-                              : ref.kind === "spec"
-                                ? ref.relPath
-                                : ref.kind === "diff"
-                                  ? (ref.paths?.[0] ?? "diff")
-                                  : ref.kind === "terminal"
-                                    ? (ref.name ?? shortenIdentifier(unscopeIdentifier(ref.terminalId), 14))
-                                    : ref.kind === "browser"
-                                      ? (ref.name ?? shortenIdentifier(unscopeIdentifier(ref.sessionId), 14))
-                                      : ref.kind === "computer"
-                                        ? (ref.targetLabel ?? shortenIdentifier(unscopeIdentifier(ref.sessionId), 14))
-                                        : shortenIdentifier(ref.rev, 10);
-                      const icon =
-                        ref.kind === "agent"
-                          ? "agent"
-                          : ref.kind === "report"
-                            ? "report"
-                            : ref.kind === "spec"
-                              ? "spec"
-                              : ref.kind === "diff"
-                                ? "diff"
-                                : ref.kind === "artifact"
-                                  ? "artifact"
-                                  : ref.kind === "terminal"
-                                    ? "terminal"
-                                    : ref.kind === "browser"
-                                      ? "browser"
-                                      : ref.kind === "computer"
-                                        ? "computer"
-                                        : "worktree";
-                      return (
-                        <EntityIdChip
-                          key={refKey}
-                          icon={icon}
-                          label={label}
-                          rawId={uri ?? label}
-                          copyable={!uri}
-                          onClick={uri ? () => openRamulusUri(api, uri) : undefined}
-                        />
-                      );
+                      return <ContextReference key={refKey} item={ref} onOpen={(uri) => openRamulusUri(api, uri)} />;
                     },
                   )}
                 </div>

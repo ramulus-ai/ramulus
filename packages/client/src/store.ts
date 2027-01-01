@@ -424,7 +424,7 @@ export interface HostStore {
   getCompanionScrollAnchor?(companionId: string): number | null;
   loadCompanionMessages?(
     companionId: string,
-    options?: { silent?: boolean; forceTail?: boolean; matterId?: string | null; limit?: number },
+    options?: { silent?: boolean; forceTail?: boolean; matterId?: string | null; limit?: number; cacheOnly?: boolean },
   ): Promise<void>;
   loadOlderCompanionMessages?(companionId: string, limit?: number): Promise<void>;
   loadNewerCompanionMessages?(companionId: string, limit?: number): Promise<void>;
@@ -1052,6 +1052,8 @@ function projectCompanionMessage(
     if (messages.length === current.messages.length) return current;
   } else {
     const msg = event.message;
+    // Editing a row before the loaded window must not move the history cursor past unread pages.
+    if (current.hasMore && current.oldestSeq !== null && msg.seq < current.oldestSeq) return current;
     if (
       current.hasNewer &&
       current.newestSeq !== null &&
@@ -1065,9 +1067,12 @@ function projectCompanionMessage(
   return {
     ...current,
     messages,
-    oldestSeq: messages[0]?.seq ?? null,
+    // A removal may empty the compact tail while older pages still exist.
+    oldestSeq: messages[0]?.seq ?? (current.hasMore ? current.oldestSeq : null),
     newestSeq: messages.at(-1)?.seq ?? null,
-    seq: event.seq,
+    // A live echo can race the first read after restoring a cached tail.
+    // Keep the earlier cursor until HTTP fills the intervening messages.
+    ...(current.cached ? {} : { seq: event.seq }),
   };
 }
 
@@ -1854,6 +1859,13 @@ function conversationWindow(profile: StreamProfile, coldTail: boolean, sameOrigi
   return { limit, maxBytes: conversationPageBytesForProfile(profile) };
 }
 
+// Roughly the same number of question/answer pairs as a cold Agent reader.
+// Recovery and explicit history reads retain their larger windows.
+function companionTailLimit(profile: StreamProfile, sameOriginWeb: boolean) {
+  if (profile === "constrained") return 12;
+  return profile === "lan" || sameOriginWeb ? 20 : 50;
+}
+
 function adjacentTurnLimitForProfile(profile: StreamProfile): number {
   return profile === "constrained" ? CONSTRAINED_ADJACENT_TURN_PAGE_LIMIT : ADJACENT_TURN_PAGE_LIMIT;
 }
@@ -1877,6 +1889,7 @@ const RECHECK_STALE_IDLE_MS = 30_000;
 export const RELAY_STALE_IDLE_MS = 125_000;
 const RECONNECT_STABLE_MS = 200;
 const CONVERSATION_CACHE_WAIT_MS = 32;
+const COMPANION_CACHE_PREFETCH_TTL_MS = 1_000;
 // Opening IndexedDB and decoding a saved tail compete with the first render.
 const STARTUP_CONVERSATION_CACHE_WAIT_MS = 240;
 const STALLED_TAIL_READ_MS = 5_000;
@@ -2794,6 +2807,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   // At most one authorized setup response per store, never part of the persisted snapshot.
   const setupById = new Map<string, ExecutorSetup>();
   let cacheReadGeneration = 0;
+  let showingCachedCompanions = false;
   let deferredIdleCancel: (() => void) | null = null;
   const scopeHintStorageKey = treeCacheKey ? `ramulus.scope:${treeCacheKey}` : null;
   let scopeHint: CacheScope | null = (() => {
@@ -2891,12 +2905,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const loadingOlder = new Map<string, PageRead>();
   const loadingNewer = new Map<string, PageRead>();
   const prefetchedOlder = new Map<string, OlderPage>();
+  // Only a recent, scoped read can be reused. The cache owns the rows and their invalidation.
+  let companionCacheRead: { id: string; scope: string; at: number; done: Promise<void> } | undefined;
   const companionLoading = new Map<
     string,
     {
       controller: AbortController;
       matterId: string | null;
-      limit: number;
+      limit: number | undefined;
       done: Promise<void>;
       updates: CompanionMessageEvent[];
       coverThrough?: number;
@@ -4867,6 +4883,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   }
 
   function cancelCompanionReads(companionId?: string) {
+    if (!companionId || companionCacheRead?.id === companionId) companionCacheRead = undefined;
     if (companionId !== undefined) {
       clearCatchUpRetry(companionRetries, companionId);
       companionDetailReads.delete(companionId);
@@ -5015,6 +5032,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         state.accountPools?.length;
       if (
         clearAccounts ||
+        showingCachedCompanions ||
         touched.length > 0 ||
         touchedCompanions.length > 0 ||
         Object.keys(state.changesByWorkspace).length > 0
@@ -5032,6 +5050,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               deferredSlicesHydrated: false,
             }),
             conversations: {},
+            ...(showingCachedCompanions && { companions: [], primaryCompanionId: null, companionDefaults: null }),
             companionConversations: {},
             companionOutbox: {},
             companionDrafts: {},
@@ -5043,6 +5062,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           },
           { convIds: touched, companionIds: touchedCompanions, treeChanged: true },
         );
+        showingCachedCompanions = false;
       }
     }
   });
@@ -5471,7 +5491,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const persistCompanionMessagesSnapshot = (companionId: string, conv: CompanionConversationState) => {
     const scope = currentScope();
     // The persisted tail and its cursors describe all matters for this Companion.
-    if (!scope || conv.status !== "ready" || conv.hasNewer || conv.matterId) return;
+    if (!scope || conv.status !== "ready" || conv.cached || conv.hasNewer || conv.matterId) return;
     void cache.putCompanionMessages?.(scope, {
       companionId,
       messages: conv.messages,
@@ -6021,6 +6041,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (sameTree && !isResync && snap.seq < state.seq) return;
       const skippedEvents = sameTree && state.host != null && (isResync || state.seq !== snap.seq);
       cacheReadGeneration++;
+      showingCachedCompanions = false;
       cancelDeferredReads();
       if (!sameTree || !snap.deferredSlices) hydratedGroups.clear();
       // A cursor gap may have skipped account changes. A slim resync cannot confirm the old group.
@@ -6276,6 +6297,49 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       catchUpVisibleConversations();
       watchActiveTails();
     }
+    // The compact Host tree omits Companions. Restore their inbox only after
+    // accepting that tree, without holding up the authoritative snapshot.
+    const restoreCompanions = () => {
+      const scope = currentScope();
+      if (
+        !scope ||
+        !state.host ||
+        state.companions.length ||
+        state.seq > 0 ||
+        requireFreshSnapshot ||
+        options.isCurrentCacheScope?.() === false
+      )
+        return;
+      const generation = cacheReadGeneration;
+      void cache.getCompanionSummaries?.(scope).then(
+        (cached) => {
+          const active = currentScope();
+          if (
+            !cached?.companions.length ||
+            signal.aborted ||
+            disposed ||
+            generation !== cacheReadGeneration ||
+            options.isCurrentCacheScope?.() === false ||
+            !state.host ||
+            !active ||
+            cached.scope !== cacheScopeKey(active) ||
+            state.companions.length ||
+            cached.scope !== cacheScopeKey(scope) ||
+            cached.companions.some((item) => item.hostId !== scope.hostId || item.dataEpoch !== scope.dataEpoch)
+          )
+            return;
+          showingCachedCompanions = true;
+          set({
+            ...state,
+            companions: cached.companions,
+            primaryCompanionId: cached.primaryCompanionId,
+            companionDefaults: cached.companionDefaults,
+          });
+        },
+        () => {},
+      );
+    };
+    if (needSnapshot && state.host) restoreCompanions();
     // A same-origin HTML fetch may already have the full snapshot. Start the
     // IDB read now, but let that request determine whether it needs the body.
     let bootRead: BootTreeRead | undefined;
@@ -6325,7 +6389,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         )
           return;
         if (!state.host || tree.accountReadings) {
-          set({ ...state, ...(!state.host && tree.tree), offlineAccountReadings: tree.accountReadings });
+          const firstTree = !state.host;
+          set({ ...state, ...(firstTree && tree.tree), offlineAccountReadings: tree.accountReadings });
+          if (firstTree) restoreCompanions();
         }
       };
       if (syncRec) hydrateTree(syncRec);
@@ -6755,9 +6821,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 const updatedConv = next.conversations[e.turn.agentId];
                 if (updatedConv) schedulePersistConversation(e.turn.agentId);
               }
+              if (e.type === "companion.message.upserted" || e.type === "companion.message.removed") {
+                const id = e.type === "companion.message.upserted" ? e.message.companionId : e.companionId;
+                const updated = next.companionConversations?.[id];
+                if (updated && updated !== prevState.companionConversations?.[id]) schedulePersistCompanionMessages(id);
+              }
               if (e.type === "companion.message.upserted") {
-                const updatedCompanionConv = next.companionConversations?.[e.message.companionId];
-                if (updatedCompanionConv) schedulePersistCompanionMessages(e.message.companionId);
                 const prevOutboxList = prevState.companionOutbox?.[e.message.companionId];
                 const { prunedIds } = pruneCompanionOutboxForMessages(prevOutboxList, [e.message]);
                 if (prunedIds.length > 0) {
@@ -7790,13 +7859,42 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       forceTail?: boolean;
       matterId?: string | null;
       limit?: number;
+      cacheOnly?: boolean;
       warmTail?: boolean;
     },
   ): Promise<void> {
     const forceTail = loadOptions?.forceTail ?? false;
     const matterId = loadOptions?.matterId;
-    const limit = loadOptions?.limit ?? 50;
+    const limit = loadOptions?.limit;
     const pending = companionLoading.get(companionId);
+    const scope = currentScope();
+    const prepared =
+      companionCacheRead?.id === companionId &&
+      scope &&
+      companionCacheRead.scope === cacheScopeKey(scope) &&
+      Date.now() - companionCacheRead.at < COMPANION_CACHE_PREFETCH_TTL_MS
+        ? companionCacheRead
+        : undefined;
+    if (loadOptions?.cacheOnly) {
+      if (
+        !scope ||
+        disposed ||
+        pending ||
+        state.companionConversations?.[companionId] ||
+        options.isCurrentCacheScope?.() === false ||
+        !cache.getCompanionMessages ||
+        !cache.peekCompanionMessages ||
+        cache.peekCompanionMessages(scope, companionId)
+      )
+        return Promise.resolve();
+      if (prepared) return prepared.done;
+      const done = cache.getCompanionMessages(scope, companionId).then(
+        () => {},
+        () => {},
+      );
+      companionCacheRead = { id: companionId, scope: cacheScopeKey(scope), at: Date.now(), done };
+      return done;
+    }
     if (!forceTail && pending && pending.matterId === (matterId ?? null) && pending.limit === limit) {
       return pending.done;
     }
@@ -7814,8 +7912,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const silent = loadOptions?.silent ?? false;
     const controller = new AbortController();
     const { signal } = controller;
-    const scope = currentScope();
 
+    if (companionCacheRead?.id === companionId) companionCacheRead = undefined;
     const hydrateTail = (cached: CachedCompanionMessagesRecord) => {
       const active = currentScope();
       if (
@@ -7842,7 +7940,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               messages,
               hasMore: cached.hasMore,
               hasNewer: false,
-              oldestSeq: messages[0]?.seq ?? null,
+              oldestSeq: messages[0]?.seq ?? (cached.hasMore ? cached.oldestSeq : null),
               newestSeq: messages.at(-1)?.seq ?? null,
               loadingOlder: false,
               loadingNewer: false,
@@ -7865,9 +7963,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (curScope && !loadOptions?.warmTail) {
         hydrateCompanionDetails(companionId, curScope);
         if (!forceTail && getCurCompanionConv()?.status !== "ready" && cache.getCompanionMessages) {
+          const restoring = silent && state.connection === "connecting";
           await waitForCache(
-            cache.getCompanionMessages(curScope, companionId),
-            CONVERSATION_CACHE_WAIT_MS,
+            prepared?.scope === cacheScopeKey(curScope)
+              ? prepared.done.then(() => cache.peekCompanionMessages?.(curScope, companionId) ?? null)
+              : cache.getCompanionMessages(curScope, companionId),
+            restoring ? STARTUP_CONVERSATION_CACHE_WAIT_MS : CONVERSATION_CACHE_WAIT_MS,
             (cached) => {
               if (companionLoading.get(companionId)?.controller === controller) hydrateTail(cached);
             },
@@ -7880,7 +7981,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         !forceTail &&
         state.companionConversations?.[companionId]?.status === "ready" &&
         !state.companionConversations?.[companionId]?.hasNewer &&
-        ((!loadOptions?.warmTail && state.connection === "reconnecting") ||
+        ((!loadOptions?.warmTail &&
+          (state.connection === "reconnecting" || (state.connection === "connecting" && !!snapshotInFlight))) ||
           (state.connection !== "live" && isBrowserOffline()))
       ) {
         dirtyCompanionConversations.add(companionId);
@@ -7922,8 +8024,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           (curBefore.matterId ?? null) === (matterId ?? null)
             ? curBefore.seq
             : undefined;
+        const cold = !forceTail && curBefore?.status !== "ready" && !companionScrollAnchors.has(companionId);
         const page = await client.companion.messages(companionId, {
-          limit,
+          limit: limit ?? (cold ? companionTailLimit(resolveProfile(), client.baseUrl === "") : 50),
           ...(matterId ? { matterId } : {}),
           ...(companionSinceSeq !== undefined ? { sinceSeq: companionSinceSeq, incremental: true } : {}),
           signal,
@@ -7956,22 +8059,25 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             cached: false,
             error: null,
             ...paging,
-            seq: page.seq ?? cur.seq ?? state.seq,
+            ...(page.seq !== undefined ? { seq: page.seq } : {}),
           };
         } else if (page.incremental && cur?.status === "ready" && !cur.hasNewer && !forceTail) {
           const removedIds = new Set(page.removedMessageIds ?? []);
           const base = removedIds.size > 0 ? cur.messages.filter((m) => !removedIds.has(m.messageId)) : cur.messages;
-          const merged = upsertSortedCompanionMessages(base, page.messages);
+          const first = cur.oldestSeq;
+          const changes =
+            cur.hasMore && first !== null ? page.messages.filter((message) => message.seq >= first) : page.messages;
+          const merged = upsertSortedCompanionMessages(base, changes);
           next = {
             ...cur,
             status: "ready",
             messages: merged,
-            oldestSeq: merged[0]?.seq ?? null,
+            oldestSeq: merged[0]?.seq ?? (cur.hasMore ? first : null),
             newestSeq: merged.at(-1)?.seq ?? null,
             ...paging,
             cached: false,
             error: null,
-            seq: page.seq ?? state.seq,
+            ...(page.seq !== undefined ? { seq: page.seq } : {}),
             ...(matterId !== undefined ? { matterId } : {}),
           };
         } else {
@@ -8005,7 +8111,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...paging,
             cached: false,
             error: null,
-            seq: page.seq ?? state.seq,
+            ...(page.seq !== undefined ? { seq: page.seq } : {}),
             ...(matterId !== undefined ? { matterId } : {}),
           };
         }
@@ -9370,22 +9476,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         mode: draft.mode ?? "queue",
         updatedAt: draft.updatedAt ?? Date.now(),
       };
-      await cache.putCompanionDraft?.(scope, normalized);
+      // Start writes in edit order. A slow cache must never echo an older
+      // draft over newer input or restore a message that was already sent.
+      const write = cache.putCompanionDraft?.(scope, normalized);
       set(
         { ...state, companionDrafts: { ...(state.companionDrafts ?? {}), [companionId]: normalized } },
         { companionIds: [companionId], treeChanged: false },
       );
+      await write;
       return normalized;
     },
     async clearCompanionDraft(companionId) {
       const pending = companionDetailReads.get(companionId);
       if (pending) pending.draftChanged = true;
       const scope = currentScope();
-      if (scope) await cache.deleteCompanionDraft?.(scope, companionId);
+      const removal = scope && cache.deleteCompanionDraft?.(scope, companionId);
       set(
         { ...state, companionDrafts: omitKey(state.companionDrafts, companionId) },
         { companionIds: [companionId], treeChanged: false },
       );
+      await removal;
     },
     setObservedAgents(agentIds) {
       const nextKey = canonicalFocusKey(agentIds);

@@ -3,7 +3,7 @@
 // or @ramulus/companion (315 KB 10-language species/colorway/pat-line catalog).
 
 import { binaryFilePreview, type CompanionRef, type CompanionSummary } from "@ramulus/core";
-import { useMemo, useState } from "react";
+import { Activity, useContext, useMemo, useState } from "react";
 import { CompanionActivityLabel } from "../companion/CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
 import { companionCopyMenu, companionPageItems } from "../companion/companion-menu.ts";
@@ -27,14 +27,14 @@ import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { keyType, type ShellApi } from "../shell/api.ts";
-import { useFormTier, useShell } from "../shell/context.ts";
+import { MobileCompanionTalkKey, useFormTier, useShell } from "../shell/context.ts";
 import { useUi } from "../state/ui-store.ts";
 import { deferredSurface, SurfacePending } from "../ui/lazy-chunk.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { WorkbenchTabRender } from "../workbench/index.tsx";
 import { wsAndRest } from "../workbench/keys.ts";
 import { FileView } from "../workbench/lazy-surfaces.ts";
-import { useCompanionTabInfo } from "./companion.tsx";
+import { CompanionTalkView, useCompanionTabInfo } from "./companion.tsx";
 
 const CompanionList = deferredSurface(
   () => import("../companion/CompanionList.tsx").then((m) => ({ default: m.CompanionList })),
@@ -55,9 +55,6 @@ const CompanionMattersView = deferredSurface(() =>
 );
 const CompanionSettingsView = deferredSurface(() =>
   import("../companion/CompanionSettingsView.tsx").then((m) => ({ default: m.CompanionSettingsView })),
-);
-const CompanionTalkView = deferredSurface(() =>
-  import("../companion/CompanionTalkView.tsx").then((m) => ({ default: m.CompanionTalkView })),
 );
 const CompanionTriggersView = deferredSurface(() =>
   import("../companion/CompanionTriggersView.tsx").then((m) => ({ default: m.CompanionTriggersView })),
@@ -131,14 +128,37 @@ export function CompanionTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const type = keyType(tabKey);
   const tabCompanionId = companionIdOfTabKey(tabKey);
   const { companion, companionRef, companions, selected } = useActiveCompanion(tabCompanionId);
-  // Don't fetch private traces for restored background tabs, or mount a
-  // never-opened phone thread in the inbox. Keep them alive once revealed.
+  // Keep restored traces dormant. For the active phone Talk only, a passive
+  // cache subscription can prepare plain messages at React's idle priority.
+  // Hidden Activity runs no effects (including read receipts or panel reads).
   const phone = useFormTier() === "mobile";
+  const phoneTalkKey = useContext(MobileCompanionTalkKey);
   const [revealed, setRevealed] = useState(!hidden || (!phone && type !== "companion-turn"));
-  if (!revealed) {
-    if (hidden) return null;
-    setRevealed(true);
-  }
+  const prepareId = useUi((s) =>
+    !revealed &&
+    hidden &&
+    phoneTalkKey === tabKey &&
+    s.companionPreviewAccepted &&
+    s.mobileView === "hub" &&
+    tabCompanionId &&
+    !s.companionTalkTargets[tabCompanionId]
+      ? tabCompanionId
+      : null,
+  );
+  const prepared = useCompanionSlice(prepareId, (state) => {
+    const page = prepareId && state.companionConversations?.[prepareId];
+    // Media and embeds may start work even in display:none DOM.
+    return !!(
+      page &&
+      page.status === "ready" &&
+      !page.matterId &&
+      !page.hasNewer &&
+      page.messages.length &&
+      page.messages.every((m) => !m.artifacts.length && !/!\[|<|::genui|```/.test(m.text))
+    );
+  });
+  if (!revealed && hidden && !prepared) return null;
+  if (!revealed && !hidden) setRevealed(true);
 
   if (isBorrowedWorkbenchTabKey(tabKey)) {
     return <WorkbenchTabRender tabKey={tabKey} paneId={paneId} {...(hidden !== undefined ? { hidden } : {})} />;
@@ -156,7 +176,11 @@ export function CompanionTabRender({ tabKey, paneId, hidden }: { tabKey: string;
 
   switch (type) {
     case "companion-talk":
-      return <CompanionTalkView companionRef={companionRef} />;
+      return (
+        <Activity mode={revealed ? "visible" : "hidden"}>
+          <CompanionTalkView companionRef={companionRef} />
+        </Activity>
+      );
     case "companion-workspace": {
       const { workspaceId } = companionWorkspaceTarget(tabKey);
       if (!workspaceId || tabCompanionId !== companion.companionId) return <CompanionEmptySanctuary />;

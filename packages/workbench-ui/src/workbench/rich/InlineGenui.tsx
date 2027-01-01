@@ -2916,7 +2916,7 @@ export const InlineGenui = memo(function InlineGenui({
       <div
         ref={shellRef}
         className="genui-shell is-loading"
-        style={{ minHeight: measuredHeight ?? undefined }}
+        style={{ minHeight: measuredHeight ?? (companionId ? Math.min(directive.height ?? 180, 320) : undefined) }}
         data-genui-streaming={streaming ? "true" : undefined}
         aria-busy="true"
       >

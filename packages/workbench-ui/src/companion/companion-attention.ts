@@ -310,6 +310,19 @@ export function useCompanionGaze(enabled: boolean, pose: CompanionPoseState, id?
     const refresh = (companionId: string) => {
       if (companionId === id) schedule();
     };
+    const scroll = (event: Event) => {
+      // Scrolling the transcript leaves the header, composer and portraits
+      // fixed. A waiting gaze can still track an in-message choice.
+      const pane = event.target;
+      if (
+        pane instanceof Element &&
+        pane.classList.contains("companion-stream-scroll") &&
+        !pane.contains(el) &&
+        (pose !== "waiting" || !pane.querySelector(attention.join(",")))
+      )
+        return;
+      schedule();
+    };
     const edit = () => {
       if (document.activeElement?.closest(".companion-composer")) reset();
     };
@@ -328,7 +341,7 @@ export function useCompanionGaze(enabled: boolean, pose: CompanionPoseState, id?
       document.addEventListener("pointercancel", reset);
       document.addEventListener("focusin", focus);
       document.addEventListener("focusout", reset);
-      document.addEventListener("scroll", schedule, true);
+      document.addEventListener("scroll", scroll, true);
       window.addEventListener("resize", schedule);
       window.addEventListener("blur", reset);
     }
@@ -346,7 +359,7 @@ export function useCompanionGaze(enabled: boolean, pose: CompanionPoseState, id?
       document.removeEventListener("pointercancel", reset);
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", reset);
-      document.removeEventListener("scroll", schedule, true);
+      document.removeEventListener("scroll", scroll, true);
       window.removeEventListener("resize", schedule);
       window.removeEventListener("blur", reset);
     };

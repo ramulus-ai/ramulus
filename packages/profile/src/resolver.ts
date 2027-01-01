@@ -438,7 +438,11 @@ function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: st
       ];
       if (guides.length) lines.push(`Load ${guides.join(" and ")} directly.`);
       if (hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
-        lines.push("Parallel edits → `ramulus-worktree`.");
+        lines.push(
+          usesSpecSkill
+            ? "Parallel edits → `ramulus-worktree`."
+            : "`ramulus-worktree` → `worktree ensure --file` or `--package`, pnpm → `worktree deps prepare`.",
+        );
       }
       if (usesSpecSkill && hasBuiltin("ramulus-spec") && !readOnly)
         lines.push("After verification → `ramulus spec task check`.");
@@ -556,15 +560,25 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     options.scenario === "default" && !options.isReadOnly && enabledBuiltinSet?.has("ramulus-orchestration")
       ? "- Compact or start fresh → `agent compact` or `agent handoff`."
       : null;
-  const worktreeHint =
-    hasBuiltin("ramulus-worktree") &&
-    options.envContext?.isGit &&
-    (options.scenario === "default" || options.scenario === "browser" || options.scenario === "computer")
-      ? options.isReadOnly
-        ? "- Inspect worktrees with `ramulus-worktree` (list, diff, check-conflicts)."
-        : "- Parallel → `ramulus-worktree`. Checkout → `worktree create`. Move chat → `worktree transfer`."
-      : null;
-  const scenarioLine = [guidance, worktreeHint, sessionHint, studioHint].filter(Boolean).join("\n");
+  const worktreeGuidance = (compact = false) => {
+    if (
+      !hasBuiltin("ramulus-worktree") ||
+      !options.envContext?.isGit ||
+      !["default", "browser", "computer"].includes(options.scenario)
+    )
+      return null;
+    if (options.isReadOnly)
+      return "- Inspect with `ramulus-worktree` (sparse inspect, deps check, diff, check-conflicts).";
+    if (!options.envContext.isWorktree)
+      return "- `ramulus-worktree` → `worktree create --from-default`, `worktree ensure`, chat → `worktree transfer`.";
+    // A linked checkout can be sparse. A raw restore can undo a local deletion,
+    // and writing a blob outside the cone leaves the checkout inconsistent.
+    return compact
+      ? '- ENOENT? Read `ramulus-worktree`. Use `"$RAMULUS_CLI_BIN" worktree ensure --file PATH` or `--package`. pnpm → `worktree deps prepare --package IMPORTER`.'
+      : '- Missing inputs or pnpm packages? Read `ramulus-worktree`. On ENOENT use `"$RAMULUS_CLI_BIN" worktree ensure --file PATH --json` or `--package`. Preserve deletions. For pnpm run `worktree deps prepare --package` on the importing project. New → `worktree create`. Move chat → `worktree transfer`.';
+  };
+  const worktreeHint = worktreeGuidance();
+  const scenarioLine = [worktreeHint, guidance, sessionHint, studioHint].filter(Boolean).join("\n");
   const readOnlyLine = options.isReadOnly
     ? "- Read-only role: inspect, analyze, and report without mutating repository files or Host state."
     : null;
@@ -680,7 +694,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const verbose = [envLine, scenarioLine, orchFastPathLine, fullAutomationLine, preferredGenui];
   const role = [readOnlyLine, profileLine, rosterLine];
   const conciseVisualCue =
-    visualCue && options.scenario === "orchestration"
+    visualCue && (options.scenario === "orchestration" || (options.scenario === "default" && worktreeHint))
       ? "- Use `ramulus-genui` for visual evidence in complex reports. Bare refs, no fence."
       : visualCue;
   const compactRoutes = [conciseOrchFastPathLine, conciseAutomationLine, conciseVisualCue];
@@ -708,9 +722,11 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const compactVariants = [
     [envLine, ...compact, refsLine, ...role, conciseDelegationLine],
     [envLine, ...compact, readOnlyLine, profileLine, conciseDelegationLine],
+    [envLine, worktreeHint, guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [compactEnv, ...compact, readOnlyLine, conciseDelegationLine],
-    [compactEnv, guidance, worktreeHint, studioHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
-    [compactEnv, guidance, worktreeHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeHint, guidance, studioHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeHint, guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeGuidance(true), guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [...compact, readOnlyLine, conciseDelegationLine],
   ];
   const conciseCli = discovery

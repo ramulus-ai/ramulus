@@ -7,12 +7,18 @@
   --talk-glass: var(--mob-glass-bg-strong, var(--glass-pop));
 }
 
+/* The floating Host control and the stream's cache/retry notice can coexist. */
+.app[data-companion-talk] .stage:has(> .conn-tag) {
+  --talk-connection-space: 28px;
+}
 .app[data-companion-talk] .stage > .conn-tag {
   top: var(--talk-top);
+  margin-top: 6px;
 }
 
 .companion-talk-stage[data-phone-talk] {
-  --talk-clearance: var(--talk-top);
+  --talk-inset: calc(var(--talk-top) + var(--talk-connection-space, 0px));
+  --talk-clearance: var(--talk-inset);
   background: color-mix(in oklab, var(--surface) 76%, var(--inset));
   --talk-fade: calc(var(--talk-clearance) + 14px);
 }
@@ -139,10 +145,8 @@
   scrollbar-gutter: auto;
   --talk-mask: linear-gradient(
     to bottom,
-    rgb(0 0 0 / 0.06) 0,
-    rgb(0 0 0 / 0.16) calc(var(--talk-clearance) * 0.34),
-    rgb(0 0 0 / 0.42) calc(var(--talk-clearance) * 0.66),
-    rgb(0 0 0 / 0.82) calc(var(--talk-fade) - 18px),
+    transparent max(0px, var(--talk-clearance) - 22px),
+    rgb(0 0 0 / 0.24) max(0px, var(--talk-clearance) - 6px),
     black var(--talk-fade),
     var(--thread-dock-fade, black 100%)
   );
@@ -159,8 +163,7 @@
 :root[data-appearance="dark"] .companion-talk-stage[data-phone-talk]:not(.has-backdrop) .companion-stream-wrap {
   --companion-reply-bg: color-mix(in oklab, var(--text) 8%, var(--surface));
 }
-.app[data-companion-talk] .companion-worker-card,
-.app[data-companion-talk] .companion-msg-bubble:not([data-has-genui="true"]) {
+.app[data-companion-talk] .companion-worker-card {
   max-width: 86%;
 }
 .app[data-companion-talk] .companion-choice-row {
@@ -191,21 +194,19 @@
   max-width: min(100%, 230px);
   font-size: var(--text-caption);
 }
-.app[data-companion-talk] .companion-msg-bubble:not([data-has-genui="true"]) {
-  padding: 11px 15px;
-  border-radius: var(--radius-message);
-}
-.app[data-companion-talk] .companion-vrow[data-group-prev="true"] {
-  padding-top: 2px;
-}
-.app[data-companion-talk] .companion-vrow[data-group-next="true"] {
-  padding-bottom: 2px;
-}
 
 /* The inert search slot still occupies space until its fold completes. */
-.companion-talk-stage[data-phone-talk]:is([data-has-banner], :has(> .companion-search-slot)) {
-  padding-top: var(--talk-top);
+.companion-talk-stage[data-phone-talk]:is(
+  [data-has-banner],
+  :has(> .companion-search-slot, .companion-reconnect-banner)
+) {
+  padding-top: var(--talk-inset);
   --talk-clearance: 8px;
+}
+.companion-talk-stage[data-phone-talk] .companion-reconnect-banner {
+  margin-top: 0;
+  align-items: center;
+  overflow-wrap: anywhere;
 }
 .app[data-companion-talk] .companion-matter-banner {
   margin-top: 0;
@@ -219,7 +220,10 @@
 
 /* Move the welcome portrait and greeting together without reflowing the
    message list. The two navigation controls stay at the safe edges. */
-.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner], :has(> .companion-search-slot)) {
+.companion-talk-stage[data-phone-talk][data-empty]:not(
+  [data-has-banner],
+  :has(> .companion-search-slot, .companion-reconnect-banner)
+) {
   --welcome-y: max(0px, calc(var(--vp-h) * 0.48 - var(--talk-top)));
   --welcome-zoom: 1.4;
 
@@ -264,6 +268,8 @@
 .app[data-companion-talk][data-vh-band="compact"][data-kb-open="true"],
 .app[data-companion-talk][data-vh-band="tight"],
 .app[data-companion-talk]:has(
+  .stage > .conn-tag,
+  .companion-talk-stage[data-phone-talk] .companion-reconnect-banner,
   .companion-talk-stage[data-phone-talk][data-has-banner],
   .companion-talk-stage[data-phone-talk] > .companion-search-slot
 ) {
@@ -508,13 +514,6 @@
   }
   .companion-cfg-section {
     gap: 6px;
-  }
-  .companion-capability-item {
-    gap: 6px 10px;
-    padding: 12px;
-    border-color: transparent;
-    background: var(--stage-card);
-    border-radius: var(--radius-card);
   }
   .companion-capability-item-copy > :is(strong, span) {
     white-space: normal;

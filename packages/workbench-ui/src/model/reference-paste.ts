@@ -13,8 +13,8 @@ import { recentReference } from "./entity-copy.ts";
 import { fileReferenceUri, referenceRoot, resolveReferenceWorkspace } from "./file-reference.ts";
 import { lookupNativeSession } from "./native-sessions.ts";
 import {
-  DRAFT_URI_RE,
   entityIndexForState,
+  previewLinks,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
 } from "./ramulus-entities.ts";
@@ -43,11 +43,18 @@ function cachedPath(host: HostStore, workspaceId: string, text: string) {
   return fileReferenceUri({ kind: "file", workspaceId: ws, path: relative, ...location });
 }
 
+export const MARKDOWN_REFERENCE = /^\[((?:\\.|[^\]\\\n])+)\]\(((?:ramulus:\/\/|artifact:)[^\s)]+)\)$/i;
+
 /** The editor shows the resolved label. The serialized draft and message always retain the destination. */
 export function pastedReference(host: HostStore, workspaceId: string, input: string) {
   if (!input || input.length > 16_384 || input !== input.trim() || /[\r\n\t]/.test(input)) return null;
   const recent = recentReference(host, input);
-  const mdLink = /^\[((?:\\.|[^\]\\\n])+)\]\((ramulus:\/\/[^\s)]+)\)$/i.exec(input);
+  const mdLink = MARKDOWN_REFERENCE.exec(input);
+  // A leading URI followed by prose must go through the mixed-text hydrator.
+  if (!recent && !mdLink && /^(?:ramulus:\/\/|artifact:)/i.test(input)) {
+    const first = previewLinks(input).next().value;
+    if (!first || first.end !== input.length) return null;
+  }
   const label = mdLink?.[1]?.replace(/\\([[\]\\`*_<>])/g, "$1");
   let uri = recent ?? mdLink?.[2] ?? input;
   let target = parseRamulusUri(uri);
@@ -85,11 +92,11 @@ export function draftReferences(
   workspaceId: string | undefined,
   text: string,
 ): HydrationCandidate[] {
-  if (!host || !workspaceId || !text.includes("ramulus://")) return [];
+  if (!host || !workspaceId || !/ramulus:\/\/|artifact:/i.test(text)) return [];
   const rows: HydrationCandidate[] = [];
   const seen = new Set<string>();
-  for (const m of text.matchAll(DRAFT_URI_RE)) {
-    const token = m[1];
+  for (const { start, end } of previewLinks(text)) {
+    const token = text.slice(start, end);
     if (!token || seen.has(token)) continue;
     seen.add(token);
     const mention = pastedReference(host, workspaceId, token);

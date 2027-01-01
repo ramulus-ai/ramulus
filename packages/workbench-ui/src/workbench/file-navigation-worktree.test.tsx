@@ -6,6 +6,7 @@ import { companionFsWorkspaceId, type FileContent, type Workspace, type Worktree
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { fileIcon } from "../assets.ts";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -248,6 +249,30 @@ describe("workspace-href & cross-worktree path resolution", () => {
 });
 
 describe("Markdown file links, DOMPurify preservation & cross-worktree inline refs", () => {
+  it("decorates relative file links without copying artwork or fetching a URL from the text", () => {
+    const { container } = render(
+      <Markdown
+        text="[Source](src/view.tsx#L4) and [web](https://example.com/remote.tsx) and [heading](#source)"
+        onOpenFile={vi.fn()}
+      />,
+    );
+    const root = container.querySelector<HTMLElement>(".md")!;
+    const images = root.querySelectorAll("img");
+    expect(images).toHaveLength(1);
+    expect(images[0]?.getAttribute("src")).toBe(fileIcon("view.tsx"));
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const setData = vi.fn();
+    fireEvent.copy(root, { clipboardData: { setData } });
+    sel.removeAllRanges();
+    expect(setData).toHaveBeenCalledWith("text/plain", "Source and web and heading");
+    expect(setData).toHaveBeenCalledWith("text/html", expect.stringContaining('href="src/view.tsx#L4"'));
+    expect(setData).not.toHaveBeenCalledWith("text/html", expect.stringContaining("<img"));
+  });
+
   it("shows the decoded file destination on hover without following the link", async () => {
     const onLink = vi.fn();
     const { container } = render(
@@ -322,10 +347,12 @@ describe("Markdown file links, DOMPurify preservation & cross-worktree inline re
 
     // 1. Both Markdown anchors survive DOMPurify and pass exact href to onLink
     const engineLink = screen.getByRole("link", { name: "内置系统提示词" });
+    expect(engineLink.querySelector("img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("index.ts"));
     fireEvent.click(engineLink);
     expect(onLink).toHaveBeenCalledWith("file:///Users/dev/dev/ramulus/packages/engine/src/index.ts:181");
 
     const readmeLink = screen.getByRole("link", { name: "写入范围" });
+    expect(readmeLink.querySelector("img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("README.md"));
     fireEvent.click(readmeLink);
     expect(onLink).toHaveBeenCalledWith("README.md:41");
 
@@ -337,6 +364,9 @@ describe("Markdown file links, DOMPurify preservation & cross-worktree inline re
     // 3. Inline code refs: top-level README.md:41, line+col+endLine range, and cross-worktree absolute path
     const refs = Array.from(container.querySelectorAll<HTMLAnchorElement>(".md-file-ref"));
     expect(refs).toHaveLength(3);
+    expect(refs.map((ref) => ref.querySelector("code img.rm-ficon")?.getAttribute("src"))).toEqual(
+      ["README.md", "index.ts", "new.ts"].map(fileIcon),
+    );
     fireEvent.click(refs[0]!);
     expect(onOpenFile).toHaveBeenCalledWith("README.md", 41);
 
@@ -1784,6 +1814,7 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
         name: (name) => name.includes("feat/cross-tree") && name.includes(`${expected}:34`),
       });
       expect((locBtn as HTMLButtonElement).disabled).toBe(false);
+      expect(locBtn.querySelector(".im-ico img.rm-ficon")?.getAttribute("src")).toBe(fileIcon(expected));
       fireEvent.click(locBtn);
       expect(openFile).toHaveBeenCalledWith(expected, 34, { workspaceId: "w-feat" });
       ctx.client.dispose();

@@ -39,6 +39,109 @@ const expectedWriteDigest = (path: string, body: string) =>
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("never drops the base refresh requirement on an older Host", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("not found", { status: 404 }));
+  const client = clientFor(fetch);
+  await expect(
+    client.command("worktree.create", {
+      sourceWorkspaceId: "w-1",
+      branch: "topic",
+      createBranch: true,
+      baseRef: "origin/main",
+      refreshBase: true,
+      path: null,
+      name: null,
+      projectId: null,
+      grantToCaller: true,
+      sparsePaths: ["apps/web"],
+    }),
+  ).rejects.toMatchObject({ code: "worktree_refresh_unavailable", status: 404 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-refresh");
+});
+
+it("never drops a reviewed expansion on an older Host", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+    .mockResolvedValueOnce(Response.json(receipt));
+  const client = clientFor(fetch);
+  const add = { workspaceId: "w-1", paths: ["scripts"] };
+  await expect(
+    client.command("worktree.sparse.add", {
+      ...add,
+      review: { commit: "a".repeat(40), currentPaths: ["packages/web"] },
+    }),
+  ).rejects.toMatchObject({ code: "sparse_checkout_unavailable", status: 404 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-expand");
+  await expect(client.command("worktree.sparse.add", add, receipt.commandId)).resolves.toEqual(receipt);
+  expect(String(fetch.mock.calls[1]?.[0])).toBe("http://host/api/commands");
+});
+
+it("keeps a file review separate from directory expansion on an older Host", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("not found", { status: 404 }));
+  const client = clientFor(fetch);
+  await expect(
+    client.command("worktree.sparse.add", {
+      workspaceId: "w-1",
+      paths: [],
+      review: { commit: "a".repeat(40), currentPaths: ["apps/web"], file: "assets/logo.svg" },
+    }),
+  ).rejects.toMatchObject({ code: "sparse_checkout_unavailable", status: 404 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-expand-file");
+});
+
+it("never retries sparse creation as a full checkout on an older Host", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+    .mockResolvedValueOnce(Response.json(receipt));
+  const client = clientFor(fetch);
+  const create = {
+    sourceWorkspaceId: "w-1",
+    branch: "topic",
+    createBranch: true,
+    baseRef: null,
+    path: null,
+    name: null,
+    projectId: null,
+    grantToCaller: true,
+  };
+  await expect(client.command("worktree.create", { ...create, sparsePackages: ["@test/web"] })).rejects.toMatchObject({
+    code: "sparse_checkout_unavailable",
+    status: 404,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-sparse");
+  await expect(client.command("worktree.create", create, receipt.commandId)).resolves.toEqual(receipt);
+  expect(String(fetch.mock.calls[1]?.[0])).toBe("http://host/api/commands");
+});
+
+it("keeps the Skills array API and accepts page metadata or legacy Host arrays in one request", async () => {
+  const item = { id: "skill-1", name: "one", description: "One", source: "skills_sh", repo: "owner/repo", ref: "main" };
+  const fetchPage = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json([item]))
+    .mockResolvedValueOnce(Response.json({ items: [], nextPage: 42 }))
+    .mockResolvedValueOnce(Response.json([item]))
+    .mockResolvedValueOnce(Response.json([item]))
+    .mockResolvedValueOnce(Response.json([{ ...item, source: "featured" }]));
+  const client = clientFor(fetchPage);
+  expect(await client.librarySkillsMarket!()).toEqual([item]);
+  expect(String(fetchPage.mock.calls[0]?.[0])).not.toContain("paged");
+  expect(await client.librarySkillsMarketPage!("", undefined, { tab: "official", page: 41 })).toEqual({
+    items: [],
+    nextPage: 42,
+  });
+  expect(String(fetchPage.mock.calls[1]?.[0])).toContain("tab=official&page=41&paged=1");
+  expect((await client.librarySkillsMarketPage!()).nextPage).toBe(1);
+  expect((await client.librarySkillsMarketPage!("", undefined, { page: 20 })).nextPage).toBeNull();
+  expect((await client.librarySkillsMarketPage!()).offline).toBe(true);
+  expect(fetchPage).toHaveBeenCalledTimes(5);
+});
+
 it("opts into the Apple inventory while accepting an older Host response", async () => {
   const legacy = { instance: "old", devices: [], issues: [] };
   const current = {

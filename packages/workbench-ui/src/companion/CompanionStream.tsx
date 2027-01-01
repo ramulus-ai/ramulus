@@ -3,7 +3,7 @@
 // - Same-sender bubble grouping with softened inner corners
 // - Airy borderless Companion bubbles & solid accent User bubbles (no boxed enterprise cards!)
 // - Standalone Ramulbot-style artifact cards, compact choice pills, capped ref chips (+N expand)
-// - Hover-revealed (tap-revealed on touch) timestamps & turn-trace links
+// - Message actions on hold or right-click, with shortcuts beside wide-pane bubbles
 // - Warm vertically centered empty state with interactive Companion avatar
 
 import { type CompanionOutboxItem, cacheScopeKey } from "@ramulus/client";
@@ -33,14 +33,12 @@ import {
 } from "@tanstack/react-virtual";
 import {
   type CSSProperties,
-  type KeyboardEvent,
   memo,
   type PointerEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -48,30 +46,33 @@ import {
 } from "react";
 import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import type { MarkdownMedia } from "../markdown-media.ts";
 import { fileRevealItems, resolveLocalWorkspaceFilePath } from "../model/file-reveal.ts";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import type { SaveClientFileMode } from "../platform.ts";
-import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
+import { useCssZoom, useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
-import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
+import { isTouchContextMenu, triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { canAnimateStage } from "../shell/stage-motion.ts";
+import { usePressMenu } from "../shell/use-press-menu.ts";
 import { useOptionalUi } from "../state/ui-store.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { ComposioConnectCards } from "../ui/ComposioConnectCard.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { motionTime } from "../ui/gesture-motion.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
-import { LoadingDots } from "../ui/SurfacePending.tsx";
+import { LoadingDots, SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { useLongPress } from "../ui/use-long-press.ts";
 import { observeReadingOffset } from "../ui/virtual-scroll.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { JumpToLatest } from "../workbench/JumpToLatest.tsx";
 import { openWebLink } from "../workbench/model/web-links.ts";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { RevealFileButton } from "../workbench/rich/FileActions.tsx";
 import { type LightboxImageItem, useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
@@ -95,7 +96,6 @@ import {
 } from "../workbench/ThreadSelectionBar.tsx";
 import { observeThreadTouch } from "../workbench/thread-touch.ts";
 import { hasRichUserMarkdown, UserMessageContent } from "../workbench/UserMessageContent.tsx";
-import { useMessageTap } from "../workbench/use-message-tap.ts";
 import { useNow } from "../workbench/use-now.ts";
 import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 import {
@@ -110,6 +110,7 @@ import { InlinePreview, inlineKind, MediaPending, mediaTarget, useInlineMedia } 
 import { useCompanionStatus } from "./CompanionList.tsx";
 import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import { CompanionPermissionCard, type CompanionPermissionCardProps } from "./CompanionPermissionCard.tsx";
+import { CompanionReferenceIcon } from "./CompanionReferenceIcon.tsx";
 import { CompanionWorkerCard } from "./CompanionWorkerCard.tsx";
 import {
   type CompanionSavedScrollAnchor,
@@ -120,7 +121,7 @@ import { resolveCompanionBubbleTone } from "./companion-bubble-tone.ts";
 import { buildCompanionFailureView, extractRawErrorFromNotice } from "./companion-failure.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { buildQuoteExcerpt, type CompanionReplyQuote, parseQuotedMessage } from "./companion-reply-quote.ts";
-import { createTailMotion } from "./companion-tail-motion.ts";
+import { createTailMotion, MAX_SEND_TRAVEL_X } from "./companion-tail-motion.ts";
 import { companionOpening, companionReplyKey } from "./companion-transcript.ts";
 import { formatShortDuration, turnActionKey } from "./display-status.ts";
 import { openCompanionMessageRef } from "./open-ref.ts";
@@ -129,7 +130,6 @@ import {
   useCompanionActions,
   useCompanionArtifactUrl,
   useCompanionDelegations,
-  useCompanionSlice,
   type useCompanionVoice,
   useCompanionWorkers,
   usePatReaction,
@@ -153,27 +153,10 @@ type CompanionMessageSettlementKeys = {
   answeredMessageIds: Set<string>;
 };
 
-interface VisibleOutboxCache {
-  messages: readonly CompanionPublicMessage[];
-  outbox: readonly CompanionOutboxItem[];
-  keys: CompanionMessageSettlementKeys;
-  value: readonly CompanionOutboxItem[];
-}
-
 function addMessageSettlementKeys(keys: CompanionMessageSettlementKeys, message: CompanionPublicMessage): void {
   if (message.clientCommandId) keys.commandIds.add(message.clientCommandId);
   keys.messageIds.add(message.messageId);
   if (message.choices.some((choice) => choice.chosen)) keys.answeredMessageIds.add(message.messageId);
-}
-
-function buildMessageSettlementKeys(messages: readonly CompanionPublicMessage[]): CompanionMessageSettlementKeys {
-  const keys: CompanionMessageSettlementKeys = {
-    commandIds: new Set<string>(),
-    messageIds: new Set<string>(),
-    answeredMessageIds: new Set<string>(),
-  };
-  for (const message of messages) addMessageSettlementKeys(keys, message);
-  return keys;
 }
 
 function hasRemovedMessageSettlementKey(
@@ -211,46 +194,6 @@ function sameMessagePrefix(previous: readonly CompanionPublicMessage[], messages
     if (previous[i] !== messages[i]) return false;
   }
   return true;
-}
-
-function updateMessageSettlementKeys(
-  cache: VisibleOutboxCache | null,
-  messages: readonly CompanionPublicMessage[],
-): CompanionMessageSettlementKeys {
-  if (!cache || cache.messages === messages) return cache?.keys ?? buildMessageSettlementKeys(messages);
-
-  const previous = cache.messages;
-  const previousTail = previous.at(-1);
-  const nextTail = messages.at(-1);
-  if (previous.length > 0 && previousTail && nextTail) {
-    if (messages.length === previous.length + 1 && sameMessagePrefix(previous, messages)) {
-      const keys = cache.keys;
-      addMessageSettlementKeys(keys, nextTail);
-      return keys;
-    }
-    if (
-      messages.length === previous.length &&
-      previous.length > 1 &&
-      sameMessagePrefix(previous, messages) &&
-      !hasRemovedMessageSettlementKey(previousTail, nextTail, cache.keys)
-    ) {
-      const keys = cache.keys;
-      addMessageSettlementKeys(keys, nextTail);
-      return keys;
-    }
-  }
-  return buildMessageSettlementKeys(messages);
-}
-
-function filterVisibleOutbox(
-  messages: readonly CompanionPublicMessage[],
-  outbox: readonly CompanionOutboxItem[],
-  cache: VisibleOutboxCache | null,
-): VisibleOutboxCache {
-  const keys = updateMessageSettlementKeys(cache, messages);
-  if (cache?.messages === messages && cache.outbox === outbox) return cache;
-  const value = outbox.filter((item) => !isOutboxItemSettled(item, keys));
-  return { messages, outbox, keys, value };
 }
 
 function countNewCompanionMessages(messages: readonly CompanionPublicMessage[], afterSeq: number): number {
@@ -303,9 +246,14 @@ function formatDayDivider(ts: number, locale: string, t: ReturnType<typeof useT>
   }
 }
 
-function formatShortTime(ts: number, locale?: string): string {
+// Reuse the active locale's formatter across virtual row mounts and live edits.
+let shortTime: { locale: string; formatter: Intl.DateTimeFormat } | undefined;
+function formatShortTime(ts: number, locale: string): string {
   try {
-    return new Date(ts).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+    if (shortTime?.locale !== locale) {
+      shortTime = { locale, formatter: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }) };
+    }
+    return shortTime.formatter.format(ts);
   } catch {
     return "";
   }
@@ -316,25 +264,6 @@ function formatBytes(bytes?: number | null): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function refIcon(kind: CompanionMessageRef["kind"]): IconName {
-  switch (kind) {
-    case "matter":
-      return "goal";
-    case "delegation":
-      return "child";
-    case "agent":
-      return "agent";
-    case "file":
-      return "file";
-    case "diff":
-      return "compare";
-    case "coordination":
-      return "tree";
-    case "spec":
-      return "spec";
-  }
 }
 
 function refLabel(ref: CompanionMessageRef): string {
@@ -426,7 +355,7 @@ function FileCaption({
   return (
     <>
       <span className="companion-artifact-file-ic" data-kind={previewKind} aria-hidden="true">
-        <Icon name={companionArtifactIcon(previewKind)} cls="sm" />
+        <InlineFileIcon path={name} fallback={companionArtifactIcon(previewKind)} />
       </span>
       <span className="companion-artifact-file-copy">
         <b className="ell">{name}</b>
@@ -491,6 +420,7 @@ function PendingAttachment({ file, companionId, previewKey }: { file: File; comp
 function CompanionArtifactCard({
   inline = false,
   previewKey,
+  messageActions,
   companionId,
   artifact,
   onOpenImage,
@@ -500,6 +430,7 @@ function CompanionArtifactCard({
   artifact: CompanionArtifact;
   inline?: boolean;
   previewKey?: string | undefined;
+  messageActions?: ((anchor: HTMLElement) => MenuItem[]) | undefined;
   onOpenImage: (item: LightboxImageItem) => void;
   onPreviewArtifact: (artifact: CompanionArtifact) => void;
 }) {
@@ -570,101 +501,106 @@ function CompanionArtifactCard({
     };
   };
 
-  if (isImage) {
-    const handleImageContextMenu = (e: ReactMouseEvent<HTMLButtonElement>) => {
-      if (!displayUrl || imgBroken) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const anchor = e.currentTarget;
-      const items: MenuItem[] = [
-        {
-          label: t("media.lightbox.copy"),
-          icon: "copy",
-          run: () =>
-            void copyMediaImage({
-              mode: "image",
-              filename: downloadFilename,
-              mimeType: artifact.mime,
-              loadBlob: () => loadFullArtifactBlob(),
-              platform: api.platform,
-              overlays: api.overlays,
-              t,
-            }),
-        },
-      ];
-      if (canCopyFileNatively(api.platform)) {
-        items.push({
-          label: t("media.copyOriginalImage"),
-          icon: "file",
-          run: () =>
-            void copyMediaImage({
-              mode: "file",
-              filename: downloadFilename,
-              mimeType: artifact.mime,
-              loadBlob: () => loadFullArtifactBlob(),
-              platform: api.platform,
-              overlays: api.overlays,
-              t,
-            }),
-        });
-      }
-      if (isSvgMedia(artifact.mime, downloadFilename)) {
-        items.push({
-          label: t("media.copySvgSource"),
-          icon: "code",
-          run: () =>
-            void copyMediaImage({
-              mode: "svg-source",
-              filename: downloadFilename,
-              mimeType: artifact.mime,
-              loadBlob: () => loadFullArtifactBlob(),
-              platform: api.platform,
-              overlays: api.overlays,
-              t,
-            }),
-        });
-      }
-      items.push({
-        label: t("media.lightbox.download"),
-        icon: "download",
+  const pressMenu = usePressMenu((anchor, point) => {
+    const items = isImage ? imageItems(anchor) : fileItems();
+    // An attachment-only message has no text bubble to hold.
+    if (messageActions) items.push(...messageActions(anchor));
+    if (items.length) api.overlays.menu(anchor, items, { point });
+  });
+
+  function imageItems(anchor: HTMLElement): MenuItem[] {
+    if (!displayUrl || imgBroken) return [];
+    const items: MenuItem[] = [
+      {
+        label: t("media.lightbox.copy"),
+        icon: "copy",
         run: () =>
-          void saveMediaFile({
+          void copyMediaImage({
+            mode: "image",
             filename: downloadFilename,
             mimeType: artifact.mime,
-            mode: "downloads",
+            loadBlob: () => loadFullArtifactBlob(),
+            platform: api.platform,
+            overlays: api.overlays,
+            t,
+          }),
+      },
+    ];
+    if (canCopyFileNatively(api.platform)) {
+      items.push({
+        label: t("media.copyOriginalImage"),
+        icon: "file",
+        run: () =>
+          void copyMediaImage({
+            mode: "file",
+            filename: downloadFilename,
+            mimeType: artifact.mime,
             loadBlob: () => loadFullArtifactBlob(),
             platform: api.platform,
             overlays: api.overlays,
             t,
           }),
       });
-      if (canSaveAsNatively(api.platform)) {
-        items.push({
-          label: t("media.saveAs"),
-          icon: "download",
-          run: () =>
-            void saveMediaFile({
-              filename: downloadFilename,
-              mimeType: artifact.mime,
-              mode: "save-as",
-              loadBlob: () => loadFullArtifactBlob(),
-              platform: api.platform,
-              overlays: api.overlays,
-              t,
-            }),
-        });
-      }
-      if (artifact.sourceRelPath) items.push(...fileRevealItems(api, ws, artifact.sourceRelPath));
-      items.push(
-        { sep: true },
-        {
-          label: t("media.previewAttachment"),
-          icon: "read",
-          run: () => onOpenImage({ ...buildLightboxItem(), thumbnail: anchor }),
-        },
-      );
-      api.overlays.menu(anchor, items, { point: { x: e.clientX, y: e.clientY } });
-    };
+    }
+    if (isSvgMedia(artifact.mime, downloadFilename)) {
+      items.push({
+        label: t("media.copySvgSource"),
+        icon: "code",
+        run: () =>
+          void copyMediaImage({
+            mode: "svg-source",
+            filename: downloadFilename,
+            mimeType: artifact.mime,
+            loadBlob: () => loadFullArtifactBlob(),
+            platform: api.platform,
+            overlays: api.overlays,
+            t,
+          }),
+      });
+    }
+    items.push({
+      label: t("media.lightbox.download"),
+      icon: "download",
+      run: () =>
+        void saveMediaFile({
+          filename: downloadFilename,
+          mimeType: artifact.mime,
+          mode: "downloads",
+          loadBlob: () => loadFullArtifactBlob(),
+          platform: api.platform,
+          overlays: api.overlays,
+          t,
+        }),
+    });
+    if (canSaveAsNatively(api.platform)) {
+      items.push({
+        label: t("media.saveAs"),
+        icon: "download",
+        run: () =>
+          void saveMediaFile({
+            filename: downloadFilename,
+            mimeType: artifact.mime,
+            mode: "save-as",
+            loadBlob: () => loadFullArtifactBlob(),
+            platform: api.platform,
+            overlays: api.overlays,
+            t,
+          }),
+      });
+    }
+    if (artifact.sourceRelPath) items.push(...fileRevealItems(api, ws, artifact.sourceRelPath));
+    items.push(
+      { sep: true },
+      {
+        label: t("media.previewAttachment"),
+        icon: "read",
+        run: () => onOpenImage({ ...buildLightboxItem(), thumbnail: anchor }),
+      },
+    );
+    return items;
+  }
+
+  if (isImage) {
     return (
       <div
         className="companion-artifact-media"
@@ -678,7 +614,7 @@ function CompanionArtifactCard({
             title={[artifact.name, sizeLabel].filter(Boolean).join(" · ")}
             aria-label={artifact.name}
             onClick={(event) => onOpenImage({ ...buildLightboxItem(), thumbnail: event.currentTarget })}
-            onContextMenu={handleImageContextMenu}
+            {...pressMenu}
             aria-busy={readyUrl !== displayUrl}
           >
             {readyUrl !== displayUrl ? <MediaPending /> : null}
@@ -742,10 +678,8 @@ function CompanionArtifactCard({
     });
   };
 
-  const handleFileContextMenu = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    if (!artifact.artifactId || !api.host.client.companion) return;
-    e.preventDefault();
-    e.stopPropagation();
+  function fileItems(): MenuItem[] {
+    if (!artifact.artifactId || !api.host.client.companion) return [];
     const items: MenuItem[] = [
       {
         label: t("companion.artifact.preview"),
@@ -795,8 +729,8 @@ function CompanionArtifactCard({
       });
     }
     if (artifact.sourceRelPath) items.push(...fileRevealItems(api, ws, artifact.sourceRelPath));
-    api.overlays.menu(e.currentTarget, items, { point: { x: e.clientX, y: e.clientY } });
-  };
+    return items;
+  }
 
   const file = (
     <div className="companion-artifact-file" data-kind={previewKind}>
@@ -805,7 +739,7 @@ function CompanionArtifactCard({
         className="companion-artifact-file-main"
         aria-label={`${t("companion.artifact.preview")}: ${artifact.name}`}
         onClick={openFilePreview}
-        onContextMenu={handleFileContextMenu}
+        {...pressMenu}
       >
         <FileCaption name={artifact.name} previewKind={previewKind} sizeLabel={sizeLabel} />
       </button>
@@ -1064,6 +998,8 @@ type VirtualStreamItem =
     };
 
 interface StreamItemsCache {
+  settlement: CompanionMessageSettlementKeys;
+  delegationMessages: ReadonlyMap<string, CompanionPublicMessage>;
   messages: readonly CompanionPublicMessage[];
   items: VirtualStreamItem[];
   messageItemIndexes: number[];
@@ -1135,19 +1071,51 @@ function buildMessageVirtualItem(
 function buildStreamItems(messages: readonly CompanionPublicMessage[]): StreamItemsCache {
   const items: VirtualStreamItem[] = [];
   const messageItemIndexes: number[] = [];
+  const settlement: CompanionMessageSettlementKeys = {
+    messageIds: new Set(),
+    commandIds: new Set(),
+    answeredMessageIds: new Set(),
+  };
+  const delegationMessages = new Map<string, CompanionPublicMessage>();
   let prevDay: string | null = null;
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (!msg) continue;
     const day = dayKey(msg.createdAt);
-    if (day !== prevDay) {
-      prevDay = day;
+    // The first day label sits beside the history pager. Its key would disappear
+    // when an older page starts on the same day, losing the top scroll anchor.
+    if (prevDay !== null && day !== prevDay) {
       items.push({ kind: "date", key: `day:${day}:${msg.messageId}`, at: msg.createdAt });
     }
+    prevDay = day;
+    addMessageSettlementKeys(settlement, msg);
+    if (messageHasDelegationRef(msg)) delegationMessages.set(msg.messageId, msg);
     messageItemIndexes[i] = items.length;
     items.push(buildMessageVirtualItem(messages, i));
   }
-  return { messages, items, messageItemIndexes, getItemKey: (index) => items[index]?.key ?? index };
+  return {
+    messages,
+    items,
+    messageItemIndexes,
+    settlement,
+    delegationMessages,
+    getItemKey: (index) => items[index]?.key ?? index,
+  };
+}
+
+// The virtualizer has already checked the prefix. Update both indexes here
+// so a new reply never scans the transcript again to settle a local send or
+// find handoffs. A removal of a settlement key needs a full rebuild.
+function updateTailIndexes(cache: StreamItemsCache, next: CompanionPublicMessage, previous?: CompanionPublicMessage) {
+  const { settlement, delegationMessages } = cache;
+  addMessageSettlementKeys(settlement, next);
+  const linked = messageHasDelegationRef(next);
+  if (!linked && !delegationMessages.has(next.messageId)) return delegationMessages;
+  if (previous && previous.role === next.role && previous.refs === next.refs) return delegationMessages;
+  const updated = new Map(delegationMessages);
+  if (linked) updated.set(next.messageId, next);
+  else updated.delete(next.messageId);
+  return updated;
 }
 
 function patchTailMessage(
@@ -1162,6 +1130,7 @@ function patchTailMessage(
     return null;
   if (!sameMessagePrefix(cache.messages, messages)) return null;
   if (dayKey(previousTail.createdAt) !== dayKey(nextTail.createdAt)) return null;
+  if (hasRemovedMessageSettlementKey(previousTail, nextTail, cache.settlement)) return null;
   const itemIndex = cache.messageItemIndexes[lastIndex];
   if (itemIndex === undefined) return null;
   const nextItems = cache.items.slice();
@@ -1174,7 +1143,7 @@ function patchTailMessage(
   }
   // A text delta leaves every key intact. Changing the key function makes
   // the virtualizer discard measurements for the entire window.
-  return { ...cache, messages, items: nextItems };
+  return { ...cache, messages, items: nextItems, delegationMessages: updateTailIndexes(cache, nextTail, previousTail) };
 }
 
 function appendTailMessage(
@@ -1198,7 +1167,14 @@ function appendTailMessage(
   }
   const messageItemIndexes = [...cache.messageItemIndexes, nextItems.length];
   nextItems.push(buildMessageVirtualItem(messages, messages.length - 1));
-  return { messages, items: nextItems, messageItemIndexes, getItemKey: (index) => nextItems[index]?.key ?? index };
+  return {
+    messages,
+    items: nextItems,
+    messageItemIndexes,
+    settlement: cache.settlement,
+    delegationMessages: updateTailIndexes(cache, nextTail),
+    getItemKey: (index) => nextItems[index]?.key ?? index,
+  };
 }
 
 type ReplyPhase = Exclude<CompanionStreamPhase["phase"], "queued" | "waiting">;
@@ -1273,9 +1249,31 @@ function ProgressBody({ children, reveal, onRead }: { children: ReactNode; revea
   );
 }
 
+function MessageQuote({
+  quote,
+  speaker,
+  onJump,
+}: {
+  quote: CompanionReplyQuote;
+  speaker: "user" | "companion";
+  onJump: (id: string) => void;
+}) {
+  return (
+    <button type="button" className={`companion-msg-quote-chip is-${speaker}`} onClick={() => onJump(quote.messageId)}>
+      <span className="companion-msg-quote-bar" aria-hidden="true" />
+      <span className="companion-msg-quote-copy">
+        <b className="ell">{quote.author}</b>
+        <span className="ell">
+          <ReferenceText text={quote.excerpt} />
+        </span>
+      </span>
+    </button>
+  );
+}
+
 /** Keep short pauses quiet. A new public message remounts this indicator,
  * while brief tool calls leave the dots and the last steady label in place. */
-function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
+const CompanionTypingBubble = memo(function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
   const t = useT();
   const [labelPhase, setLabelPhase] = useState<ReplyPhase | null>(null);
   useEffect(() => {
@@ -1297,7 +1295,7 @@ function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
       {!label ? <span className="sr-only">{t("companion.typing.label")}</span> : null}
     </>
   );
-}
+});
 
 export interface CompanionStreamProps {
   hostId: string | null;
@@ -1412,51 +1410,24 @@ export const CompanionStream = memo(function CompanionStream({
       group.sort((a, b) => a.createdAt - b.createdAt || a.workerId.localeCompare(b.workerId));
     return grouped;
   }, [workers]);
-  const delegationMessageIdsRef = useRef<{
-    messages: readonly CompanionPublicMessage[];
-    ids: Set<string>;
-  } | null>(null);
-  const delegationMessageIds = useMemo(() => {
-    const previous = delegationMessageIdsRef.current;
-    if (previous?.messages === messages) return previous.ids;
-    if (previous && previous.messages.length === messages.length && messages.length > 0) {
-      let changedIndex = messages.length - 1;
-      while (changedIndex >= 0 && previous.messages[changedIndex] === messages[changedIndex]) changedIndex--;
-      if (changedIndex === -1) {
-        delegationMessageIdsRef.current = { messages, ids: previous.ids };
-        return previous.ids;
-      }
-      if (changedIndex === messages.length - 1 && sameMessagePrefix(previous.messages, messages)) {
-        const previousTail = previous.messages[changedIndex];
-        const nextTail = messages[changedIndex];
-        const previousHasRef = previousTail ? messageHasDelegationRef(previousTail) : false;
-        const nextHasRef = nextTail ? messageHasDelegationRef(nextTail) : false;
-        if (!previousHasRef && !nextHasRef) {
-          delegationMessageIdsRef.current = { messages, ids: previous.ids };
-          return previous.ids;
-        }
-        const ids = new Set(previous.ids);
-        if (previousTail && messageHasDelegationRef(previousTail)) ids.delete(previousTail.messageId);
-        if (nextTail && messageHasDelegationRef(nextTail)) ids.add(nextTail.messageId);
-        delegationMessageIdsRef.current = { messages, ids };
-        return ids;
-      }
-    }
-    const ids = new Set<string>();
-    for (const message of messages) {
-      if (messageHasDelegationRef(message)) ids.add(message.messageId);
-    }
-    delegationMessageIdsRef.current = { messages, ids };
-    return ids;
+  const streamItemsCacheRef = useRef<StreamItemsCache | null>(null);
+  const rows = useMemo(() => {
+    const previous = streamItemsCacheRef.current;
+    const next =
+      (previous && patchTailMessage(previous, messages)) ??
+      (previous && appendTailMessage(previous, messages)) ??
+      buildStreamItems(messages);
+    streamItemsCacheRef.current = next;
+    return next;
   }, [messages]);
+
+  const { items, getItemKey, delegationMessages } = rows;
   const {
     delegations,
     targets: delegationTargets,
     replyDelegation,
-  } = useCompanionDelegations(delegationMessageIds.size > 0 ? companion.companionId : null);
-  const triggers = useCompanionSlice(companion.companionId, (s) => s.companionTriggers?.[companion.companionId]);
+  } = useCompanionDelegations(delegationMessages.size > 0 ? companion.companionId : null);
   const delegationsById = useMemo(() => new Map(delegations.map((d) => [d.delegationId, d])), [delegations]);
-  const triggersById = useMemo(() => new Map(triggers?.map((tr) => [tr.triggerId, tr])), [triggers]);
   const lightbox = useImageLightbox();
   const backdrop = companion.appearance.backdropPreset ?? "none";
   const [previewArtifact, setPreviewArtifact] = useState<CompanionArtifact | null>(null);
@@ -1470,20 +1441,17 @@ export const CompanionStream = memo(function CompanionStream({
   const turnsById = useMemo(() => new Map(turns.map((turn) => [turn.turnId, turn])), [turns]);
   const messagesById = useMemo(() => {
     // Origin-message lookup is only used by failure notices. Avoid rebuilding an
-    // index over the whole transcript for ordinary streaming turns. Delegation
-    // rows also need the index while a delegation reference is present.
+    // index over the whole transcript for ordinary streaming turns.
     const hasFailureTurn = turns.some((turn) => turn.status === "failed" || turn.status === "unknown");
-    if (!hasFailureTurn && delegationMessageIds.size === 0) return EMPTY_MESSAGE_BY_ID;
+    if (!hasFailureTurn) return EMPTY_MESSAGE_BY_ID;
     return new Map(messages.map((message) => [message.messageId, message]));
-  }, [delegationMessageIds, messages, turns]);
+  }, [messages, turns]);
   const searchMatchSet = useMemo(() => new Set(searchMatchIds ?? []), [searchMatchIds]);
   const linkedDelegationsCacheRef = useRef(new Map<string, LinkedDelegationsCacheEntry>());
   const linkedDelegationsByMessageId = useMemo(() => {
     const previous = linkedDelegationsCacheRef.current;
     const next = new Map<string, LinkedDelegationsCacheEntry>();
-    for (const messageId of delegationMessageIds) {
-      const message = messagesById.get(messageId);
-      if (!message) continue;
+    for (const message of delegationMessages.values()) {
       const cached = previous.get(message.messageId);
       if (cached && cached.refs === message.refs && cached.source === delegationsById) {
         next.set(message.messageId, cached);
@@ -1497,7 +1465,7 @@ export const CompanionStream = memo(function CompanionStream({
     }
     linkedDelegationsCacheRef.current = next;
     return next;
-  }, [delegationsById, delegationMessageIds, messagesById]);
+  }, [delegationsById, delegationMessages]);
   // Artifact lookup is interaction-driven. Do not flatten every artifact on every
   // streaming delta when most frames never open a link.
   const messagesRef = useRef(messages);
@@ -1517,12 +1485,12 @@ export const CompanionStream = memo(function CompanionStream({
   );
   const [expandedRefs, setExpandedRefs] = useState<Record<string, boolean>>({});
   const [rawUserMsgIds, setRawUserMsgIds] = useState<Record<string, boolean>>({});
-  const [revealedTouchId, setRevealedTouchId] = useState<string | null>(null);
   const [answeringChoice, setAnsweringChoice] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [viewportBucket, setViewportBucket] = useState("wide");
+  const viewportBucket = useRef<string | null>(null);
   const viewportWidth = useRef(0);
+  const viewportHeight = useRef(0);
   const autoReadDoneRef = useRef<Set<string>>(new Set());
   const mountHighWaterRef = useRef<{ companionId: string; seeded: boolean; maxSeq: number }>({
     companionId: companion.companionId,
@@ -1540,7 +1508,8 @@ export const CompanionStream = memo(function CompanionStream({
 
   const handleCopyMessage = useCallback(
     (msg: CompanionPublicMessage) => {
-      const text = msg.role === "companion" ? normalizeCodexMarkers(msg.text, "display") : msg.text;
+      const body = parseQuotedMessage(msg.text).body || msg.text;
+      const text = msg.role === "companion" ? normalizeCodexMarkers(body, "display") : body;
       void writeClipboardText(text).then((ok) => {
         if (!ok) {
           api.overlays.toast(t("common.copyFailed"), { kind: "err" });
@@ -1558,45 +1527,35 @@ export const CompanionStream = memo(function CompanionStream({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const update = () => {
-      const tier = document.documentElement.dataset.tier || "wide";
-      const width = el.clientWidth;
-      if (width <= 0) return;
+    // The virtualizer already observes layout. Keep the estimates up to date
+    // without forcing a layout read and a second React commit on every open.
+    const ro = new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width <= 0) return;
+      const { width, height } = entry.contentRect;
       viewportWidth.current = width;
-      const bucket = `${tier}:${Math.max(1, Math.round(width / 160))}`;
-      setViewportBucket(bucket);
-    };
-    update();
-    const ro = new ResizeObserver(update);
+      viewportHeight.current = height;
+      const tier = document.documentElement.dataset.tier || "wide";
+      viewportBucket.current = `${tier}:${Math.max(1, Math.round(width / 160))}`;
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  // Defensively filter outbox entries against settled messages.
-  const visibleOutboxCacheRef = useRef<VisibleOutboxCache | null>(null);
-  const visibleOutbox = useMemo(() => {
-    const next = filterVisibleOutbox(messages, outbox, visibleOutboxCacheRef.current);
-    visibleOutboxCacheRef.current = next;
-    return next.value;
-  }, [messages, outbox]);
-
-  const streamItemsCacheRef = useRef<StreamItemsCache | null>(null);
-  const { items, getItemKey } = useMemo(() => {
-    const previous = streamItemsCacheRef.current;
-    const next =
-      (previous && patchTailMessage(previous, messages)) ??
-      (previous && appendTailMessage(previous, messages)) ??
-      buildStreamItems(messages);
-    streamItemsCacheRef.current = next;
-    return next;
-  }, [messages]);
+  // Each new row snapshot may settle a local send, even if the Host receipt trails it.
+  const visibleOutbox = useMemo(
+    () => (outbox.length ? outbox.filter((item) => !isOutboxItemSettled(item, rows.settlement)) : outbox),
+    [rows, outbox],
+  );
 
   const tabHidden = useTabHidden();
+  const mobile = useFormTier() === "mobile";
+  const { input } = useDeviceEnvironment();
+  const showSideTools = !mobile || (input.primaryPointer === "fine" && input.canHover);
   const windowForeground = useWindowForeground();
   const overlayCovered = useOptionalUi((s) => s.settings !== null || s.onboarding, false);
   const getRowCacheKey = useCallback(
-    (rowKey: string) => `${hostId ?? "local"}::${companion.companionId}::${viewportBucket}::${rowKey}`,
-    [hostId, companion.companionId, viewportBucket],
+    (rowKey: string) => `${hostId ?? "local"}::${companion.companionId}::${viewportBucket.current}::${rowKey}`,
+    [hostId, companion.companionId],
   );
   const getRowCacheKeyRef = useRef(getRowCacheKey);
   getRowCacheKeyRef.current = getRowCacheKey;
@@ -1608,6 +1567,7 @@ export const CompanionStream = memo(function CompanionStream({
   const following = atBottom && !hasNewer && scrollAnchorSeq === null;
   const setFollowing = useCallback(
     (next: boolean) => {
+      if (atBottomRef.current === next) return;
       if (!next) tailMotion.cancel();
       atBottomRef.current = next;
       setAtBottom(next);
@@ -1643,6 +1603,7 @@ export const CompanionStream = memo(function CompanionStream({
     lastAutoNewerAtRef.current = 0;
   }
 
+  const hasItems = items.length > 0;
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure scrollMargin when zoom, older pager, or initial list mount changes
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -1656,7 +1617,10 @@ export const CompanionStream = memo(function CompanionStream({
       }
       if (scroller.clientHeight <= 0) return;
       const visualOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-      const next = Math.max(0, Math.round(visualOffset / cssZoomRef.current - tailMotion.offset + scroller.scrollTop));
+      const next = Math.max(
+        0,
+        Math.round(visualOffset / cssZoomRef.current - tailMotion.offsetFor(list) + scroller.scrollTop),
+      );
       marginMeasuredRef.current = { cssZoom: cssZoomRef.current, hasOlder };
       setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
     };
@@ -1666,7 +1630,9 @@ export const CompanionStream = memo(function CompanionStream({
       prevMeasured.cssZoom !== cssZoom ||
       prevMeasured.hasOlder !== hasOlder ||
       typeof ResizeObserver === "undefined";
-    if (needsSyncMeasure) {
+    // A pinned phone transcript flows from the bottom. Its first resize
+    // supplies the leading inset before paint without an extra layout flush.
+    if (needsSyncMeasure && (!mobile || !atBottomRef.current || typeof ResizeObserver === "undefined")) {
       measureMargin();
     }
     const stopKeyboardAnim = subscribeKeyboardAnimating((animating) => {
@@ -1687,7 +1653,7 @@ export const CompanionStream = memo(function CompanionStream({
       stopKeyboardAnim();
       ro.disconnect();
     };
-  }, [cssZoom, hasOlder, items.length, tabHidden, tailMotion]);
+  }, [cssZoom, hasOlder, hasItems, mobile, tabHidden, tailMotion]);
 
   const scrollToFn = useCallback<typeof elementScroll>((offset, options, instance) => {
     const now = Date.now();
@@ -1701,7 +1667,7 @@ export const CompanionStream = memo(function CompanionStream({
       const item = items[index];
       if (!item) return 96;
       if (item.kind === "date") return 38;
-      const cached = ROW_HEIGHT_CACHE.get(getRowCacheKey(item.key));
+      const cached = viewportBucket.current && ROW_HEIGHT_CACHE.get(getRowCacheKey(item.key));
       if (cached) return cached;
       const w = viewportWidth.current || (typeof window !== "undefined" ? Math.min(720, window.innerWidth) : 640);
       const lineW = Math.max(200, Math.min(680, w - 48));
@@ -1740,6 +1706,10 @@ export const CompanionStream = memo(function CompanionStream({
     [getRowCacheKey, items],
   );
 
+  const [initialRect] = useState(() => ({
+    width: typeof window !== "undefined" ? window.innerWidth : 640,
+    height: typeof window !== "undefined" ? Math.max(360, window.innerHeight - 180) : 640,
+  }));
   const initialCompanionOffset = useCallback(() => {
     const el = scrollRef.current;
     const curTop = el?.scrollTop ?? 0;
@@ -1747,20 +1717,47 @@ export const CompanionStream = memo(function CompanionStream({
     if (!atBottomRef.current || items.length === 0) return 0;
     let total = 0;
     for (let i = 0; i < items.length; i++) total += estimateCompanionRow(i);
-    const ch = el?.clientHeight || (typeof window !== "undefined" ? Math.max(360, window.innerHeight - 180) : 640);
+    const ch = el?.clientHeight || initialRect.height;
     return Math.max(0, total - ch);
-  }, [estimateCompanionRow, items.length]);
+  }, [estimateCompanionRow, initialRect.height, items.length]);
 
-  // On a send from history, the virtual offset still describes the old
-  // viewport. Mount the destination rows before measuring the new bottom.
+  const readingWindow = useRef<{ count: number; rows: number[] } | null>(null);
+  // On first load or a send from history the offset still describes the old
+  // viewport. Estimate one screen from the tail, then add overscan only once.
   const extractRange = useCallback<typeof defaultRangeExtractor>(
     (range) => {
-      if (!following || range.endIndex + range.overscan >= range.count - 1) return defaultRangeExtractor(range);
+      if (!following) {
+        if (mobile) return defaultRangeExtractor(range);
+        // Mounting a row also invalidates styles in its siblings. Refill
+        // both buffers together, while at least half the overscan remains.
+        const previous = readingWindow.current;
+        const buffer = Math.floor(range.overscan / 2);
+        const first = previous?.rows[0];
+        const last = previous?.rows.at(-1);
+        if (
+          previous?.count === range.count &&
+          first !== undefined &&
+          last !== undefined &&
+          first <= Math.max(0, range.startIndex - buffer) &&
+          last >= Math.min(range.count - 1, range.endIndex + buffer)
+        )
+          return previous.rows;
+        const rows = defaultRangeExtractor(range);
+        readingWindow.current = { count: range.count, rows };
+        return rows;
+      }
       const endIndex = range.count - 1;
-      const visible = Math.max(range.endIndex - range.startIndex, range.overscan * 2);
-      return defaultRangeExtractor({ ...range, startIndex: Math.max(0, endIndex - visible), endIndex });
+      if (range.endIndex === endIndex && (!mobile || viewportHeight.current)) return defaultRangeExtractor(range);
+      let startIndex = endIndex;
+      let height = estimateCompanionRow(endIndex);
+      const viewport = viewportHeight.current || initialRect.height;
+      while (startIndex > 0 && height < viewport) height += estimateCompanionRow(--startIndex);
+      // A previously hidden Activity can report a one-row range as it
+      // attaches. Retain the prepared screen until the first real resize.
+      if (range.endIndex === endIndex) startIndex = Math.min(startIndex, range.startIndex);
+      return defaultRangeExtractor({ ...range, startIndex, endIndex });
     },
-    [following],
+    [following, mobile, estimateCompanionRow, initialRect.height],
   );
   // A retained list already has a range for the reveal frame. Reattach
   // the virtualizer from the first resize notification, after normal layout,
@@ -1782,18 +1779,31 @@ export const CompanionStream = memo(function CompanionStream({
           const key = instance.options.getItemKey(idx);
           const cached = instance.itemSizeCache.get(key);
           if (cached !== undefined) return cached;
+          // Refs attach between Markdown DOM writes. Let the observer measure
+          // the whole batch once when pinned, preserving synchronous anchors
+          // for readers paging through history.
+          if (following && typeof ResizeObserver !== "undefined") return instance.options.estimateSize(idx);
         }
         const rectH = el.getBoundingClientRect().height / zoom;
         h = rectH > 0 ? rectH : (el as HTMLElement).offsetHeight;
       }
+      if (h <= 0) {
+        const idx = instance.indexFromElement(el);
+        return instance.itemSizeCache.get(instance.options.getItemKey(idx)) ?? instance.options.estimateSize(idx);
+      }
       const rowKey = (el as HTMLElement).dataset?.rowKey;
-      if (h > 0 && rowKey) setCachedHeight(getRowCacheKeyRef.current(rowKey), Math.round(h));
+      if (rowKey && viewportBucket.current) setCachedHeight(getRowCacheKeyRef.current(rowKey), Math.round(h));
       return h;
     },
     estimateSize: estimateCompanionRow,
     initialOffset: initialCompanionOffset,
+    // Mount a prepared phone tail in the first commit, before the scroll
+    // element attaches. Use the same viewport estimate as the initial offset.
+    ...(mobile && following ? { initialRect } : {}),
     scrollMargin,
-    overscan: 6,
+    // One spare row covers the pinned edge. Restore the scrolling buffer
+    // when the reader starts moving back through the conversation.
+    overscan: mobile ? (following ? 1 : 3) : 6,
     rangeExtractor: extractRange,
     anchorTo: following ? "start" : "end",
     scrollEndThreshold: -1,
@@ -1802,7 +1812,7 @@ export const CompanionStream = memo(function CompanionStream({
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     const scroller = scrollRef.current;
-    if (!scroller || tabHidden || scroller.clientHeight <= 0 || atBottomRef.current) return false;
+    if (!scroller || tabHidden || atBottomRef.current || scroller.clientHeight <= 0) return false;
     const scrollOffset = instance.scrollOffset ?? 0;
     const isFirstMeasure = !measuredKeysRef.current.keys.has(item.key);
     measuredKeysRef.current.keys.add(item.key);
@@ -1906,66 +1916,124 @@ export const CompanionStream = memo(function CompanionStream({
   // The tail flows in normal layout. Never use a stale estimate as a height
   // floor after a receipt replaces the outbox or a tall row gets shorter.
   const mountedTail = lastRow?.index === items.length - 1;
-  const lastViewportHeight = useRef(0);
+  const lastPin = useRef<{
+    top: number;
+    height: number;
+    width: number;
+    row: HTMLElement | null;
+    rowTop: number;
+  } | null>(null);
   const pinCommittedTail = useCallback(
-    (growth?: "line" | "outbox" | "reply") => {
+    (change?: "line" | "outbox" | "reply" | "typing" | "resize") => {
       const el = scrollRef.current;
-      if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null || el.clientHeight <= 0)
+      if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null) {
+        lastPin.current = null;
         return;
+      }
       const height = el.clientHeight;
-      const folding = height > lastViewportHeight.current && lastViewportHeight.current > 0;
-      lastViewportHeight.current = height;
+      if (height <= 0) return;
+      const width = el.clientWidth;
       const bottom = Math.max(0, el.scrollHeight - height);
       const top = el.scrollTop;
+      const prev = lastPin.current;
       if (bottom - top > 1) {
         const now = Date.now();
         programmaticScrollAtRef.current = now;
         markThreadScrollWrite(el, now);
         el.scrollTop = bottom;
-        const inner = innerRef.current;
-        if (growth && inner && !isKeyboardAnimating() && !isComposerMorphing() && !prefersReducedMotion()) {
-          // The browser can clamp scrollTop partway through clearing a tall
-          // editor. Only offset the net displacement since the previous frame.
-          const distance = el.scrollTop - Math.max(top, prevScrollTopRef.current);
-          const inserted =
-            growth === "reply"
-              ? listRef.current?.lastElementChild
-              : growth === "outbox"
-                ? inner.querySelector(".companion-outbox-entry:last-child")
-                : null;
-          if (distance > 0)
-            tailMotion.grow(inner, distance, folding, inserted instanceof HTMLElement ? inserted : null);
-        }
       }
-      prevScrollTopRef.current = el.scrollTop;
+      // The browser may already have clamped scrollTop after a shrink or
+      // a composer fold. Count the net travel once, including that clamp.
+      const pinned = el.scrollTop;
+      // Re-estimating unmounted history after a pane resize can shift both
+      // the virtual spacer and scrollTop by thousands of pixels. Follow the
+      // previous tail row in layout coordinates, unaffected by its animation.
+      const list = listRef.current;
+      const last = list?.lastElementChild;
+      const row = last instanceof HTMLElement ? last : null;
+      const rowTop = row?.offsetTop ?? 0;
+      const rebase =
+        list && prev?.row?.parentElement === list ? (prev.row === row ? rowTop : prev.row.offsetTop) - prev.rowTop : 0;
+      const distance = pinned - (prev?.top ?? prevScrollTopRef.current) - rebase;
+      lastPin.current = { top: pinned, height, width, row, rowTop };
+      prevScrollTopRef.current = pinned;
+      const inner = innerRef.current;
+      if (!change || !inner || !distance || isKeyboardAnimating() || prefersReducedMotion()) return;
+      // The compact editor may still be morphing when a receipt arrives.
+      // Its own animation accounts for viewport changes only.
+      if ((change === "resize" || isComposerMorphing()) && (prev?.width !== width || prev.height !== height)) return;
+      const inserted =
+        change === "reply"
+          ? listRef.current?.lastElementChild
+          : change === "outbox"
+            ? inner.querySelector(".companion-outbox-entry:last-child")
+            : change === "typing"
+              ? inner.querySelector(".companion-reply-status")
+              : null;
+      tailMotion.move(
+        inner,
+        distance,
+        inserted instanceof HTMLElement ? inserted : null,
+        listRef.current,
+        change === "resize",
+      );
     },
     [hasNewer, scrollAnchorSeq, tabHidden, tailMotion],
   );
 
-  // Measure once after React commits, including same-count streaming edits.
-  // ResizeObserver shares the same idempotent write for later media/dock changes.
+  // Insertions need the new bubble's position during the commit. For edits
+  // to the same tail, let the browser measure actual size changes once before
+  // paint rather than forcing layout on every token.
+  const resizeReady = useRef(false);
   const replyPhase = activity === "pending" ? null : activity;
-  const showTyping = !!replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0;
+  const tail = messages.at(-1);
+  const canShowTyping = !!replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0;
+  // A fast first reply can arrive just after the Host echoes a local send.
+  // Let it take the space directly instead of scrolling twice for transient dots.
+  const awaitingFirstReply =
+    canShowTyping && tail?.role === "user" && !!tail.clientCommandId && tail.turnId === replyTurnId;
+  const showWaiting = useDelayedPending(awaitingFirstReply, 220);
+  const showTyping = canShowTyping && (!awaitingFirstReply || showWaiting);
   const sendOrigin = useRef<DOMRect | null>(null);
   const previousTail = useRef<{
     message: CompanionPublicMessage | undefined;
     pending: string | undefined;
-    typing: string | null;
+    typing: string | null | undefined;
   } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: these commits can change the rendered tail
   useLayoutEffect(() => {
     const message = messages.at(-1);
     const pending = visibleOutbox.at(-1)?.commandId;
     const prev = previousTail.current;
-    let growth: "line" | "outbox" | "reply" | undefined;
+    const typing = showTyping ? (replyTurnId ?? null) : undefined;
+    let growth: "line" | "outbox" | "reply" | "typing" | undefined;
     if (prev && pending && pending !== prev.pending) growth = "outbox";
-    else if (prev && !pending && message?.role === "companion") {
-      if (message.seq > (prev.message?.seq ?? 0)) growth = "reply";
-      else if (message.messageId === prev.message?.messageId && message.text !== prev.message.text) growth = "line";
-    }
-    if (observing) pinCommittedTail(growth);
+    else if (prev?.message && message?.role === "companion" && message.seq > prev.message.seq) growth = "reply";
+    else if (prev && typing !== prev.typing) growth = "typing";
+    else if (
+      prev &&
+      (pending !== prev.pending ||
+        (message && message.messageId === prev.message?.messageId && message !== prev.message))
+    )
+      growth = "line";
+    const sameTail =
+      following &&
+      message &&
+      message.messageId === prev?.message?.messageId &&
+      pending === prev.pending &&
+      typing === prev.typing;
+    // Matching the outbox with its receipt keeps the bubble in flow. The
+    // observer pins any real height change before paint, including rewraps.
+    // Still pin synchronously for a newly visible typing indicator.
+    const receipt =
+      prev?.pending &&
+      message?.role === "user" &&
+      message.clientCommandId === prev.pending &&
+      pending === undefined &&
+      (typing === undefined) === (prev.typing === undefined);
+    if (observing && !(resizeReady.current && (sameTail || receipt))) pinCommittedTail(growth);
     // The new local bubble owns the send. A receipt replaces it at rest.
-    if (growth && growth !== "line" && following && !tabHidden && !hasNewer && canAnimateStage()) {
+    if ((growth === "outbox" || growth === "reply") && following && !tabHidden && !hasNewer && canAnimateStage()) {
       if (growth === "outbox") {
         const outbox = innerRef.current?.querySelector<HTMLElement>(".companion-outbox-entry:last-child");
         if (outbox) {
@@ -1977,8 +2045,12 @@ export const CompanionStream = memo(function CompanionStream({
             const zoom = cssZoomRef.current || 1;
             // Follow the direction of the draft without sweeping across
             // earlier messages in wide panes or very short conversations.
-            const x = Math.max(-64, Math.min(0, (origin.left - rect.left) / zoom));
-            const y = Math.max(0, Math.min(24, (origin.top - rect.top) / zoom));
+            const x = Math.max(-MAX_SEND_TRAVEL_X, Math.min(0, (origin.left - rect.left) / zoom));
+            // The stream already moves inside its bottom inset. Spend only
+            // the remaining clearance above the dock on the bubble itself.
+            const edge = scrollRef.current?.getBoundingClientRect().bottom ?? rect.bottom;
+            const clearance = (edge - rect.bottom) / zoom - 14;
+            const y = showTyping ? 0 : Math.max(0, Math.min(24, clearance, (origin.top - rect.top) / zoom));
             bubble.style.setProperty("--send-origin", `${x}px ${y}px`);
           }
           outbox.dataset.sending = "true";
@@ -1989,8 +2061,7 @@ export const CompanionStream = memo(function CompanionStream({
         if (row?.dataset.companionMsgId === message.messageId) row.dataset.fromTyping = "true";
       }
     }
-    previousTail.current =
-      following && !tabHidden ? { message, pending, typing: showTyping ? (replyTurnId ?? null) : null } : null;
+    previousTail.current = following && !tabHidden ? { message, pending, typing } : null;
   }, [
     pinCommittedTail,
     observing,
@@ -2011,7 +2082,7 @@ export const CompanionStream = memo(function CompanionStream({
       tailMotion.cancel();
       sendOrigin.current = null;
       previousTail.current = null;
-      lastViewportHeight.current = 0;
+      lastPin.current = null;
     },
     [companion.companionId, tabHidden, tailMotion],
   );
@@ -2019,15 +2090,20 @@ export const CompanionStream = memo(function CompanionStream({
   const syncScrollEdges = useCallback((el: HTMLDivElement | null) => {
     const wrap = wrapRef.current;
     if (!wrap) return;
-    if (!el || el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight + 4) {
-      delete wrap.dataset.scrollTop;
-      delete wrap.dataset.scrollBottom;
-      return;
+    const height = el?.clientHeight ?? 0;
+    const range = height && el ? el.scrollHeight - height : 0;
+    const top = el?.scrollTop ?? 0;
+    // Attribute mutations invalidate the scroller's masks. Write only at an edge.
+    const above = range > 4 && top > 4;
+    const below = range - top > 6;
+    if (above !== (wrap.dataset.scrollTop === "true")) {
+      if (above) wrap.dataset.scrollTop = "true";
+      else delete wrap.dataset.scrollTop;
     }
-    if (el.scrollTop > 4) wrap.dataset.scrollTop = "true";
-    else delete wrap.dataset.scrollTop;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight > 6) wrap.dataset.scrollBottom = "true";
-    else delete wrap.dataset.scrollBottom;
+    if (below !== (wrap.dataset.scrollBottom === "true")) {
+      if (below) wrap.dataset.scrollBottom = "true";
+      else delete wrap.dataset.scrollBottom;
+    }
   }, []);
 
   // A restored reading position can fit entirely after a resize or folding
@@ -2043,16 +2119,20 @@ export const CompanionStream = memo(function CompanionStream({
       return;
     }
     const ro = new ResizeObserver(() => {
+      resizeReady.current = true;
       if (!observing) setObserving(true);
       if (canFitTranscript && !atBottomRef.current && el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 1) {
         setFollowing(true);
       }
-      pinCommittedTail();
+      pinCommittedTail("resize");
       syncScrollEdges(el);
     });
     ro.observe(inner);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      resizeReady.current = false;
+      ro.disconnect();
+    };
   }, [canFitTranscript, observing, pinCommittedTail, setFollowing, syncScrollEdges, tabHidden]);
 
   // A final page of requested history is still a baseline, even though hasNewer flips to false.
@@ -2214,7 +2294,8 @@ export const CompanionStream = memo(function CompanionStream({
       if (!atBottomRef.current || el.scrollTop <= 0) return;
       // Hand the current visual position to native scrolling before releasing
       // the offset, otherwise the first upward gesture would move backwards.
-      if (tailMotion.offset > 0) el.scrollTop -= tailMotion.offset;
+      const offset = listRef.current ? tailMotion.offsetFor(listRef.current) : tailMotion.offset;
+      if (offset > 0) el.scrollTop -= offset;
       setFollowing(false);
     };
     const onWheel = (event: WheelEvent) => {
@@ -2243,6 +2324,22 @@ export const CompanionStream = memo(function CompanionStream({
     const kbWriteAt = Number(el.dataset.kbScrollWriteAt || 0);
     const now = Date.now();
     const isProgrammatic = now - programmaticScrollAtRef.current <= 120 || (kbWriteAt > 0 && now - kbWriteAt <= 160);
+    // A viewport change can clamp the offset before ResizeObserver runs.
+    // Rows wrapping again in the same frame can then leave a large gap.
+    // Wheel and touch gestures release the pin before their scroll event.
+    const pin = lastPin.current;
+    const nearTail = distFromBottom <= 24;
+    if (
+      atBottomRef.current &&
+      !hasNewer &&
+      pin &&
+      distFromBottom > 2 &&
+      maxTop < pin.top &&
+      (pin.height !== el.clientHeight || pin.width !== el.clientWidth || (isProgrammatic && nearTail))
+    ) {
+      pinCommittedTail();
+      return;
+    }
     // A resize can open a gap without any reading gesture. Only upward travel
     // detaches a follower. Returning to the real tail resumes following.
     const nearBottom =
@@ -2250,15 +2347,15 @@ export const CompanionStream = memo(function CompanionStream({
       (distFromBottom <= 2 ||
         (atBottomRef.current &&
           scrollDelta >= -0.5 &&
-          (distFromBottom <= 24 || (scrollDelta <= 0.5 && curTop > 0 && isProgrammatic))));
+          (nearTail || (scrollDelta <= 0.5 && curTop > 0 && isProgrammatic))));
     setFollowing(nearBottom);
     if (nearBottom) setUnseenCount(0);
     syncScrollEdges(el);
 
     // Debounce localStorage scroll anchor writes so scrolling never blocks frames on synchronous I/O.
-    const vList = virtualizer.getVirtualItems();
-    const midVirtual = vList[Math.floor(vList.length / 2)];
-    const midItem = midVirtual ? itemsRef.current[midVirtual.index] : null;
+    // The mounted buffers can be asymmetric. Save the visible midpoint.
+    const visible = nearBottom ? null : virtualizer.calculateRange();
+    const midItem = visible ? itemsRef.current[Math.floor((visible.startIndex + visible.endIndex) / 2)] : null;
     const anchorSeq = midItem?.kind === "message" ? midItem.message.seq : null;
     pendingScrollAnchorRef.current = {
       companionId: companion.companionId,
@@ -2302,6 +2399,7 @@ export const CompanionStream = memo(function CompanionStream({
     loadingNewer,
     loadingOlder,
     companion.companionId,
+    pinCommittedTail,
     syncScrollEdges,
     triggerLoadNewer,
     triggerLoadOlder,
@@ -2423,110 +2521,6 @@ export const CompanionStream = memo(function CompanionStream({
     [api],
   );
 
-  const openMessageContextMenu = useCallback(
-    (e: ReactMouseEvent<HTMLElement>, msg: CompanionPublicMessage, linkedTurn: CompanionTurn | null) => {
-      if (e.shiftKey || isTouchContextMenu(e.nativeEvent)) return;
-      const target = e.target as Element;
-      if (target.closest("a,input,textarea")) return;
-      e.preventDefault();
-      const selText = window.getSelection()?.toString().trim() ?? "";
-      const parsed = parseQuotedMessage(msg.text);
-      const cleanBody = parsed.body || msg.text;
-      const authorName = msg.role === "user" ? t("companion.stream.you") : companion.name;
-      const menuItems: MenuItem[] = [];
-
-      if (selText) {
-        menuItems.push({
-          label: t("companion.stream.copySelection"),
-          icon: "copy",
-          run: () => void writeClipboardText(selText),
-        });
-        if (onQuoteReply) {
-          menuItems.push({
-            label: t("companion.stream.quoteSelection"),
-            icon: "reply",
-            run: () =>
-              onQuoteReply({
-                messageId: msg.messageId,
-                author: authorName,
-                excerpt: buildQuoteExcerpt(selText),
-              }),
-          });
-        }
-        menuItems.push({ sep: true });
-      }
-
-      menuItems.push({
-        label: t("common.copy"),
-        icon: "copy",
-        run: () => handleCopyMessage(msg),
-      });
-
-      if (onQuoteReply) {
-        menuItems.push({
-          label: t("companion.stream.quoteReply"),
-          icon: "reply",
-          run: () =>
-            onQuoteReply({
-              messageId: msg.messageId,
-              author: authorName,
-              excerpt: buildQuoteExcerpt(cleanBody || msg.artifacts[0]?.name || ""),
-            }),
-        });
-      }
-
-      if (msg.role === "user") {
-        menuItems.push({
-          label: t("companion.stream.editInComposer"),
-          icon: "edit",
-          run: () => onUsePrompt(cleanBody),
-        });
-        if (linkedTurn?.status === "queued" && onWithdrawQueued) {
-          menuItems.push({
-            label: t("companion.stream.withdrawQueued"),
-            icon: "undo",
-            run: () => void onWithdrawQueued(linkedTurn.turnId, cleanBody, msg.matterId),
-          });
-        }
-      }
-
-      if (msg.turnId) {
-        menuItems.push({ sep: true });
-        menuItems.push({
-          label: t(turnActionKey(linkedTurn?.status)),
-          icon: "inspect",
-          run: () => peekRun(msg.turnId, companion.companionId),
-        });
-      }
-
-      if (msg.role === "companion" && voice.ttsEnabled) {
-        const isSpeaking = voice.speakingMessageId === msg.messageId;
-        menuItems.push({
-          label: isSpeaking ? t("companion.voice.stop") : t("companion.voice.play"),
-          icon: isSpeaking ? "mute" : "volume",
-          run: () => {
-            if (isSpeaking) voice.stopSpeaking();
-            else void voice.speak(msg.messageId, stripMarkdownForSpeech(cleanBody));
-          },
-        });
-      }
-
-      api.overlays.menu(e.currentTarget, menuItems, { point: { x: e.clientX, y: e.clientY } });
-    },
-    [
-      api.overlays,
-      handleCopyMessage,
-      onQuoteReply,
-      onUsePrompt,
-      onWithdrawQueued,
-      peekRun,
-      companion.name,
-      companion.companionId,
-      t,
-      voice,
-    ],
-  );
-
   const handlePickChoice = useCallback(
     async (msg: CompanionPublicMessage, choiceId: string) => {
       const key = `${msg.messageId}:${choiceId}`;
@@ -2540,15 +2534,10 @@ export const CompanionStream = memo(function CompanionStream({
     [onAnswerChoice],
   );
 
-  const toggleTouchMeta = useCallback((messageId: string) => {
-    setRevealedTouchId((cur) => (cur === messageId ? null : messageId));
-  }, []);
-
   const replyKey = useMemo(
     () => (replyTurnId ? companionReplyKey(replyTurnId, messages) : null),
     [replyTurnId, messages],
   );
-  const tail = messages.at(-1);
   const firstPending = visibleOutbox[0];
   const showPendingDay =
     firstPending && !hasNewer && (!tail || dayKey(firstPending.createdAt) !== dayKey(tail.createdAt));
@@ -2558,12 +2547,8 @@ export const CompanionStream = memo(function CompanionStream({
   const continuing = tail?.messageId === replyKey && visibleOutbox.length === 0;
   const palette = resolveCompanionPalette(companion.appearance);
   const bubbleTone = useMemo(() => resolveCompanionBubbleTone(palette), [palette]);
-  const isEmpty =
-    messages.length === 0 &&
-    visibleOutbox.length === 0 &&
-    status !== "loading" &&
-    !activity &&
-    permissions.length === 0;
+  const noContent = messages.length === 0 && visibleOutbox.length === 0 && !activity && permissions.length === 0;
+  const isEmpty = noContent && status === "ready" && !hasOlder && !hasNewer;
   const opening = isEmpty ? companionOpening(locale, companion.name, greeting, tone) : null;
 
   useLayoutEffect(() => {
@@ -2652,6 +2637,7 @@ export const CompanionStream = memo(function CompanionStream({
         data-pin={following ? "latest" : "reading"}
         onScroll={handleScroll}
       >
+        {noContent && status === "loading" ? <SurfacePending labelKey="conv.loading" /> : null}
         <div ref={innerRef} className={`companion-stream-inner${isEmpty ? " is-empty" : ""}`}>
           {hasOlder ? (
             <div className="companion-stream-pager" data-state={showOlderLoading ? "loading" : "idle"}>
@@ -2689,10 +2675,19 @@ export const CompanionStream = memo(function CompanionStream({
             </section>
           ) : null}
 
+          {messages[0] ? (
+            <div className="companion-vrow is-date">
+              <div className="companion-date-marker" aria-hidden="true">
+                {formatDayDivider(messages[0].createdAt, locale, t)}
+              </div>
+            </div>
+          ) : null}
           {items.length > 0 ? (
             <div
               ref={listRef}
               style={{
+                // Keep row offsets relative to the list even when it translates.
+                position: "relative",
                 minHeight: mountedTail ? undefined : totalVirtualSize,
                 paddingTop: Math.max(0, before),
                 paddingBottom: after,
@@ -2743,6 +2738,7 @@ export const CompanionStream = memo(function CompanionStream({
                     rowKey={item.key}
                     topCorrection={vItem === firstRow && before < 0 ? before : 0}
                     measureEl={measureEl}
+                    showSideTools={showSideTools}
                     msg={msg}
                     companionId={companion.companionId}
                     companionName={companion.name}
@@ -2764,14 +2760,10 @@ export const CompanionStream = memo(function CompanionStream({
                       ))}
                     delegationTargets={delegationTargets}
                     companionHostId={companion.hostId}
-                    resolvedSourceLabel={
-                      msg.sourceLabel ? (triggersById.get(msg.sourceLabel)?.title ?? msg.sourceLabel) : null
-                    }
                     onReplyDelegation={replyDelegation}
                     isRefsOpen={Boolean(expandedRefs[msg.messageId])}
                     isRawUserMsg={Boolean(rawUserMsgIds[msg.messageId])}
                     isCopied={copiedMsgId === msg.messageId}
-                    isRevealed={revealedTouchId === msg.messageId}
                     isHighlighted={highlightedMsgId === msg.messageId}
                     isSearchHit={searchMatchSet.has(msg.messageId)}
                     isSearchCurrent={activeSearchMsgId === msg.messageId}
@@ -2783,8 +2775,6 @@ export const CompanionStream = memo(function CompanionStream({
                     isSpeaking={voice.speakingMessageId === msg.messageId}
                     onSpeak={voice.speak}
                     onStopSpeaking={voice.stopSpeaking}
-                    onToggleTouchMeta={toggleTouchMeta}
-                    onContextMenu={openMessageContextMenu}
                     onOpenImage={handleOpenImage}
                     onPreviewArtifact={setPreviewArtifact}
                     onJumpToMessage={jumpToMessageById}
@@ -2848,6 +2838,13 @@ export const CompanionStream = memo(function CompanionStream({
                     : typeof item.payload.choiceId === "string"
                       ? item.payload.choiceId
                       : "...";
+                const { quote, body } = parseQuotedMessage(payloadText);
+                const sending =
+                  item.status === "sending" ? (
+                    <span className="companion-msg-sending" role="status" aria-label={t("companion.outbox.sending")}>
+                      <LoadingDots />
+                    </span>
+                  ) : null;
                 const needsRecovery = item.status === "unconfirmed" || item.status === "rejected";
 
                 return (
@@ -2861,6 +2858,7 @@ export const CompanionStream = memo(function CompanionStream({
                   >
                     {item.files?.length ? (
                       <div className="companion-artifacts-grid is-user">
+                        {!body ? sending : null}
                         {item.files.map((file, index) => {
                           const key = `${item.commandId}:${index}`;
                           return (
@@ -2876,32 +2874,34 @@ export const CompanionStream = memo(function CompanionStream({
                     ) : Array.isArray(item.payload.attachments) ? (
                       item.payload.attachments.map((att) => (
                         <span key={att.id} className="companion-artifact-file ell">
-                          {att.name}
+                          <InlineFileIcon path={att.name} /> {att.name}
                         </span>
                       ))
                     ) : null}
-                    {payloadText ? (
-                      <div className="companion-msg-row is-user">
-                        <div className="companion-msg-side-tools is-user">
-                          <span className="companion-msg-hover-time">{formatShortTime(item.createdAt, locale)}</span>
+                    <div className="companion-msg-user-group">
+                      {quote ? <MessageQuote quote={quote} speaker="user" onJump={jumpToMessageById} /> : null}
+                      {body ? (
+                        <div className="companion-msg-row is-user">
+                          <div className="companion-msg-tools">{sending}</div>
+                          <div
+                            className="companion-msg-user-bubble is-pending"
+                            data-has-quote={quote ? "true" : undefined}
+                            data-group-prev={groupPrev || undefined}
+                            data-group-next={groupNext || undefined}
+                            data-state={item.status}
+                          >
+                            <UserMessageContent
+                              text={body}
+                              workspaceId={companionFsWorkspaceId(companion.companionId)}
+                              workspacePath={companion.workspacePath}
+                              onOpenFile={handleOpenCompanionFile}
+                              onLink={handlePendingLink}
+                              onCopy={handleClipboardCopy}
+                            />
+                          </div>
                         </div>
-                        <div
-                          className="companion-msg-user-bubble is-pending"
-                          data-group-prev={groupPrev || undefined}
-                          data-group-next={groupNext || undefined}
-                          data-state={item.status}
-                        >
-                          <UserMessageContent
-                            text={payloadText}
-                            workspaceId={companionFsWorkspaceId(companion.companionId)}
-                            workspacePath={companion.workspacePath}
-                            onOpenFile={handleOpenCompanionFile}
-                            onLink={handlePendingLink}
-                            onCopy={handleClipboardCopy}
-                          />
-                        </div>
-                      </div>
-                    ) : null}
+                      ) : null}
+                    </div>
                     {needsRecovery ? (
                       <div className="companion-outbox-recovery" data-state={item.status} role="status">
                         <div className="companion-outbox-recovery-copy">
@@ -3024,6 +3024,7 @@ interface CompanionMessageRowProps {
   rowKey: string;
   topCorrection: number;
   measureEl: (el: Element | null) => void;
+  showSideTools: boolean;
   msg: CompanionPublicMessage;
   companionId: string;
   companionName: string;
@@ -3035,12 +3036,10 @@ interface CompanionMessageRowProps {
   linkedDelegations?: readonly import("@ramulus/core").CompanionDelegation[] | undefined;
   delegationTargets?: readonly import("./use-companion.ts").CompanionDelegationTarget[] | undefined;
   companionHostId: string;
-  resolvedSourceLabel?: string | null | undefined;
   onReplyDelegation?: ((delegationId: string, text: string) => Promise<unknown>) | undefined;
   isRefsOpen: boolean;
   isRawUserMsg: boolean;
   isCopied: boolean;
-  isRevealed: boolean;
   isHighlighted: boolean;
   isSearchHit: boolean;
   isSearchCurrent: boolean;
@@ -3052,12 +3051,6 @@ interface CompanionMessageRowProps {
   isSpeaking: boolean;
   onSpeak: (messageId: string, text: string) => Promise<void> | void;
   onStopSpeaking: () => void;
-  onToggleTouchMeta: (messageId: string) => void;
-  onContextMenu: (
-    e: ReactMouseEvent<HTMLElement>,
-    msg: CompanionPublicMessage,
-    linkedTurn: CompanionTurn | null,
-  ) => void;
   onOpenImage: (item: LightboxImageItem) => void;
   onPreviewArtifact: (art: CompanionArtifact) => void;
   onJumpToMessage: (messageId: string) => void;
@@ -3084,11 +3077,21 @@ interface CompanionMessageRowProps {
   onOpenSettings?: (() => void) | undefined;
 }
 
+function isMessageControl(target: EventTarget | null) {
+  return (
+    target instanceof Element &&
+    !!target.closest(
+      'a,button,input,textarea,select,summary,label,pre,[role="button"],[contenteditable="true"],video,audio,.genui-shell,.companion-artifacts-grid',
+    )
+  );
+}
+
 const CompanionMessageRow = memo(function CompanionMessageRow({
   index,
   rowKey,
   topCorrection,
   measureEl,
+  showSideTools,
   msg,
   companionId,
   companionName,
@@ -3100,12 +3103,10 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   linkedDelegations = [],
   delegationTargets,
   companionHostId,
-  resolvedSourceLabel = null,
   onReplyDelegation,
   isRefsOpen,
   isRawUserMsg,
   isCopied,
-  isRevealed,
   isHighlighted,
   isSearchHit,
   isSearchCurrent,
@@ -3117,8 +3118,6 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   isSpeaking,
   onSpeak,
   onStopSpeaking,
-  onToggleTouchMeta,
-  onContextMenu,
   onOpenImage,
   onPreviewArtifact,
   onJumpToMessage,
@@ -3143,35 +3142,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const api = useShell();
   const t = useT();
   const locale = useLocale();
-  const tap = useMessageTap(() => onToggleTouchMeta(msg.messageId));
-  const onPointerUp = (event: PointerEvent<HTMLElement>) => {
-    if (event.pointerType === "touch") tap.onRelease(event);
-  };
-  const actionsId = useId();
-  const actionsButton = useRef<HTMLButtonElement>(null);
-  const closeActions = (event: KeyboardEvent<HTMLElement>) => {
-    if (!isRevealed || event.key !== "Escape" || event.defaultPrevented) return;
-    event.preventDefault();
-    event.stopPropagation();
-    onToggleTouchMeta(msg.messageId);
-    actionsButton.current?.focus({ preventScroll: true });
-  };
-  // A native button gives non-hovering devices a Tab stop and Enter/Space
-  // activation without turning rich message content into a nested button.
-  const actionsToggle = (
-    <button
-      type="button"
-      ref={actionsButton}
-      className="btn xs ghost companion-msg-actions-toggle"
-      aria-expanded={isRevealed}
-      aria-controls={actionsId}
-      onClick={() => onToggleTouchMeta(msg.messageId)}
-      onKeyDown={closeActions}
-    >
-      <Icon name="more" cls="xs" />
-      {t("msg.actions")}
-    </button>
-  );
+  const messageTime = formatShortTime(msg.createdAt, locale);
 
   const handleLink = useCallback(
     (href: string) => onMarkdownLink(href, msg.artifacts),
@@ -3252,6 +3223,220 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
     </>
   );
   const isQueuedUserMsg = msg.role === "user" && linkedTurn?.status === "queued";
+  const isUser = msg.role === "user";
+  const fileOnly = isUser && !!msg.artifacts.length && !msgBodyText.trim();
+  const body = msgBodyText || msg.artifacts[0]?.name || "";
+  const rich = isUser && hasRichUserMarkdown(msgBodyText);
+  const quote = (text = body) =>
+    onQuoteReply?.({
+      messageId: msg.messageId,
+      author: isUser ? t("companion.stream.you") : companionName,
+      excerpt: buildQuoteExcerpt(text),
+    });
+  const copy = () => onCopyMessage(msg);
+  const toggleRaw = () => {
+    triggerHaptic(api.platform, api.ui, "selection");
+    onToggleRawUserMsg(msg.messageId);
+  };
+  const withdraw =
+    isQueuedUserMsg && linkedTurn && onWithdrawQueued
+      ? () => void onWithdrawQueued(linkedTurn.turnId, body, msg.matterId)
+      : null;
+  const speak = () => {
+    if (isSpeaking) onStopSpeaking();
+    else void onSpeak(msg.messageId, stripMarkdownForSpeech(body));
+  };
+  const rawLabel = t(isRawUserMsg ? "msg.viewRendered" : "msg.viewRaw");
+  const voiceLabel = t(isSpeaking ? "companion.voice.stop" : "companion.voice.play");
+  const messageActions = (anchor: HTMLElement, passage?: Element) => {
+    const items: MenuItem[] = [{ group: messageTime }];
+    const selection = window.getSelection();
+    const selected =
+      selection &&
+      !selection.isCollapsed &&
+      anchor.contains(selection.anchorNode) &&
+      anchor.contains(selection.focusNode)
+        ? selection.toString().trim()
+        : "";
+    if (selected) {
+      if (onQuoteReply)
+        items.push({
+          label: t("companion.stream.quoteSelection"),
+          icon: "reply",
+          run: () => quote(selected),
+        });
+      items.push(
+        {
+          label: t("companion.stream.copySelection"),
+          icon: "copy",
+          run: () => onClipboardCopy(selected),
+        },
+        { sep: true },
+      );
+    }
+    if (onQuoteReply) items.push({ label: t("companion.stream.quoteReply"), icon: "reply", run: () => quote() });
+    if (msgBodyText) items.push({ label: t("common.copy"), icon: "copy", run: copy });
+    if (passage?.textContent?.trim())
+      items.push({
+        label: t("companion.stream.selectText"),
+        icon: "type",
+        run: () => {
+          if (!passage.isConnected) return;
+          const range = document.createRange();
+          range.selectNodeContents(passage);
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        },
+      });
+    if (isUser) {
+      if (rich) items.push({ label: rawLabel, icon: isRawUserMsg ? "read" : "code", run: toggleRaw });
+      if (msgBodyText)
+        items.push({ label: t("companion.stream.editInComposer"), icon: "edit", run: () => onUsePrompt(msgBodyText) });
+      if (withdraw) items.push({ label: t("companion.stream.withdrawQueued"), icon: "undo", run: withdraw });
+    }
+    if (msg.turnId)
+      items.push({ sep: true }, { label: traceAction, icon: "inspect", run: () => onPeekRun(msg.turnId) });
+    if (!isUser && ttsEnabled) items.push({ label: voiceLabel, icon: isSpeaking ? "mute" : "volume", run: speak });
+    return items;
+  };
+  const openMenu = (anchor: HTMLElement, point?: { x: number; y: number }, passage?: Element) => {
+    api.overlays.menu(
+      anchor,
+      messageActions(anchor, passage),
+      point
+        ? { point }
+        : {
+            align: isUser ? "start" : "end",
+            toggle: true,
+            dismissOnAnchorScroll: true,
+          },
+    );
+  };
+
+  const handleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
+    if (event.shiftKey || event.defaultPrevented || isMessageControl(event.target)) return;
+    if (isTouchContextMenu(event.nativeEvent)) {
+      // Leave native selection handles alone. A hold that we own must not
+      // trigger a second system menu or a synthetic tap on release.
+      if ((event.target as Element).closest("[data-context-menu-open]")) event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    openMenu(event.currentTarget, { x: event.clientX, y: event.clientY });
+  };
+  const { pressing, ...press } = useLongPress({
+    onLongPress: ({ target, x, y }) => {
+      if (!(target instanceof Element) || !target.isConnected || window.getSelection()?.type === "Range") return;
+      const bubble = target.closest<HTMLElement>(".companion-msg-bubble, .companion-msg-user-bubble");
+      if (!bubble) return;
+      triggerHaptic(api.platform, api.ui, "medium");
+      // A long reply can span several screens. Start at the pressed paragraph
+      // and let the native handles and the shared selection toolbar take over.
+      const passage =
+        target.closest("p, li, blockquote, td, th, h1, h2, h3, h4, h5, h6, .md-block, .bubble-raw") ??
+        bubble.querySelector(".companion-msg-body, .prose-u, .bubble-raw") ??
+        bubble;
+      openMenu(bubble, { x, y }, passage);
+    },
+  });
+  const bubbleEvents = {
+    ...press,
+    "data-holding": pressing || undefined,
+    onPointerDown(event: PointerEvent<HTMLElement>) {
+      if (!event.isPrimary || isMessageControl(event.target) || window.getSelection()?.type === "Range") return;
+      press.onPointerDown(event);
+    },
+  };
+  const tools = (
+    <div className="companion-msg-tools">
+      <div className="companion-msg-actions">
+        {showSideTools ? (
+          <>
+            <span className="companion-msg-hover-time">{messageTime}</span>
+            {onQuoteReply && body ? (
+              <button
+                type="button"
+                className="companion-msg-icon-btn"
+                aria-label={t("companion.stream.quoteReply")}
+                data-tip={t("companion.stream.quoteReply")}
+                onClick={() => quote()}
+              >
+                <Icon name="reply" />
+              </button>
+            ) : null}
+            {msgBodyText ? (
+              <button
+                type="button"
+                className={`companion-msg-icon-btn${isCopied ? " is-ok" : ""}`}
+                aria-label={t("common.copy")}
+                data-tip={isCopied ? t("msg.copied") : t("common.copy")}
+                onClick={copy}
+              >
+                <Icon name={isCopied ? "check" : "copy"} />
+              </button>
+            ) : null}
+            {withdraw ? (
+              <button
+                type="button"
+                className="companion-msg-icon-btn is-extra"
+                aria-label={t("companion.stream.withdrawQueued")}
+                data-tip={t("companion.stream.withdrawQueued")}
+                onClick={withdraw}
+              >
+                <Icon name="undo" cls="xs" />
+              </button>
+            ) : null}
+            {rich ? (
+              <button
+                type="button"
+                className={`companion-msg-icon-btn is-extra${isRawUserMsg ? " is-ok" : ""}`}
+                aria-pressed={isRawUserMsg}
+                aria-label={rawLabel}
+                data-tip={rawLabel}
+                onClick={toggleRaw}
+              >
+                <Icon name={isRawUserMsg ? "read" : "code"} cls="xs" />
+              </button>
+            ) : null}
+            {!isUser && ttsEnabled ? (
+              <button
+                type="button"
+                className="companion-msg-icon-btn is-extra"
+                aria-label={voiceLabel}
+                data-tip={voiceLabel}
+                onClick={speak}
+              >
+                <Icon name={isSpeaking ? "mute" : "volume"} cls="xs" />
+              </button>
+            ) : null}
+          </>
+        ) : null}
+        <button
+          type="button"
+          className="companion-msg-icon-btn companion-msg-more"
+          aria-label={t("msg.actions")}
+          data-tip={t("msg.actions")}
+          aria-haspopup="menu"
+          onClick={(event) => openMenu(event.currentTarget)}
+        >
+          <Icon name="more" cls="sm" />
+        </button>
+      </div>
+      {showSideTools && !isUser && msg.turnId ? (
+        <button
+          type="button"
+          className="companion-msg-trace-btn"
+          aria-label={traceLabel}
+          data-tip={traceAction}
+          onClick={() => onPeekRun(msg.turnId)}
+        >
+          <span className="ell">{traceSummary || traceAction}</span>
+          <Icon name="chev" cls="xs" />
+        </button>
+      ) : null}
+    </div>
+  );
+
   const isFailureNotice =
     msg.role === "system" &&
     !(linkedTurn?.status === "completed" && linkedTurn.publicDelivery !== "missing") &&
@@ -3276,101 +3461,37 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
           className="companion-msg is-user"
           data-companion-msg-id={msg.messageId}
           data-companion-role="user"
-          data-revealed={isRevealed ? "true" : undefined}
-          onPointerDown={tap.onPointerDown}
-          onPointerUp={onPointerUp}
-          onContextMenu={(e) => onContextMenu(e, msg, linkedTurn)}
+          onContextMenu={handleContextMenu}
         >
           {msg.artifacts.length > 0 ? (
-            <div className="companion-artifacts-grid is-user">
-              {msg.artifacts.map((art, index) => (
-                <CompanionArtifactCard
-                  previewKey={msg.clientCommandId ? `${msg.clientCommandId}:${index}` : undefined}
-                  key={art.artifactId}
-                  companionId={companionId}
-                  artifact={art}
-                  onOpenImage={onOpenImage}
-                  onPreviewArtifact={onPreviewArtifact}
-                />
-              ))}
+            <div className="companion-msg-row is-user is-attachment">
+              {fileOnly ? tools : null}
+              <div className="companion-artifacts-grid is-user">
+                {msg.artifacts.map((art, index) => (
+                  <CompanionArtifactCard
+                    previewKey={msg.clientCommandId ? `${msg.clientCommandId}:${index}` : undefined}
+                    messageActions={fileOnly ? messageActions : undefined}
+                    key={art.artifactId}
+                    companionId={companionId}
+                    artifact={art}
+                    onOpenImage={onOpenImage}
+                    onPreviewArtifact={onPreviewArtifact}
+                  />
+                ))}
+              </div>
             </div>
           ) : null}
           <div className="companion-msg-user-group">
             {parsedQuote.quote ? (
-              <button
-                type="button"
-                className="companion-msg-quote-chip is-user"
-                onClick={() => {
-                  if (parsedQuote.quote) onJumpToMessage(parsedQuote.quote.messageId);
-                }}
-              >
-                <span className="companion-msg-quote-bar" aria-hidden="true" />
-                <span className="companion-msg-quote-copy">
-                  <b className="ell">{parsedQuote.quote.author}</b>
-                  <span className="ell">{parsedQuote.quote.excerpt}</span>
-                </span>
-              </button>
+              <MessageQuote quote={parsedQuote.quote} speaker="user" onJump={onJumpToMessage} />
             ) : null}
             {msgBodyText.trim() || (!parsedQuote.quote && !msg.artifacts.length) ? (
               <div className="companion-msg-row is-user">
-                <div className="companion-msg-side-tools is-user">
-                  {isQueuedUserMsg && linkedTurn && onWithdrawQueued ? (
-                    <button
-                      type="button"
-                      className="companion-msg-icon-btn"
-                      aria-label={t("companion.stream.withdrawQueued")}
-                      data-tip={t("companion.stream.withdrawQueued")}
-                      onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text, msg.matterId)}
-                    >
-                      <Icon name="undo" cls="xs" />
-                    </button>
-                  ) : null}
-                  {onQuoteReply ? (
-                    <button
-                      type="button"
-                      className="companion-msg-icon-btn"
-                      aria-label={t("companion.stream.quoteReply")}
-                      data-tip={t("companion.stream.quoteReply")}
-                      onClick={() =>
-                        onQuoteReply({
-                          messageId: msg.messageId,
-                          author: t("companion.stream.you"),
-                          excerpt: buildQuoteExcerpt(msgBodyText || msg.artifacts[0]?.name || ""),
-                        })
-                      }
-                    >
-                      <Icon name="reply" cls="xs" />
-                    </button>
-                  ) : null}
-                  {hasRichUserMarkdown(msgBodyText) ? (
-                    <button
-                      type="button"
-                      className={`companion-msg-icon-btn${isRawUserMsg ? " is-ok" : ""}`}
-                      aria-pressed={isRawUserMsg}
-                      aria-label={t(isRawUserMsg ? "msg.viewRendered" : "msg.viewRaw")}
-                      data-tip={t(isRawUserMsg ? "msg.viewRendered" : "msg.viewRaw")}
-                      onClick={() => {
-                        triggerHaptic(api.platform, api.ui, "selection");
-                        onToggleRawUserMsg(msg.messageId);
-                      }}
-                    >
-                      <Icon name={isRawUserMsg ? "read" : "code"} cls="xs" />
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className={`companion-msg-icon-btn${isCopied ? " is-ok" : ""}`}
-                    aria-label={t("common.copy")}
-                    data-tip={isCopied ? t("msg.copied") : t("common.copy")}
-                    onClick={() => onCopyMessage(msg)}
-                  >
-                    <Icon name={isCopied ? "check" : "copy"} cls="xs" />
-                  </button>
-                  <span className="companion-msg-hover-time">{formatShortTime(msg.createdAt, locale)}</span>
-                </div>
+                {tools}
                 <div
+                  {...bubbleEvents}
                   className="companion-msg-user-bubble"
-                  data-rich={hasRichUserMarkdown(msgBodyText) && !isRawUserMsg ? "true" : undefined}
+                  data-rich={rich && !isRawUserMsg ? "true" : undefined}
                   data-has-quote={parsedQuote.quote ? "true" : undefined}
                   data-group-prev={groupPrev ? "true" : undefined}
                   data-group-next={groupNext ? "true" : undefined}
@@ -3390,49 +3511,11 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             ) : null}
           </div>
-          {actionsToggle}
-          <fieldset
-            id={actionsId}
-            className="companion-msg-touch-meta is-user"
-            aria-label={t("msg.actions")}
-            hidden={!isRevealed}
-            onKeyDown={closeActions}
-          >
-            <span className="companion-msg-touch-pill">
-              <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
-              {onQuoteReply ? (
-                <button
-                  type="button"
-                  className="companion-msg-foot-btn"
-                  aria-label={t("companion.stream.quoteReply")}
-                  onClick={() =>
-                    onQuoteReply({
-                      messageId: msg.messageId,
-                      author: t("companion.stream.you"),
-                      excerpt: buildQuoteExcerpt(msgBodyText || msg.artifacts[0]?.name || ""),
-                    })
-                  }
-                >
-                  <Icon name="reply" cls="xs" />
-                  <span>{t("companion.stream.quoteReply")}</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className={`companion-msg-foot-btn${isCopied ? " is-ok" : ""}`}
-                aria-label={t("common.copy")}
-                onClick={() => onCopyMessage(msg)}
-              >
-                <Icon name={isCopied ? "check" : "copy"} cls="xs" />
-                <span>{isCopied ? t("msg.copied") : t("common.copy")}</span>
-              </button>
-            </span>
-          </fieldset>
           {msg.refs.length > 0 ? (
             <div className="companion-refs-row is-user">
               {withOccurrenceKeys(visibleRefs, refIdentity).map(({ item: ref, key }) => (
                 <button key={key} type="button" className="companion-ref-pill" onClick={() => onOpenMessageRef(ref)}>
-                  <Icon name={refIcon(ref.kind)} cls="xs" />
+                  <CompanionReferenceIcon reference={ref} />
                   <span className="ell">{refLabel(ref)}</span>
                 </button>
               ))}
@@ -3455,15 +3538,6 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   ? t("companion.stream.queuedMatter", { title: matterTitle })
                   : t("companion.turn.status.queued")}
               </span>
-              {isRevealed && onWithdrawQueued ? (
-                <button
-                  type="button"
-                  className="companion-msg-inline-link"
-                  onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text, msg.matterId)}
-                >
-                  {t("companion.stream.withdrawQueued")}
-                </button>
-              ) : null}
             </div>
           ) : null}
         </article>
@@ -3490,7 +3564,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   ? t("companion.turn.status.completed")
                   : msg.text}
               </span>
-              <span className="companion-msg-time">{formatShortTime(msg.createdAt, locale)}</span>
+              <span className="companion-msg-time">{messageTime}</span>
               {msg.turnId ? (
                 <button type="button" className="companion-msg-system-link" onClick={() => onPeekRun(msg.turnId)}>
                   <span>{traceAction}</span>
@@ -3505,42 +3579,17 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
           className="companion-msg is-companion"
           data-companion-msg-id={msg.messageId}
           data-companion-role="companion"
-          data-revealed={isRevealed ? "true" : undefined}
-          onPointerDown={tap.onPointerDown}
-          onPointerUp={onPointerUp}
-          onContextMenu={(e) => onContextMenu(e, msg, linkedTurn)}
+          aria-label={intent === "alert" ? t("companion.intent.alert") : undefined}
+          onContextMenu={handleContextMenu}
         >
           <div className="companion-msg-companion-col">
             <div className="companion-msg-companion-lead">
-              {resolvedSourceLabel ||
-              msg.sourceLabel ||
-              (intent !== "answer" && intent !== "question" && intent !== "progress") ? (
-                <div className="companion-msg-overline">
-                  {intent !== "answer" && intent !== "question" && intent !== "progress" ? (
-                    <span>{t(`companion.intent.${intent}`)}</span>
-                  ) : null}
-                  {resolvedSourceLabel || msg.sourceLabel ? (
-                    <span>{resolvedSourceLabel || msg.sourceLabel}</span>
-                  ) : null}
-                </div>
-              ) : null}
               {parsedQuote.quote ? (
-                <button
-                  type="button"
-                  className="companion-msg-quote-chip is-companion"
-                  onClick={() => {
-                    if (parsedQuote.quote) onJumpToMessage(parsedQuote.quote.messageId);
-                  }}
-                >
-                  <span className="companion-msg-quote-bar" aria-hidden="true" />
-                  <span className="companion-msg-quote-copy">
-                    <b className="ell">{parsedQuote.quote.author}</b>
-                    <span className="ell">{parsedQuote.quote.excerpt}</span>
-                  </span>
-                </button>
+                <MessageQuote quote={parsedQuote.quote} speaker="companion" onJump={onJumpToMessage} />
               ) : null}
-              <div className="companion-msg-row is-companion" data-has-genui={msgHasGenui ? "true" : undefined}>
+              <div className="companion-msg-row is-companion">
                 <div
+                  {...bubbleEvents}
                   className="companion-msg-bubble"
                   data-intent={intent}
                   data-urgency={msg.urgency}
@@ -3562,63 +3611,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                     <div className="companion-msg-body prose-a">{companionContent}</div>
                   )}
                 </div>
-                <div className="companion-msg-side-meta is-companion">
-                  <div className="companion-msg-side-row">
-                    <span className="companion-msg-hover-time">{formatShortTime(msg.createdAt, locale)}</span>
-                    {onQuoteReply ? (
-                      <button
-                        type="button"
-                        className="companion-msg-icon-btn"
-                        aria-label={t("companion.stream.quoteReply")}
-                        data-tip={t("companion.stream.quoteReply")}
-                        onClick={() =>
-                          onQuoteReply({
-                            messageId: msg.messageId,
-                            author: companionName,
-                            excerpt: buildQuoteExcerpt(msgBodyText || msg.artifacts[0]?.name || ""),
-                          })
-                        }
-                      >
-                        <Icon name="reply" cls="xs" />
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className={`companion-msg-icon-btn${isCopied ? " is-ok" : ""}`}
-                      aria-label={t("common.copy")}
-                      data-tip={isCopied ? t("msg.copied") : t("common.copy")}
-                      onClick={() => onCopyMessage(msg)}
-                    >
-                      <Icon name={isCopied ? "check" : "copy"} cls="xs" />
-                    </button>
-                    {ttsEnabled ? (
-                      <button
-                        type="button"
-                        className="companion-msg-icon-btn"
-                        aria-label={isSpeaking ? t("companion.voice.stop") : t("companion.voice.play")}
-                        data-tip={isSpeaking ? t("companion.voice.stop") : t("companion.voice.play")}
-                        onClick={() => {
-                          if (isSpeaking) onStopSpeaking();
-                          else void onSpeak(msg.messageId, stripMarkdownForSpeech(msg.text));
-                        }}
-                      >
-                        <Icon name={isSpeaking ? "mute" : "volume"} cls="xs" />
-                      </button>
-                    ) : null}
-                  </div>
-                  {msg.turnId ? (
-                    <button
-                      type="button"
-                      className="companion-msg-trace-btn"
-                      aria-label={traceLabel}
-                      data-tip={traceAction}
-                      onClick={() => onPeekRun(msg.turnId)}
-                    >
-                      <span className="ell">{traceSummary || traceAction}</span>
-                      <Icon name="chev" cls="xs" />
-                    </button>
-                  ) : null}
-                </div>
+                {tools}
               </div>
             </div>
 
@@ -3683,7 +3676,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               <div className="companion-refs-row">
                 {withOccurrenceKeys(visibleRefs, refIdentity).map(({ item: ref, key }) => (
                   <button key={key} type="button" className="companion-ref-pill" onClick={() => onOpenMessageRef(ref)}>
-                    <Icon name={refIcon(ref.kind)} cls="xs" />
+                    <CompanionReferenceIcon reference={ref} />
                     <span className="ell">{refLabel(ref)}</span>
                   </button>
                 ))}
@@ -3698,69 +3691,6 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                 ) : null}
               </div>
             ) : null}
-
-            {actionsToggle}
-            <fieldset
-              id={actionsId}
-              className="companion-msg-touch-meta is-companion"
-              aria-label={t("msg.actions")}
-              hidden={!isRevealed}
-              onKeyDown={closeActions}
-            >
-              <span className="companion-msg-touch-pill">
-                <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
-                {msg.turnId ? (
-                  <button
-                    type="button"
-                    className="companion-msg-foot-btn is-trace"
-                    aria-label={traceLabel}
-                    onClick={() => onPeekRun(msg.turnId)}
-                  >
-                    <span>{traceSummary || traceAction}</span>
-                    <Icon name="chev" cls="xs" />
-                  </button>
-                ) : null}
-                {onQuoteReply ? (
-                  <button
-                    type="button"
-                    className="companion-msg-foot-btn"
-                    aria-label={t("companion.stream.quoteReply")}
-                    onClick={() =>
-                      onQuoteReply({
-                        messageId: msg.messageId,
-                        author: companionName,
-                        excerpt: buildQuoteExcerpt(msgBodyText || msg.artifacts[0]?.name || ""),
-                      })
-                    }
-                  >
-                    <Icon name="reply" cls="xs" />
-                    <span>{t("companion.stream.quoteReply")}</span>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className={`companion-msg-foot-btn${isCopied ? " is-ok" : ""}`}
-                  aria-label={t("common.copy")}
-                  onClick={() => onCopyMessage(msg)}
-                >
-                  <Icon name={isCopied ? "check" : "copy"} cls="xs" />
-                  <span>{isCopied ? t("msg.copied") : t("common.copy")}</span>
-                </button>
-                {ttsEnabled ? (
-                  <button
-                    type="button"
-                    className="companion-msg-foot-btn"
-                    onClick={() => {
-                      if (isSpeaking) onStopSpeaking();
-                      else void onSpeak(msg.messageId, stripMarkdownForSpeech(msg.text));
-                    }}
-                  >
-                    <Icon name={isSpeaking ? "mute" : "volume"} cls="xs" />
-                    <span>{isSpeaking ? t("companion.voice.stop") : t("companion.voice.play")}</span>
-                  </button>
-                ) : null}
-              </span>
-            </fieldset>
           </div>
         </article>
       )}
