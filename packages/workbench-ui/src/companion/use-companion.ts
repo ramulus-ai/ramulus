@@ -684,19 +684,28 @@ export function useCompanionStream(
     );
   }, [hidden, hostStore, matterId, companionId]);
 
-  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const flushPendingDraft = useRef<(() => void) | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: flush the previous companion before changing draft owners.
-  useEffect(
-    () => () => {
-      if (draftTimerRef.current) {
-        clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
-        flushPendingDraft.current?.();
-      }
-    },
-    [companionId],
-  );
+  const pendingDraft = useRef<{ timer: ReturnType<typeof setTimeout>; save: () => void } | null>(null);
+  const flushDraft = useCallback(() => {
+    const pending = pendingDraft.current;
+    if (!pending) return;
+    pendingDraft.current = null;
+    clearTimeout(pending.timer);
+    pending.save();
+  }, []);
+  useEffect(() => {
+    if (!companionId || hidden) return;
+    // A page can be frozen without React unmounting the conversation.
+    const onVisibilityChange = () => {
+      if (document.hidden) flushDraft();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", flushDraft);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", flushDraft);
+      flushDraft();
+    };
+  }, [companionId, hidden, flushDraft]);
 
   const loadOlder = useCallback(
     async (limit?: number) => {
@@ -745,35 +754,25 @@ export function useCompanionStream(
   const setDraft = useCallback(
     (text: string, opts?: { matterId?: string | null; mode?: "queue" | "steer"; immediate?: boolean }) => {
       if (!companionId) return;
-      if (draftTimerRef.current) {
-        clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
-      }
-      const flush = () => {
+      if (pendingDraft.current) clearTimeout(pendingDraft.current.timer);
+      pendingDraft.current = null;
+      const save = () => {
         void hostStore.saveCompanionDraft?.(companionId, {
           text,
           matterId: opts?.matterId !== undefined ? opts.matterId : (matterId ?? null),
           mode: opts?.mode ?? "queue",
         });
       };
-      if (opts?.immediate) flush();
-      else {
-        flushPendingDraft.current = flush;
-        draftTimerRef.current = setTimeout(() => {
-          draftTimerRef.current = null;
-          flush();
-        }, 250);
-      }
+      if (opts?.immediate) save();
+      else pendingDraft.current = { save, timer: setTimeout(flushDraft, 250) };
     },
-    [hostStore, matterId, companionId],
+    [hostStore, matterId, companionId, flushDraft],
   );
 
   const clearDraft = useCallback(async () => {
     if (!companionId) return;
-    if (draftTimerRef.current) {
-      clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = null;
-    }
+    if (pendingDraft.current) clearTimeout(pendingDraft.current.timer);
+    pendingDraft.current = null;
     await hostStore.clearCompanionDraft?.(companionId);
   }, [hostStore, companionId]);
 
@@ -940,6 +939,7 @@ export function useCompanionStream(
     outbox: visibleOutbox,
     draft,
     setDraft,
+    flushDraft,
     clearDraft,
     sendMessage,
     answerChoice,

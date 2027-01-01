@@ -280,7 +280,39 @@
 }
 
 .companion-activity-body.companion-capability-summary {
+  gap: 8px;
+}
+
+.companion-capability-actions {
+  display: flex;
+  align-items: center;
   gap: 4px;
+}
+.companion-capability-actions .ibtn {
+  color: var(--brand-accent);
+  background: var(--control-fill);
+}
+.companion-capability-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-pill);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  text-align: start;
+}
+
+.companion-capability-open strong {
+  flex: 1;
+  color: var(--text);
+  font-size: var(--text-nav);
+}
+
+:root[data-pointer="coarse"] .companion-capability-open {
+  min-height: 44px;
 }
 
 .companion-capability-row {
@@ -292,7 +324,6 @@
   padding: 10px 12px;
   border-radius: var(--radius-control);
   text-align: start;
-  background: var(--chrome-well);
   color: var(--secondary);
   font-size: var(--text-caption);
   transition: background var(--motion-feedback) var(--ease-standard);
@@ -316,7 +347,8 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .companion-capability-row:enabled:hover {
+  .companion-capability-row:enabled:hover,
+  .companion-capability-open:hover {
     background: var(--hover);
   }
 }

@@ -422,6 +422,8 @@ export interface HostOptions extends PrivatePluginAdapters {
   };
   /** Optional custom fetch for GitHub avatar resolution (used in deterministic tests). */
   githubAvatarFetch?: typeof fetch;
+  /** Optional directory transport for the Skills Market. */
+  skillsMarketFetch?: typeof fetch;
   /** Optional custom fetch / DNS resolver for site icon resolution (used in deterministic tests). */
   siteIconFetch?: typeof fetch;
   siteIconResolveHost?: ResolveHostFn;
@@ -1279,6 +1281,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     skillStore,
     gitClones,
     cloneRepo,
+    options.skillsMarketFetch ?? createProxyAwareFetch({ getEnv: getRuntimeEnv }),
   );
   if (!process.env.VITEST) {
     skillsSource.startUpdateScheduler(onLibraryChanged);

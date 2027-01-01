@@ -4953,7 +4953,8 @@ export function createApp(
       rawTab === "popular" || rawTab === "trending" || rawTab === "hot" || rawTab === "official" ? rawTab : undefined;
     const rawPage = c.req.query("page");
     const page = rawPage != null && /^\d+$/.test(rawPage) ? Number(rawPage) : undefined;
-    return c.json(await host.skillsSource.searchMarket(q, c.req.raw.signal, { tab, page }));
+    const result = await host.skillsSource.searchMarketPage(q, c.req.raw.signal, { tab, page });
+    return c.json(c.req.query("paged") === "1" ? result : result.items);
   });
 
   app.get(Routes.librarySkillsMarketPreview, async (c) => {

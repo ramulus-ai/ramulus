@@ -1,4 +1,4 @@
-import { cacheScopeKey, findGitCloneProgress, newCommandId } from "@ramulus/client";
+import { cacheScopeKey, findGitCloneProgress, newCommandId, readSkillMarketPage } from "@ramulus/client";
 import {
   type ComposioStatus,
   type ExecutorId,
@@ -10,11 +10,13 @@ import {
   type MarketMcpRuntime,
   type MarketPluginItem,
   type MarketSkillItem,
+  type MarketSkillPage,
   type MarketSkillPreview,
   type McpMarketView,
   type SkillSourceProbeResult,
 } from "@ramulus/core";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { openCompanionViewTab } from "../../companion/keys.ts";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -25,13 +27,13 @@ import { useUi } from "../../state/ui-store.ts";
 import { CloneProgressCard } from "../../ui/CloneProgressCard.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { usePanelVisible } from "../../ui/KeepAlivePanels.tsx";
-import { LoadMoreButton } from "../../ui/LoadMoreButton.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
 import { ServiceBrandIcon } from "../../ui/ServiceBrandIcon.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardDone, WizardOptionCard, WizardOptionGroup } from "../../ui/Wizard.tsx";
 import { formatCompactCount } from "./aggregate.ts";
 import { extractGitHubOwner, LibraryItemIcon } from "./LibraryItemIcon.tsx";
+import { MarketContinuation } from "./MarketContinuation.tsx";
 import { PluginComponents, pluginApprovals, pluginAvailable } from "./PluginComponents.tsx";
 import { SkillMarkdownDocument } from "./SkillFilesModal.tsx";
 import { SkillReviewPanel } from "./SkillReviewPanel.tsx";
@@ -82,6 +84,18 @@ const SKILL_CATEGORIES = ["all", "workflow", "frontend", "documents", "testing",
 const MCP_CATEGORIES = ["all", "docs", "search", "database", "dev", "design", "productivity", "cloud"] as const;
 
 const MARKET_SKELETON_KEYS = ["sk1", "sk2", "sk3", "sk4", "sk5", "sk6"] as const;
+const MARKET_BATCH = 36;
+
+function appendUnique<T extends { id: string }>(items: T[], page: T[]) {
+  const ids = new Set(items.map((item) => item.id));
+  const next = [...items];
+  for (const item of page) {
+    if (ids.has(item.id)) continue;
+    ids.add(item.id);
+    next.push(item);
+  }
+  return next;
+}
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
@@ -754,6 +768,7 @@ function MiniSparkline({ values }: { values: readonly number[] }) {
 
 function SkillPreviewDialog({
   item,
+  forCompanion,
   executors,
   initialTargets,
   workspaceId,
@@ -764,6 +779,7 @@ function SkillPreviewDialog({
   close,
 }: {
   item: MarketSkillItem;
+  forCompanion: boolean;
   executors: readonly ExecutorId[];
   initialTargets: ReadonlySet<ExecutorId>;
   workspaceId: string | null;
@@ -862,7 +878,9 @@ function SkillPreviewDialog({
           {locale === "zh-CN" && item.descriptionZh ? item.descriptionZh : preview?.description || item.description}
         </p>
 
-        {!item.installedEntryId ? (
+        {!item.installedEntryId && forCompanion ? (
+          <p className="dim">{t("library.market.sharedSkills")}</p>
+        ) : !item.installedEntryId ? (
           <div className="lib-skill-target-picker">
             <span className="dim">
               {scopeLabel} · {targets.size ? t("library.market.enableFor") : t("library.market.unassigned")}
@@ -917,7 +935,7 @@ function SkillPreviewDialog({
             }}
           >
             <Icon name="check" cls="xs" />
-            <span>{t("library.market.manageInstalled")}</span>
+            <span>{t(forCompanion ? "companion.cfg.backToCapabilities" : "library.market.manageInstalled")}</span>
           </button>
         ) : (
           <button
@@ -935,7 +953,7 @@ function SkillPreviewDialog({
             }}
           >
             {installing ? <span className="spin" /> : <Icon name="download" cls="xs" />}
-            <span>{t("library.market.install")}</span>
+            <span>{t(forCompanion ? "library.add.skill" : "library.market.install")}</span>
           </button>
         )}
       </div>
@@ -1731,7 +1749,7 @@ function McpSetupDialog({
 type MarketProps = { nativeStatus: NativeStatusSummary | null; onAfterInstall: () => void };
 type DiscoveryKind = "skills" | "mcp";
 type Discovery = { kind: DiscoveryKind; query: string; setQuery: (query: string) => void; openMarket: () => void };
-type MarketViewProps = MarketProps & { embedded?: Discovery; searchRequest?: string | null };
+type MarketViewProps = MarketProps & { embedded?: Discovery; searchRequest?: string | null; backButton?: ReactNode };
 
 export function CategoryDiscovery({
   kind,
@@ -1744,7 +1762,11 @@ export function CategoryDiscovery({
   const [query, setQuery] = useState("");
   const id = useId();
   const { client } = useHostStore();
-  if (kind === "skills" ? !client.librarySkillsMarket : !client.libraryMcpMarketPage && !client.libraryMcpMarket)
+  if (
+    kind === "skills"
+      ? !client.librarySkillsMarket && !client.librarySkillsMarketPage
+      : !client.libraryMcpMarketPage && !client.libraryMcpMarket
+  )
     return null;
 
   const openMarket = () => onOpenMarket(kind, open ? query.trim() : "");
@@ -1779,15 +1801,19 @@ export function CategoryDiscovery({
 }
 
 export function MarketView(props: MarketViewProps) {
-  const filter = useUi((s) => s.filter["library:agentFilter"] || "");
+  const agentFilter = useUi((s) => s.filter["library:agentFilter"] || "");
   const scope = useLibraryScope();
   const requestedKind = useUi((s) => s.filter["library:marketKind"]);
   const kind =
     props.embedded?.kind ?? (requestedKind === "plugins" || requestedKind === "mcp" ? requestedKind : "skills");
+  const companionId = useUi((s) => (!props.embedded && kind === "skills" ? s.marketReturnCompanionId : null));
+  // Opening the Companion picker must not apply or overwrite the user's last Agent / workspace selection.
+  const filter = companionId ? "" : agentFilter;
   return (
     <MarketContent
-      key={JSON.stringify([scope.scopeWorkspaceId, filter, kind])}
+      key={JSON.stringify([companionId, companionId ? null : scope.scopeWorkspaceId, filter, kind])}
       {...props}
+      companionId={companionId}
       kind={kind}
       scope={scope}
       filter={filter}
@@ -1797,13 +1823,16 @@ export function MarketView(props: MarketViewProps) {
 
 function MarketContent({
   nativeStatus,
+  companionId,
   onAfterInstall,
   embedded,
+  backButton,
   searchRequest,
   kind,
   scope,
   filter,
 }: MarketViewProps & {
+  companionId: string | null;
   kind: MarketKind;
   scope: ReturnType<typeof useLibraryScope>;
   filter: string;
@@ -1814,7 +1843,10 @@ function MarketContent({
   const host = useHostStore();
   const overlays = useOverlays();
   const visible = usePanelVisible();
-  const workspaceId = scope.scopeWorkspaceId;
+  const companion = useHostTree((s) =>
+    companionId ? (s.allCompanions ?? s.companions)?.find((c) => c.companionId === companionId) : null,
+  );
+  const workspaceId = companionId ? null : scope.scopeWorkspaceId;
   const scopeLabel = scope.isGlobal ? t("library.scope.global") : (scope.workspace?.name ?? t("lib.selectWorkspace"));
   const mutation = useLibraryMutation(workspaceId);
   const installedLibrary = useLibraryEntries(workspaceId);
@@ -1842,6 +1874,10 @@ function MarketContent({
   }, [chosen, filter, pluginScopeBlocked, targetCatalog, kind, workspaceId, nativeStatus?.full]);
   const [syncToCompanions, setSyncToCompanions] = useState(false);
   const reviewTargets = (ids: readonly ExecutorId[]) => {
+    if (companionId && !companion) {
+      api.overlays.toast(t("ws.unavailableTag"), { kind: "err" });
+      return false;
+    }
     if (
       ids.some((id) =>
         targetEligibility(
@@ -1894,8 +1930,10 @@ function MarketContent({
   const setQuery = embedded?.setQuery ?? setMarketQuery;
   const [skillTab, setSkillTab] = useState<SkillTab>("popular");
   const [skillCategory, setSkillCategory] = useState<(typeof SKILL_CATEGORIES)[number]>("all");
-  const [nextSkillPage, setNextSkillPage] = useState<number | null>(null);
-  const [skillItems, setSkillItems] = useState<MarketSkillItem[]>([]);
+  const [skillPage, setSkillPage] = useState<MarketSkillPage>({ items: [], nextPage: null });
+  const { items: skillItems, nextPage: nextSkillPage } = skillPage;
+  const [skillLimit, setSkillLimit] = useState(MARKET_BATCH);
+  const [moreFailed, setMoreFailed] = useState(false);
   const [loadingSkills, setLoadingSkills] = useState(kind === "skills");
   const [skillsError, setSkillsError] = useState<string | null>(null);
 
@@ -1973,7 +2011,8 @@ function MarketContent({
   useLayoutEffect(() => {
     if (searchRequest == null) return;
     setMarketQuery(searchRequest);
-    setSkillItems([]);
+    setSkillPage({ items: [], nextPage: null });
+    setSkillLimit(MARKET_BATCH);
     setMcpItems([]);
     setLoadingSkills(kind === "skills");
     setLoadingMcp(kind === "mcp");
@@ -2066,45 +2105,58 @@ function MarketContent({
   const loadSkills = useCallback(
     async (q: string, tab: SkillTab, page = 0) => {
       const signal = marketSignal.current;
-      const fetchSkills = host.client.librarySkillsMarket?.bind(host.client);
-      if (!fetchSkills) {
-        setLoadingSkills(false);
-        return;
-      }
+      if (signal?.aborted) return;
       setLoadingSkills(true);
       setSkillsError(null);
+      setMoreFailed(false);
       try {
         const key = tab === "popular" && !page ? marketKey(q) : null;
-        const res = await readPage(key, (inner) => fetchSkills(q, inner, { tab, page }), signal);
+        const res = await readPage(key, (inner) => readSkillMarketPage(host.client, q, inner, { tab, page }), signal);
         if (signal?.aborted) return;
-        setNextSkillPage(!q.trim() && res.length >= 25 ? page + 1 : null);
-        setSkillItems((prev) => {
-          if (!page) return res;
-          const seen = new Set(prev.map((x) => x.id));
-          return [...prev, ...res.filter((x) => !seen.has(x.id))];
+        // A stale cache read would immediately return the same offline page on Retry.
+        if (res.offline && key) host.resources?.invalidate(key, { exact: true, hard: true });
+        if (page && res.offline) {
+          setMoreFailed(true);
+          return;
+        }
+        setSkillPage((prev) => {
+          const items = appendUnique(page ? prev.items : [], res.items);
+          const repeated = page && res.items.length > 0 && items.length === prev.items.length;
+          return {
+            ...res,
+            items,
+            nextPage: !repeated && res.nextPage != null && res.nextPage > page ? res.nextPage : null,
+          };
         });
+        if (page) setSkillLimit((n) => n + MARKET_BATCH);
       } catch (err) {
         if (!signal?.aborted) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (page) api.overlays.toast(message, { kind: "err" });
-          else setSkillsError(message);
+          if (page) setMoreFailed(true);
+          else setSkillsError(err instanceof Error ? err.message : String(err));
         }
       } finally {
         if (!signal?.aborted) setLoadingSkills(false);
       }
     },
-    [api.overlays, host.client, marketKey, readPage],
+    [host.client, host.resources, marketKey, readPage],
   );
 
   useEffect(() => {
-    if (!visible || kind !== "skills" || looksLikeRepoOrPathSource(query)) {
+    if (!visible || kind !== "skills") {
+      setLoadingSkills(false);
+      return;
+    }
+    setSkillPage({ items: [], nextPage: null });
+    setSkillLimit(MARKET_BATCH);
+    setSkillsError(null);
+    setMoreFailed(false);
+    if (looksLikeRepoOrPathSource(query)) {
       setLoadingSkills(false);
       return;
     }
     const ac = new AbortController();
     setLoadingSkills(true);
     marketSignal.current = ac.signal;
-    setNextSkillPage(null);
     const timer = setTimeout(
       () => {
         void loadSkills(query.trim(), skillTab);
@@ -2121,8 +2173,10 @@ function MarketContent({
   const loadMcp = useCallback(
     async (q: string, view: McpMarketView, cursor?: string) => {
       const signal = marketSignal.current;
+      if (signal?.aborted) return;
       setLoadingMcp(true);
       setMcpError(null);
+      setMoreFailed(false);
       try {
         const fetchMcp = host.client.libraryMcpMarketPage?.bind(host.client);
         if (fetchMcp) {
@@ -2133,12 +2187,8 @@ function MarketContent({
             signal,
           );
           if (signal?.aborted) return;
-          setMcpNextCursor(page.nextCursor);
-          setMcpItems((prev) => {
-            if (!cursor) return page.items;
-            const seen = new Set(prev.map((x) => x.id));
-            return [...prev, ...page.items.filter((x) => !seen.has(x.id))];
-          });
+          setMcpNextCursor(page.nextCursor === cursor ? null : page.nextCursor);
+          setMcpItems((prev) => appendUnique(cursor ? prev : [], page.items));
         } else if (host.client.libraryMcpMarket) {
           const res = await host.client.libraryMcpMarket(q, signal, { view });
           if (signal?.aborted) return;
@@ -2148,14 +2198,14 @@ function MarketContent({
       } catch (err) {
         if (!signal?.aborted) {
           const message = err instanceof Error ? err.message : String(err);
-          if (cursor) api.overlays.toast(message, { kind: "err" });
+          if (cursor) setMoreFailed(true);
           else setMcpError(message);
         }
       } finally {
         if (!signal?.aborted) setLoadingMcp(false);
       }
     },
-    [api.overlays, host.client, marketKey, readPage],
+    [host.client, marketKey, readPage],
   );
 
   useEffect(() => {
@@ -2239,7 +2289,12 @@ function MarketContent({
       if (
         !(await api.overlays.confirm({
           title: picked.name,
-          body: <SkillReviewPanel review={picked.review} />,
+          body: (
+            <>
+              {companionId ? <p>{t("library.market.sharedSkills")}</p> : null}
+              <SkillReviewPanel review={picked.review} />
+            </>
+          ),
           ok: t("library.skill.installSelected", { count: 1 }),
         }))
       )
@@ -2651,19 +2706,24 @@ function MarketContent({
     }));
   };
 
+  const manageSkill = (entryId: string | null) => {
+    if (companion) openCompanionViewTab(api, "capabilities", { companionId: companion.companionId, beside: false });
+    else jumpToSection("skills", entryId);
+  };
   const openSkillDetail = (item: MarketSkillItem) => {
     const liveInstalledId = installedEntry(item);
     overlays.dialog(
       (close) => (
         <SkillPreviewDialog
           item={{ ...item, installedEntryId: liveInstalledId }}
+          forCompanion={!!companionId}
           workspaceId={workspaceId}
           scopeLabel={scopeLabel}
           executors={targetExecutors}
           nativeStatus={nativeStatus?.full}
           initialTargets={selectedTargets}
           onInstall={installSkill}
-          onOpenInstalled={() => jumpToSection("skills", liveInstalledId)}
+          onOpenInstalled={() => manageSkill(liveInstalledId)}
           close={close}
         />
       ),
@@ -2768,10 +2828,16 @@ function MarketContent({
     return formats.length > 1 ? ["all", ...formats] : [];
   }, [pluginItems]);
 
-  const visibleSkillItems = useMemo(() => {
+  const filteredSkillItems = useMemo(() => {
     if (skillCategory === "all") return skillItems;
     return skillItems.filter((item) => item.category === skillCategory);
   }, [skillCategory, skillItems]);
+  const visibleSkillItems = filteredSkillItems.slice(0, skillLimit);
+  const moreSkills = visibleSkillItems.length < filteredSkillItems.length || nextSkillPage !== null;
+  const showMoreSkills = () => {
+    if (visibleSkillItems.length < filteredSkillItems.length) setSkillLimit((n) => n + MARKET_BATCH);
+    else if (nextSkillPage !== null) void loadSkills(query.trim(), skillTab, nextSkillPage);
+  };
 
   const visibleMcpItems = useMemo(() => {
     const base = mcpItems.filter(
@@ -2966,41 +3032,49 @@ function MarketContent({
   }
 
   return (
-    <section className="doc library-page lib-market-page">
+    <section className="doc library-page lib-market-page" data-companion={companionId ? "true" : undefined}>
       <div className="head-row">
         <div className="lib-head-title-group">
+          {backButton}
           <h1 ref={marketHeading} tabIndex={-1}>
-            {t("library.section.market")}
+            {t(companionId ? "library.add.skill" : "library.section.market")}
           </h1>
-          <div className="lib-seg" role="tablist" aria-label={t("library.section.market")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "skills"}
-              className={`lib-seg-btn${kind === "skills" ? " is-active" : ""}`}
-              onClick={() => setMarketKind("skills")}
-            >
-              {t("library.section.short.skills")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "mcp"}
-              className={`lib-seg-btn${kind === "mcp" ? " is-active" : ""}`}
-              onClick={() => setMarketKind("mcp")}
-            >
-              {t("library.section.short.mcp")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "plugins"}
-              className={`lib-seg-btn${kind === "plugins" ? " is-active" : ""}`}
-              onClick={() => setMarketKind("plugins")}
-            >
-              {t("library.plugins.title")}
-            </button>
-          </div>
+          {companionId ? (
+            <span className="lib-mkt-companion">
+              <Icon name="companion" cls="sm" />
+              <span className="ell">{companion?.name ?? t("ws.unavailableTag")}</span>
+            </span>
+          ) : (
+            <div className="lib-seg" role="tablist" aria-label={t("library.section.market")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kind === "skills"}
+                className={`lib-seg-btn${kind === "skills" ? " is-active" : ""}`}
+                onClick={() => setMarketKind("skills")}
+              >
+                {t("library.section.short.skills")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kind === "mcp"}
+                className={`lib-seg-btn${kind === "mcp" ? " is-active" : ""}`}
+                onClick={() => setMarketKind("mcp")}
+              >
+                {t("library.section.short.mcp")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kind === "plugins"}
+                className={`lib-seg-btn${kind === "plugins" ? " is-active" : ""}`}
+                onClick={() => setMarketKind("plugins")}
+              >
+                {t("library.plugins.title")}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="acts">
@@ -3009,6 +3083,9 @@ function MarketContent({
             <button
               type="button"
               className={`btn sm${showSourceBar ? " primary" : ""}`}
+              aria-label={t("library.market.fromSource")}
+              aria-expanded={showSourceBar}
+              title={t("library.market.fromSource")}
               onClick={() => {
                 setShowSourceBar((v) => !v);
                 setProbeResult(null);
@@ -3023,6 +3100,8 @@ function MarketContent({
             <button
               type="button"
               className="btn sm ghost"
+              aria-label={kind === "skills" ? "skills.sh" : t("library.market.mcpRegistryLink")}
+              title={kind === "skills" ? "skills.sh" : t("library.market.mcpRegistryLink")}
               onClick={() =>
                 openExternalUrl(
                   kind === "skills" ? "https://skills.sh" : "https://registry.modelcontextprotocol.io",
@@ -3038,7 +3117,11 @@ function MarketContent({
       </div>
 
       <LibraryError mutation={mutation} />
-      <div className="lib-mkt-controls">{renderTargetStrip()}</div>
+      {companionId ? (
+        <div className="lib-mkt-sharing dim">{t("library.market.sharedSkills")}</div>
+      ) : (
+        <div className="lib-mkt-controls">{renderTargetStrip()}</div>
+      )}
       {/* Unified Market Search Bar with Smart Paste across Skills, MCP, and Plugins */}
       <div className="lib-mkt-search-wrap">
         <div className="lib-mkt-search-bar">
@@ -3057,7 +3140,7 @@ function MarketContent({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               kind === "skills"
-                ? t("library.market.searchSkillsPlaceholder")
+                ? t("library.market.searchSkillsShort")
                 : kind === "plugins"
                   ? t("library.market.searchPluginsPlaceholder")
                   : t("library.market.mcpSearchPlaceholderRich")
@@ -3491,8 +3574,7 @@ function MarketContent({
         </div>
       ) : null}
 
-      {/* Filter Row + Quiet Default Target Strip across ALL 3 tabs */}
-      <div className="lib-mkt-controls">
+      <div className="lib-mkt-controls lib-mkt-filters">
         {kind === "skills" ? (
           <div className="lib-mkt-tabs" role="tablist" aria-label={t("library.section.skills")}>
             {(["popular", "trending", "hot", "official"] as const).map((tabId) => (
@@ -3547,41 +3629,43 @@ function MarketContent({
               : null}
           </div>
         )}
+        {/* Category sub-pills for Skills */}
+        {kind === "skills" ? (
+          <div className="lib-mkt-cats">
+            {SKILL_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                aria-pressed={skillCategory === cat}
+                className={`lib-mkt-cat-btn${skillCategory === cat ? " is-active" : ""}`}
+                onClick={() => {
+                  setSkillCategory(cat);
+                  setSkillLimit(MARKET_BATCH);
+                }}
+              >
+                {t(`library.market.skillCat.${cat}` as "library.market.skillCat.all")}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {/* Category sub-pills for Popular MCP */}
+        {kind === "mcp" && mcpView !== "registry" ? (
+          <div className="lib-mkt-cats">
+            {MCP_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                aria-pressed={mcpCategory === cat}
+                className={`lib-mkt-cat-btn${mcpCategory === cat ? " is-active" : ""}`}
+                onClick={() => setMcpCategory(cat)}
+              >
+                {t(`library.market.cat.${cat}` as "library.market.cat.all")}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
-
-      {/* Category sub-pills for Skills */}
-      {kind === "skills" ? (
-        <div className="lib-mkt-cats">
-          {SKILL_CATEGORIES.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              aria-pressed={skillCategory === cat}
-              className={`lib-mkt-cat-btn${skillCategory === cat ? " is-active" : ""}`}
-              onClick={() => setSkillCategory(cat)}
-            >
-              {t(`library.market.skillCat.${cat}` as "library.market.skillCat.all")}
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      {/* Category sub-pills for Popular MCP */}
-      {kind === "mcp" && mcpView !== "registry" ? (
-        <div className="lib-mkt-cats">
-          {MCP_CATEGORIES.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              aria-pressed={mcpCategory === cat}
-              className={`lib-mkt-cat-btn${mcpCategory === cat ? " is-active" : ""}`}
-              onClick={() => setMcpCategory(cat)}
-            >
-              {t(`library.market.cat.${cat}` as "library.market.cat.all")}
-            </button>
-          ))}
-        </div>
-      ) : null}
 
       {/* Composio Managed Gateway Bridge Banner above the MCP grid */}
       {kind === "mcp" && quickMcpList.length === 0 ? (
@@ -3617,6 +3701,20 @@ function MarketContent({
       ) : null}
 
       {/* Market Cards Grid */}
+      {kind === "skills" && skillPage.offline ? (
+        <div className="notice lib-mkt-error-bar" role="status">
+          <span>{t("library.market.offlineSkills")}</span>
+          <button
+            type="button"
+            className="btn xs"
+            disabled={loadingSkills}
+            onClick={() => void loadSkills(query.trim(), skillTab)}
+          >
+            <Icon name="reload" cls="xs" />
+            {t("library.market.retry")}
+          </button>
+        </div>
+      ) : null}
       {kind === "skills" ? (
         skillsError && visibleSkillItems.length === 0 ? (
           <EmptyState
@@ -3638,13 +3736,13 @@ function MarketContent({
               </button>
             }
           />
-        ) : loadingSkills && visibleSkillItems.length === 0 ? (
+        ) : loadingSkills && visibleSkillItems.length === 0 && !moreSkills ? (
           <div className="lib-mkt-grid" aria-busy="true">
             {MARKET_SKELETON_KEYS.map((sk) => (
               <div key={sk} className="lib-mkt-card is-skeleton" />
             ))}
           </div>
-        ) : visibleSkillItems.length === 0 && !queryLooksLikeSource ? (
+        ) : visibleSkillItems.length === 0 && !queryLooksLikeSource && !moreSkills ? (
           <EmptyState
             surface="doc"
             scene="search"
@@ -3732,8 +3830,10 @@ function MarketContent({
                           <button
                             type="button"
                             className="lib-mkt-installed-pill"
-                            title={t("library.market.manageInstalled")}
-                            onClick={() => jumpToSection("skills", installedId)}
+                            title={t(
+                              companionId ? "companion.cfg.backToCapabilities" : "library.market.manageInstalled",
+                            )}
+                            onClick={() => manageSkill(installedId)}
                           >
                             <Icon name="check" cls="xs" />
                             <span>{t("library.nativeSync.inLibraryTag")}</span>
@@ -3742,11 +3842,15 @@ function MarketContent({
                           <button
                             type="button"
                             className="btn xs lib-soft-btn"
-                            disabled={installingId !== null}
+                            disabled={installingId !== null || mutation.locked || (!!companionId && !companion)}
                             onClick={() => void installSkill(item, [...selectedTargets])}
                           >
-                            {busy ? <span className="spin" /> : <Icon name="download" cls="xs" />}
-                            <span>{t("library.market.install")}</span>
+                            {busy ? (
+                              <span className="spin" />
+                            ) : (
+                              <Icon name={companionId ? "plus" : "download"} cls="xs" />
+                            )}
+                            <span>{t(companionId ? "library.add.skill" : "library.market.install")}</span>
                           </button>
                         )}
                       </div>
@@ -3756,15 +3860,17 @@ function MarketContent({
               })}
             </div>
 
-            {nextSkillPage !== null && !query.trim() ? (
-              <div className="lib-mkt-load-more">
-                <LoadMoreButton
-                  className="sm"
-                  icon="down"
-                  pending={loadingSkills}
-                  onClick={() => void loadSkills("", skillTab, nextSkillPage)}
-                  label={t("library.market.loadMore")}
-                />
+            {moreSkills ? (
+              <MarketContinuation
+                key={skillCategory}
+                count={visibleSkillItems.length}
+                pending={loadingSkills}
+                failed={moreFailed && visibleSkillItems.length === filteredSkillItems.length}
+                load={showMoreSkills}
+              />
+            ) : visibleSkillItems.length && !skillPage.offline ? (
+              <div role="status" className="lib-mkt-load-more dim">
+                {t("library.market.end")}
               </div>
             ) : null}
           </>
@@ -3901,13 +4007,13 @@ function MarketContent({
             </button>
           }
         />
-      ) : loadingMcp && visibleMcpItems.length === 0 ? (
+      ) : loadingMcp && visibleMcpItems.length === 0 && !mcpNextCursor ? (
         <div className="lib-mkt-grid" aria-busy="true">
           {MARKET_SKELETON_KEYS.map((sk) => (
             <div key={sk} className="lib-mkt-card is-skeleton" />
           ))}
         </div>
-      ) : visibleMcpItems.length === 0 && !queryLooksLikeSource ? (
+      ) : visibleMcpItems.length === 0 && !queryLooksLikeSource && !mcpNextCursor ? (
         <EmptyState
           surface="doc"
           scene="search"
@@ -3927,7 +4033,7 @@ function MarketContent({
             ) : undefined
           }
         />
-      ) : visibleMcpItems.length === 0 ? null : (
+      ) : visibleMcpItems.length === 0 && !mcpNextCursor ? null : (
         <>
           {mcpError ? (
             <div className="notice err lib-mkt-error-bar" role="alert">
@@ -4075,15 +4181,13 @@ function MarketContent({
           </div>
 
           {mcpNextCursor ? (
-            <div className="lib-mkt-load-more">
-              <LoadMoreButton
-                className="sm"
-                icon="down"
-                pending={loadingMcp}
-                onClick={() => void loadMcp(query.trim(), mcpView, mcpNextCursor)}
-                label={t("library.market.loadMore")}
-              />
-            </div>
+            <MarketContinuation
+              key={mcpCategory}
+              count={visibleMcpItems.length}
+              pending={loadingMcp}
+              failed={moreFailed}
+              load={() => void loadMcp(query.trim(), mcpView, mcpNextCursor)}
+            />
           ) : null}
         </>
       )}

@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+`MarketSkillPage` 包含技能结果及分类筛选前确定的下一页页码 `nextPage`，末页的页码为 `null`。可选的 `offline` 标记用来区分目录请求失败与成功到达末页。只有明确请求分页时才会返回这一结构。
+
 `AgentContextView.skillActivity` 为可选字段。每条记录按技能、轮次和操作汇总，区分用户明确指定、成功读取指南和成功调用。没有记录不代表没有使用。
 
 [工作台扩展](src/plugins/extensions.ts)定义标签页、主题和模型提供商的静态字段。虚拟创作 SDK 和安装契约沿用同一组字段，受限构建拒绝这三种扩展。

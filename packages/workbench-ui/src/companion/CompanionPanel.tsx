@@ -17,7 +17,6 @@ import {
   companionPreviewText,
   defaultCompanionExecutor,
   type FileEntry,
-  isCompanionLibraryEntryEnabled,
 } from "@ramulus/core";
 import {
   Component,
@@ -65,6 +64,7 @@ import { openCompanionDelegationWizard } from "./CompanionDelegationWizard.tsx";
 import { CompanionStatusLabel, useCompanionStatus } from "./CompanionList.tsx";
 import { newMatterFromPanel } from "./CompanionMatterDialog.tsx";
 import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
+import { CompanionSkillList } from "./CompanionSkillList.tsx";
 import { CompanionTabButton } from "./CompanionTabButton.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
@@ -74,12 +74,14 @@ import { CompanionWorkspacesPane } from "./CompanionWorkspacesPane.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { recentCompanionTurns, unarchivedCompanionMatters } from "./companion-panel-model.ts";
+import { sameCompanionRef } from "./companion-ref.ts";
 import { formatShortDuration, isBackgroundTurnActive, turnStatusKey, workerDisplayStatus } from "./display-status.ts";
 import {
   companionMatterDropKey,
   companionStudioKey,
   companionTabKeyForView,
   companionTurnKey,
+  openCompanionSkillMarket,
   openCompanionViewTab,
 } from "./keys.ts";
 import { useMatterStatus } from "./matter-status.ts";
@@ -87,7 +89,6 @@ import { reminderSourceLabel, reminderState } from "./reminder-status.ts";
 import {
   companionWorkError,
   rawCompanionId,
-  sameCompanionRef,
   toCompanionRef,
   useCompanionActions,
   useCompanionArtifacts,
@@ -106,6 +107,7 @@ import {
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
 import { useCompanionComposio } from "./use-companion-composio.ts";
+import { useCompanionSkills } from "./use-companion-skills.ts";
 
 function useActiveCompanion(): CompanionSummary | null {
   const { selectedCompanion, primaryCompanion } = useCompanionsDirectory();
@@ -250,7 +252,10 @@ export const CompanionPanel = memo(function CompanionPanel({
                 title={t("companion.panel.errorTitle")}
                 retryLabel={t("common.retry")}
               >
-                <CompanionCapabilitySummaryPane key={companion.companionId} companion={companion} />
+                <CompanionCapabilityPane
+                  key={JSON.stringify([companion.hostId, companion.dataEpoch, companion.companionId])}
+                  companion={companion}
+                />
               </PanelErrorBoundary>
             ),
           },
@@ -1842,32 +1847,18 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
   );
 }
 
-// ── Capability summary ─────────────────────────────────────────────────────────
+// ── Capabilities ─────────────────────────────────────────────────────────────
 
-function CompanionCapabilitySummaryPane({ companion }: { companion: CompanionSummary }) {
+function CompanionCapabilityPane({ companion }: { companion: CompanionSummary }) {
   const api = useShell();
   const t = useT();
   const selected = useUi((s) => s.selectedCompanionRef);
-  const { config, hostDefaults } = useSelectedCompanionConfig(companion.companionId);
-  useEnsureDeferredSnapshot(true, "library");
-  const library = useHostTree((s) => s.library);
+  const { config, hostDefaults, error, refresh } = useSelectedCompanionConfig(companion.companionId);
+  const current = (!selected || sameCompanionRef(selected, companion)) && sameCompanionRef(config, companion);
+  const model = useCompanionSkills(current ? config : null, hostDefaults);
   const { status: composio, reason } = useCompanionComposio(companion, selected);
-
-  const enabledCapabilities = useMemo(() => {
-    return library.filter((entry) => {
-      if (entry.disabled || entry.offHere || (entry.resource.kind !== "skill" && entry.resource.kind !== "mcp")) {
-        return false;
-      }
-      return isCompanionLibraryEntryEnabled(
-        hostDefaults?.libraryBindings ?? [],
-        config?.libraryBindings ?? [],
-        entry.id,
-      );
-    });
-  }, [config?.libraryBindings, hostDefaults?.libraryBindings, library]);
-
   const title = t("companion.view.capabilities");
-  const enabled = t("companion.panel.bentoEnabled", { n: enabledCapabilities.length });
+  const enabled = current ? t("companion.panel.bentoEnabled", { n: model.enabledCount }) : undefined;
   const connectorStatus = reason
     ? t(reason)
     : composio?.connected
@@ -1890,21 +1881,47 @@ function CompanionCapabilitySummaryPane({ companion }: { companion: CompanionSum
   return (
     <div className="companion-activity">
       <div className="companion-activity-body companion-capability-summary">
-        <CompanionTabButton
-          tabKey={tabKey}
-          dragTitle={title}
-          aria-label={title}
-          aria-description={enabled}
-          className="companion-capability-row"
-          onClick={open}
-        >
-          <Icon name="sliders" />
-          <span>
-            <b>{title}</b>
+        <div className="companion-capability-actions">
+          <CompanionTabButton
+            tabKey={tabKey}
+            dragTitle={title}
+            aria-label={title}
+            aria-description={enabled}
+            className="companion-capability-open"
+            onClick={open}
+          >
+            <strong>{t("companion.cfg.skillsAndTools")}</strong>
             <span>{enabled}</span>
-          </span>
-          <Icon name="chev" cls="xs" />
-        </CompanionTabButton>
+            <Icon name="chev" cls="xs" />
+          </CompanionTabButton>
+          {model.canAddSkills ? (
+            <button
+              type="button"
+              className="ibtn"
+              aria-label={t("library.add.skill")}
+              data-tip={t("library.add.skill")}
+              onClick={() => openCompanionSkillMarket(api, companion.companionId)}
+            >
+              <Icon name="plus" cls="sm" />
+            </button>
+          ) : null}
+        </div>
+        {current ? (
+          <>
+            {!model.online ? <span role="status">{t("companion.hostOfflineBanner")}</span> : null}
+            <CompanionSkillList model={model} disabled={!model.online} />
+            {model.empty && model.online ? <span>{t("companion.cfg.noCompanionCaps")}</span> : null}
+          </>
+        ) : error ? (
+          <div className="notice err" role="alert">
+            {error}
+            <button type="button" className="btn xs ghost" onClick={() => void refresh()}>
+              {t("common.retry")}
+            </button>
+          </div>
+        ) : (
+          <span role="status">{t(config ? "ws.unavailableTag" : "common.loading")}</span>
+        )}
         {composio ? (
           <CompanionTabButton
             tabKey={tabKey}

@@ -7,6 +7,7 @@ import { useSyncExternalStore } from "react";
 import type { IconName } from "../icons.tsx";
 import { keyArg, keyType, type ShellApi } from "../shell/api.ts";
 import { diffTarget, wsAndRest, wtDiffTarget } from "../workbench/keys.ts";
+import { editCompanionDraft } from "./companion-draft.ts";
 import { openCompanionViewTab } from "./keys.ts";
 
 export interface CompanionAttachedRefItem {
@@ -131,14 +132,10 @@ export function attachRefToCompanionComposer(
   });
 
   if (input.promptText !== undefined) {
-    const existing = api.host.getState().companionDrafts?.[companionId]?.text ?? "";
     const trimmed = input.promptText.trim();
-    const nextText = existing.trim() ? `${existing.trimEnd()}\n${trimmed}` : trimmed;
-    void api.host.saveCompanionDraft?.(companionId, {
-      text: nextText,
-      matterId: api.host.getState().companionDrafts?.[companionId]?.matterId ?? null,
-      mode: "queue",
-    });
+    void editCompanionDraft(api, companionId, (existing) =>
+      existing.trim() ? `${existing.trimEnd()}\n${trimmed}` : trimmed,
+    );
   }
 
   if (input.revealTalk !== false) {

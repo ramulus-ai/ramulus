@@ -16,6 +16,7 @@ import type {
   LibrarySuite,
   LibraryTarget,
   MarketSkillItem,
+  MarketSkillPage,
   MarketSkillPreview,
   PackageInitialTargets,
   PackageKind,
@@ -75,6 +76,8 @@ const MAX_SPARSE_FILES = 200;
 const SPARSE_CONCURRENCY = 6;
 
 export type SkillMarketTab = "popular" | "trending" | "hot" | "official";
+type SkillMarketOptions = { tab?: SkillMarketTab | undefined; page?: number | undefined };
+type DirectoryPage = { items: Omit<MarketSkillItem, "installedEntryId">[]; hasMore: boolean };
 
 export const FEATURED_MARKET_SKILLS: readonly Omit<MarketSkillItem, "installedEntryId">[] = CURATED_MARKET_SKILLS;
 
@@ -367,7 +370,8 @@ export class SkillsSourceService {
   readonly #skillStore: SkillStoreService | null;
   readonly #gitClones: GitCloneTracker | null;
   readonly #cloneRepo: GitCloneRunner | null;
-  readonly #marketCache = new Map<string, { at: number; items: Omit<MarketSkillItem, "installedEntryId">[] }>();
+  readonly #marketFetch: typeof fetch;
+  readonly #marketCache = new Map<string, DirectoryPage & { at: number }>();
   readonly #descCache = new Map<string, { at: number; description: string | null }>();
   readonly #previewCache = new Map<string, { at: number; preview: MarketSkillPreview }>();
   readonly #etagCache = new Map<string, { etag: string; data: unknown }>();
@@ -391,6 +395,7 @@ export class SkillsSourceService {
     skillStore?: SkillStoreService | null,
     gitClones?: GitCloneTracker | null,
     cloneRepo?: GitCloneRunner | null,
+    marketFetch: typeof fetch = (input, init) => fetch(input, init),
   ) {
     this.#repo = repo;
     this.#now = now;
@@ -398,6 +403,7 @@ export class SkillsSourceService {
     this.#skillStore = skillStore ?? null;
     this.#gitClones = gitClones ?? null;
     this.#cloneRepo = cloneRepo ?? null;
+    this.#marketFetch = marketFetch;
   }
 
   get lastUpdateReport(): SkillUpdateReport | null {
@@ -473,15 +479,18 @@ export class SkillsSourceService {
     return cleanEnv;
   }
 
-  async searchMarket(
-    query = "",
-    signal?: AbortSignal,
-    options?: { tab?: SkillMarketTab | undefined; page?: number | undefined },
-  ): Promise<MarketSkillItem[]> {
+  async searchMarket(query = "", signal?: AbortSignal, options?: SkillMarketOptions): Promise<MarketSkillItem[]> {
+    return (await this.searchMarketPage(query, signal, options)).items;
+  }
+
+  async searchMarketPage(query = "", signal?: AbortSignal, options?: SkillMarketOptions): Promise<MarketSkillPage> {
     const q = query.trim();
     const ql = q.toLowerCase();
     const tab: SkillMarketTab = options?.tab ?? "popular";
-    const page = Math.max(0, Math.min(20, Math.floor(options?.page ?? 0)));
+    const page = options?.page ?? 0;
+    if (!Number.isSafeInteger(page) || page < 0 || page >= Number.MAX_SAFE_INTEGER)
+      return { items: [], nextPage: null };
+    const remote = await this.#fetchSkillsSh(q, tab, page, signal);
     const installedByName = new Map(
       this.#repo
         .library()
@@ -522,8 +531,7 @@ export class SkillsSourceService {
 
     if (q.length >= 2) {
       // Live Algolia search across the full skills.sh directory
-      const remote = await this.#fetchSkillsShSearch(q, signal);
-      for (const item of remote) {
+      for (const item of remote?.items ?? []) {
         if (tab === "official" && !item.official) continue;
         pushDedup(item);
       }
@@ -541,8 +549,8 @@ export class SkillsSourceService {
       }
     } else {
       // Live skills.sh leaderboard browsing (All-Time / Trending / Hot / Official)
-      const remote = await this.#fetchSkillsShLeaderboard(tab, page, signal);
-      for (const item of remote) {
+      for (const item of remote?.items ?? []) {
+        if (tab === "official" && !item.official) continue;
         if (
           ql &&
           !item.name.toLowerCase().includes(ql) &&
@@ -554,7 +562,7 @@ export class SkillsSourceService {
         pushDedup(item);
       }
       // Offline / network-failure fallback only
-      if (out.length === 0 && page === 0) {
+      if (!remote && page === 0) {
         for (const item of FEATURED_MARKET_SKILLS) {
           if (
             !ql ||
@@ -573,10 +581,14 @@ export class SkillsSourceService {
       void this.#enrichMissingSkillDescriptions(out).catch(() => undefined);
     }
 
-    return out.map((item) => ({
-      ...item,
-      installedEntryId: installedByName.get(sanitizeSlug(item.name)) ?? null,
-    }));
+    return {
+      items: out.map((item) => ({
+        ...item,
+        installedEntryId: installedByName.get(sanitizeSlug(item.name)) ?? null,
+      })),
+      nextPage: remote?.hasMore ? page + 1 : null,
+      ...(!remote ? { offline: true } : {}),
+    };
   }
 
   async #enrichMissingSkillDescriptions(
@@ -668,60 +680,39 @@ export class SkillsSourceService {
     };
   }
 
-  async #fetchSkillsShLeaderboard(
+  async #fetchSkillsSh(
+    query: string,
     tab: SkillMarketTab,
     page: number,
     signal?: AbortSignal,
-  ): Promise<Omit<MarketSkillItem, "installedEntryId">[]> {
-    const apiView = tab === "official" ? "all-time" : tab === "popular" ? "all-time" : tab;
-    const key = `lb:${tab}:${page}`;
+  ): Promise<DirectoryPage | null> {
+    const search = query.length >= 2;
+    const apiView = tab === "official" || tab === "popular" ? "all-time" : tab;
+    const key = search ? `q:${query.toLowerCase()}` : `lb:${apiView}:${page}`;
     const hit = this.#marketCache.get(key);
-    if (hit && this.#now() - hit.at < MARKET_CACHE_TTL_MS) return hit.items;
+    if (hit && this.#now() - hit.at < MARKET_CACHE_TTL_MS) return hit;
     try {
-      const url = `${SKILLS_SH_LEADERBOARD_API}/${apiView}/${page}`;
-      const timeout = AbortSignal.timeout(8_000);
+      const url = search
+        ? `${SKILLS_SH_API}?q=${encodeURIComponent(query)}&limit=120`
+        : `${SKILLS_SH_LEADERBOARD_API}/${apiView}/${page}`;
+      const timeout = AbortSignal.timeout(18_000);
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const res = await fetch(url, { headers: { Accept: "application/json" }, signal: combined });
-      if (!res.ok) return [];
-      const data = (await res.json()) as { skills?: Array<Record<string, unknown>> };
+      const res = await this.#marketFetch(url, { headers: { Accept: "application/json" }, signal: combined });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { skills?: Array<Record<string, unknown>>; hasMore?: boolean };
+      if (!Array.isArray(data.skills)) return null;
       const items: Omit<MarketSkillItem, "installedEntryId">[] = [];
-      for (const raw of data.skills ?? []) {
-        const parsed = this.#parseSkillsShRaw(raw);
-        if (!parsed) continue;
-        if (tab === "official" && !parsed.official) continue;
-        items.push(parsed);
-        if (items.length >= 60) break;
-      }
-      this.#putBounded(this.#marketCache, key, { at: this.#now(), items }, 64);
-      return items;
-    } catch {
-      return [];
-    }
-  }
-
-  async #fetchSkillsShSearch(
-    query: string,
-    signal?: AbortSignal,
-  ): Promise<Omit<MarketSkillItem, "installedEntryId">[]> {
-    const key = `q:${query.toLowerCase()}`;
-    const hit = this.#marketCache.get(key);
-    if (hit && this.#now() - hit.at < MARKET_CACHE_TTL_MS) return hit.items;
-    try {
-      const url = `${SKILLS_SH_API}?q=${encodeURIComponent(query)}&limit=36`;
-      const timeout = AbortSignal.timeout(8_000);
-      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const res = await fetch(url, { headers: { Accept: "application/json" }, signal: combined });
-      if (!res.ok) return [];
-      const data = (await res.json()) as { skills?: Array<Record<string, unknown>> };
-      const items: Omit<MarketSkillItem, "installedEntryId">[] = [];
-      for (const raw of data.skills ?? []) {
+      for (const raw of data.skills) {
         const parsed = this.#parseSkillsShRaw(raw);
         if (parsed) items.push(parsed);
       }
-      this.#putBounded(this.#marketCache, key, { at: this.#now(), items }, 64);
-      return items;
+      // The directory pages before we filter for official Skills. Keep every row and its continuation together.
+      const result = { items, hasMore: !search && data.hasMore === true };
+      this.#putBounded(this.#marketCache, key, { at: this.#now(), ...result }, 64);
+      return result;
     } catch {
-      return [];
+      signal?.throwIfAborted();
+      return null;
     }
   }
 
