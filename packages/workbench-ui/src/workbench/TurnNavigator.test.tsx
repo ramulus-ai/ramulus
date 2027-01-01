@@ -3,6 +3,7 @@ import type { Item, Turn } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createStore } from "zustand";
 import { HostContext } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import type { ShellApi } from "../shell/api.ts";
@@ -45,6 +46,7 @@ function setup(conversation = page(1, 2, 3), live = true, scope = "host:a") {
   const shell = { overlays: { toast } } as unknown as ShellApi;
   const onJump = vi.fn();
   const viewportRef = { current: document.createElement("div") };
+  const scrollingEntry = createStore<string | null>(() => null);
   const i18n = createI18n("en");
   const view = (data: ConversationState, hidden = false) => (
     <HostContext.Provider value={host}>
@@ -57,6 +59,7 @@ function setup(conversation = page(1, 2, 3), live = true, scope = "host:a") {
             viewportRef={viewportRef}
             hidden={hidden}
             reading={2}
+            scrollingEntry={scrollingEntry}
             live={live}
             onJump={onJump}
           />
@@ -74,6 +77,7 @@ function setup(conversation = page(1, 2, 3), live = true, scope = "host:a") {
     onJump,
     tick,
     viewport: viewportRef.current,
+    scrollingEntry,
     hover,
     unmount,
     update: (data: ConversationState, hidden = false) => rerender(view(data, hidden)),
@@ -89,6 +93,21 @@ afterEach(() => {
 });
 
 describe("conversation turn navigator", () => {
+  it("moves the current mark before scroll settles without moving an open preview or reading the Host", () => {
+    const { scrollingEntry, tick, read, hover, onJump } = setup();
+    expect(tick(2).getAttribute("aria-current")).toBe("location");
+    act(() => scrollingEntry.setState("q-1"));
+    expect(tick(1).getAttribute("aria-current")).toBe("location");
+    hover(2);
+    act(() => scrollingEntry.setState("a-3"));
+    expect(tick(3).getAttribute("aria-current")).toBe("location");
+    expect(screen.getByText("Answer 2")).toBeTruthy();
+    act(() => scrollingEntry.setState(null));
+    expect(tick(2).getAttribute("aria-current")).toBe("location");
+    expect(read).not.toHaveBeenCalled();
+    expect(onJump).not.toHaveBeenCalled();
+  });
+
   it("uses only the opening prompt and last public reply, ignoring steers, reasoning and nested output", () => {
     const { turns, items } = page(1, 2);
     const base = { turnId: "turn-1", agentId, createdAt: 1, order: 2 };
@@ -181,15 +200,15 @@ describe("conversation turn navigator", () => {
     hover(1);
     expect(tick(1).dataset.distance).toBe("0");
     expect(container.querySelector(".turn-preview-copy")).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(100));
+    await act(() => vi.advanceTimersByTimeAsync(40));
     hover(3);
-    await act(() => vi.advanceTimersByTimeAsync(100));
+    await act(() => vi.advanceTimersByTimeAsync(40));
     expect(container.querySelector(".skel")).toBeNull();
     hover(4);
     await act(() => vi.advanceTimersByTimeAsync(200));
     expect(read).not.toHaveBeenCalled();
     hover(2);
-    await act(() => vi.advanceTimersByTimeAsync(160));
+    await act(() => vi.advanceTimersByTimeAsync(70));
     expect(read).toHaveBeenCalledWith(agentId, expect.objectContaining({ aroundTurn: 2, limit: 1, compact: true }));
     expect(screen.getByText("Answer 2")).toBeTruthy();
     hover(4);
@@ -207,7 +226,7 @@ describe("conversation turn navigator", () => {
     const { hover, read } = setup(page(4, 5));
     const nav = screen.getByRole("navigation");
     hover(1);
-    await act(() => vi.advanceTimersByTimeAsync(110));
+    await act(() => vi.advanceTimersByTimeAsync(50));
     fireEvent.pointerLeave(nav, { pointerType: "mouse" });
     expect(nav.dataset.open).toBe("false");
     await act(() => vi.advanceTimersByTimeAsync(200));

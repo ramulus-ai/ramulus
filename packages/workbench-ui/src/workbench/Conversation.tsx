@@ -1443,6 +1443,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     pinned,
     showJump,
     readingEntryId,
+    scrollingEntry,
     pinToLatest,
     jumpToLatest,
     setTextSelection,
@@ -5250,10 +5251,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     const navigatorKey = JSON.stringify([scope ? cacheScopeKey(scope) : host?.id, agentId]);
     // Keep the target selected during the highlight even when scrolling is clamped at the end.
     const jumpItem = transientJumpEntryId && conv.items.find((item) => item.id === transientJumpEntryId);
-    const navigationTurn =
+    const navigationTarget =
       (pendingJump?.fromRail && !jumpRead?.error ? pendingJump.turnIndex : null) ??
-      (jumpItem ? turnIndexById.get(jumpItem.turnId) : undefined) ??
-      readTurnIndex;
+      (jumpItem ? turnIndexById.get(jumpItem.turnId) : undefined);
     turnNavigator = (
       <TurnNavigator
         key={navigatorKey}
@@ -5262,7 +5262,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         agentId={agentId}
         scope={navigatorKey}
         conversation={conv}
-        reading={navigationTurn}
+        reading={navigationTarget ?? readTurnIndex}
+        scrollingEntry={navigationTarget == null && !readingTail ? scrollingEntry : undefined}
+        entries={entries}
         live={live}
         onJump={jumpFromRail}
       />

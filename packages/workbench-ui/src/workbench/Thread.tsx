@@ -629,7 +629,7 @@ function attachmentImageSources(
     kind: "attachment",
     ref,
     workspaceId,
-    ...(quoteAttachment ? { onQuote: () => quoteAttachment(ref) } : {}),
+    ...(quoteAttachment ? { onQuote: (image: AttachmentRef = ref) => quoteAttachment(image) } : {}),
   }));
 }
 
