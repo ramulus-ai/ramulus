@@ -374,7 +374,10 @@ describe("SQLite automatic forward migrations", () => {
     next.close();
   });
 
-  it("rejects a substituted backup path during online preflight and before resuming", () => {
+  // Each recovery case commits the full migration chain and reopens the on-disk database.
+  const diskTimeout = process.platform === "win32" ? { timeout: 15_000 } : {};
+
+  it("rejects a substituted backup path during online preflight and before resuming", diskTimeout, () => {
     const file = join(makeTempDir("backup-link-"), "host.db");
     createLegacyV17Fixture(file);
     const db = openDb(file, { onUpgradeValidated() {} });
@@ -384,7 +387,7 @@ describe("SQLite automatic forward migrations", () => {
     expect(() => openDb(file)).toThrow(/ledger/);
   });
 
-  it("rechecks a committed step, a pending readiness fence and a damaged recovery point", async () => {
+  it("rechecks a committed step, a pending readiness fence and a damaged recovery point", diskTimeout, async () => {
     const dir = makeTempDir("migration-readiness-");
     const file = join(dir, "host.db");
     createLegacyV17Fixture(file);
@@ -420,7 +423,7 @@ describe("SQLite automatic forward migrations", () => {
     expect((await pruneAgedPreMigrationBackups(dir, file, { maxAgeMs: 0 })).removed).toEqual([]);
   });
 
-  it("does not prune recovery points after a different data epoch takes over the same path", async () => {
+  it("does not prune recovery points after a different data epoch takes over the same path", diskTimeout, async () => {
     const dir = makeTempDir("migration-epoch-");
     const file = join(dir, "host.db");
     createLegacyV17Fixture(file);
