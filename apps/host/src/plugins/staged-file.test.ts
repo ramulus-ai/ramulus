@@ -14,7 +14,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { allowsStagedSource, applyStagedEdit, stagedPluginFile } from "./staged-file.ts";
+import { allowsStagedSource } from "./source-policy.ts";
+import { applyStagedEdit, stagedPluginFile } from "./staged-file.ts";
 
 const homes: string[] = [];
 afterEach(() => {
