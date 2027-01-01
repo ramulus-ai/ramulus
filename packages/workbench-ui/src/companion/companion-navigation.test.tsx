@@ -99,6 +99,24 @@ async function setup(tier: FormTier = "wide", locale: "en" | "zh-CN" = "en") {
   };
 }
 
+it("returns from Market to the original Companion on mobile and forgets the origin on other visits", async () => {
+  const { api, ui } = await setup("mobile");
+  const browse = () => {
+    ui.getState().set(() => ({ marketReturnCompanionId: other, filter: { "library:sec": "market" } }));
+    api.go("library");
+  };
+  browse();
+  expect(api.goBackMobile()).toBe(true);
+  expect(ui.getState().dest).toBe("companion");
+  expect(api.activeKey()).toBe("companion-capabilities:companion-owl");
+  expect(ui.getState().marketReturnCompanionId).toBeNull();
+  browse();
+  ui.getState().set(() => ({ filter: { "library:sec": "skills" } }));
+  expect(ui.getState().marketReturnCompanionId).toBeNull();
+  expect(api.goBackMobile()).toBe(true);
+  expect(ui.getState().mobileView).toBe("hub");
+});
+
 it("reuses a fresh delegation list between panels but rechecks on explicit refresh", async () => {
   const { client, mount, host } = await setup("mobile");
   const read = vi.spyOn(client, "delegations").mockResolvedValue([]);

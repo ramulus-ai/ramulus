@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+`MarketSkillPage` carries Skill results and a nullable `nextPage` supplied before category filtering. The optional `offline` flag distinguishes directory failures from a successful final page. Only requests opting into pagination receive this envelope.
+
 `AgentContextView.skillActivity` is optional. Each entry groups evidence for one Skill, turn and action. A structured request, a successful guide read and a successful invocation are distinct. Missing records cannot establish non-use.
 
 [Workbench extensions](src/plugins/extensions.ts) define literal tab, theme and model provider metadata. The virtual author SDK and installation contract use the same fields. Restricted builds reject all three.

@@ -58,6 +58,13 @@
   gap: 4px 10px;
   min-width: 0;
 }
+.library-page .lib-companion-back {
+  color: var(--text);
+  background: var(--control-fill);
+}
+.lib-companion-back + h1 {
+  white-space: nowrap;
+}
 .lib-header-hint-pill {
   font-weight: var(--weight-medium);
   white-space: nowrap;
@@ -3625,6 +3632,49 @@
 .lib-market-page {
   min-width: 0;
 }
+.lib-mkt-companion {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 42cqi;
+  color: var(--secondary);
+  font-size: var(--text-nav);
+}
+.lib-mkt-sharing {
+  margin-top: 4px;
+  font-size: var(--text-caption);
+}
+.lib-market-page[data-companion] > .head-row {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky, 10);
+  padding-block: 8px;
+  margin-top: -8px;
+  background: var(--surface);
+}
+.lib-market-page[data-companion] :is(.lib-mkt-card, .lib-mkt-search-input) {
+  scroll-margin-block-start: 64px;
+}
+@container pane (max-width: 580px) {
+  .lib-market-page .head-row .acts > .btn {
+    width: var(--ctl-h);
+    height: var(--ctl-h);
+    padding: 0;
+    border-radius: var(--radius-round);
+  }
+  .lib-market-page .head-row .acts > .btn > span {
+    display: none;
+  }
+  .lib-market-page .head-row .acts > .btn > .ic {
+    width: 16px;
+    height: 16px;
+  }
+  .lib-market-page[data-companion] .lib-head-title-group {
+    flex: 1;
+    flex-wrap: nowrap;
+  }
+}
 .lib-mkt-search-wrap {
   margin: 16px 0 12px;
 }
@@ -3738,6 +3788,18 @@
   gap: 4px;
   margin-bottom: 14px;
 }
+.lib-mkt-filters .lib-mkt-cats {
+  min-width: 0;
+  margin-bottom: 0;
+}
+.lib-mkt-filters {
+  margin-bottom: 14px;
+  justify-content: start;
+  column-gap: 24px;
+}
+:root[data-pointer="coarse"] .lib-market-page :is(.lib-mkt-cat-btn, .lib-mini-pill, .lib-mkt-card-foot .btn) {
+  min-height: 40px;
+}
 .lib-mkt-cat-btn {
   height: 26px;
   padding: 0 10px;
@@ -3762,7 +3824,7 @@
 }
 .lib-mkt-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 12px;
   margin-top: 4px;
 }
@@ -4157,6 +4219,10 @@
 }
 .lib-mkt-load-more {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-caption);
   justify-content: center;
   margin: 18px 0 6px;
 }
@@ -4759,6 +4825,7 @@
 }
 :root[data-tier="mobile"] .lib-mkt-controls {
   flex-direction: column;
+  flex-wrap: nowrap;
   align-items: stretch;
 }
 :root[data-tier="mobile"] .lib-mkt-cats {

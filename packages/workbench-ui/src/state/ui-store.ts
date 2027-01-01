@@ -7,6 +7,7 @@ import {
   BuiltinSkillsPolicy,
   Command,
   type CommandOf,
+  type CompanionLibraryBinding,
   type CompanionRef,
   type ComputerTouchMode,
   DEFAULT_AUTO_RESUME_SETTINGS,
@@ -1064,6 +1065,10 @@ export interface UiState {
   computerPrefs: ComputerLocalPrefs;
   /** Explicit opt-in for this window only. Never restore or sync it. */
   companionPreviewAccepted: boolean;
+  /** Only while browsing Market from a Companion in this window. */
+  marketReturnCompanionId: string | null;
+  /** Pending switches shared by the Inspector and page until the command settles. Never persisted. */
+  companionSkillEdits: Record<string, CompanionLibraryBinding[]>;
   /** Companion v2.0 destination navigation state. */
   companionView: CompanionViewId;
   selectedCompanionRef: CompanionRef | null;
@@ -1925,6 +1930,8 @@ type ExcludedUiKeys =
   | "draftMaterials"
   | "newDraftStash"
   | "companionPreviewAccepted"
+  | "marketReturnCompanionId"
+  | "companionSkillEdits"
   | "companionPeekRunId"
   | "companionWorkerTarget"
   | "nav"
@@ -2234,7 +2241,9 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   const rtab = Object.fromEntries(Object.entries(rawRtab).filter(([k]) => k !== "goals" && k !== "wiki"));
   const rawFilter = p.filter && typeof p.filter === "object" && !Array.isArray(p.filter) ? p.filter : current.filter;
   const filter = Object.fromEntries(
-    Object.entries(rawFilter).filter(([k]) => k !== "goals" && k !== "goals:seg" && k !== "wiki"),
+    Object.entries(rawFilter).filter(
+      ([k]) => k !== "goals" && k !== "goals:seg" && k !== "wiki" && k !== "library:returnCompanion",
+    ),
   );
   const closed = Array.isArray(p.closed)
     ? p.closed.filter(
@@ -2302,6 +2311,8 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     newDraftStash: current.newDraftStash,
     nav: current.nav,
     companionPreviewAccepted: current.companionPreviewAccepted,
+    marketReturnCompanionId: current.marketReturnCompanionId,
+    companionSkillEdits: current.companionSkillEdits,
     companionView:
       typeof p.companionView === "string" && (COMPANION_VIEW_IDS as readonly string[]).includes(p.companionView)
         ? (p.companionView as CompanionViewId)
@@ -2433,6 +2444,8 @@ export function createUiStore(
     browserData: defaultBrowserData(),
     computerPrefs: defaultComputerLocalPrefs(),
     companionPreviewAccepted: false,
+    marketReturnCompanionId: null,
+    companionSkillEdits: {},
     companionView: "talk",
     selectedCompanionRef: null,
     companionPeekRunId: null,
@@ -2465,6 +2478,12 @@ export function createUiStore(
       set((s) => {
         const patch = fn(s);
         let nextPatch = patch;
+        if (
+          s.marketReturnCompanionId &&
+          ((patch.dest && patch.dest !== "library") || (patch.filter && patch.filter["library:sec"] !== "market"))
+        ) {
+          nextPatch = { ...nextPatch, marketReturnCompanionId: null };
+        }
         if (patch.prefs && patch.prefs !== s.prefs) {
           if (patch.prefs.prefsUpdatedAt === s.prefs.prefsUpdatedAt && !syncedPrefsEqual(s.prefs, patch.prefs)) {
             nextPatch = { ...nextPatch, prefs: { ...patch.prefs, prefsUpdatedAt: Date.now() } };

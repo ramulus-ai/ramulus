@@ -25,6 +25,14 @@ import type { CompanionViewId } from "../state/ui-store.ts";
 
 export const COMPANION_EMPTY_KEY = "companion-empty:none";
 
+export function openCompanionSkillMarket(api: ShellApi, companionId: string) {
+  api.ui.getState().set((s) => ({
+    filter: { ...s.filter, "library:sec": "market", "library:marketKind": "skills" },
+    marketReturnCompanionId: companionId,
+  }));
+  api.go("library");
+}
+
 export const companionTalkKey = (companionId: string) => `companion-talk:${companionId}`;
 const companionMattersKey = (companionId: string) => `companion-matters:${companionId}`;
 const companionTriggersKey = (companionId: string) => `companion-triggers:${companionId}`;
