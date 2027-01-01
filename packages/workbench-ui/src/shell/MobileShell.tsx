@@ -130,6 +130,7 @@ import {
   type RuntimeSessionView,
 } from "../workbench/model/runtime-sessions.ts";
 import { useWorktreeDiscovery } from "../workbench/model/worktree-telemetry.ts";
+import { isTeamConversation } from "../workbench/teams/sessions.ts";
 import { useTeamTree } from "../workbench/teams/TeamTree.tsx";
 import { useAuthorizedSubmission } from "../workbench/use-draft-submission.ts";
 import { useSettledRecentTimestamps } from "../workbench/use-settled-recent.ts";
@@ -1128,6 +1129,14 @@ function MobileConversationHeader({
   tabKey: string;
 }) {
   const conn = useConnectionOverview();
+  if (isTeamConversation(tabKey)) {
+    return (
+      <>
+        <div className="mob-gcluster mob-conv-nav">{back}</div>
+        <MobileDetailTitle dest={dest} tabs={tabs} tabKey={tabKey} />
+      </>
+    );
+  }
   const pending = conn.phase === "connecting" || conn.phase === "reconnecting";
   const inlineIssue =
     conn.phase === "local_failed" && conn.localCtrl.status?.operation?.steps.some((step) => step.failure);
@@ -1187,7 +1196,7 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
     api.goBackMobile();
   };
 
-  const conversation = !!openingTitle || activeKey?.startsWith("agent:");
+  const conversation = !!openingTitle || activeKey?.startsWith("agent:") || isTeamConversation(activeKey);
   const back = (
     <button
       type="button"

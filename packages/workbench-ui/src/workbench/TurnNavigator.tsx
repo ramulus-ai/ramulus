@@ -2,6 +2,7 @@ import type { ConversationState } from "@ramulus/client";
 import {
   type KeyboardEvent,
   memo,
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
@@ -38,13 +39,53 @@ interface TurnNavigatorProps {
   onJump: (index: number) => void;
 }
 
-export const TurnNavigator = memo(function TurnNavigator(props: TurnNavigatorProps) {
+export const TurnNavigator = memo(function TurnNavigator({
+  agentId,
+  scope,
+  conversation,
+  ...props
+}: TurnNavigatorProps) {
+  return (
+    <TurnRail
+      {...props}
+      turns={conversation.turns}
+      hasNewer={!!conversation.hasNewer}
+      storageKey={`ramulus.turn-bookmarks.v1:${scope}`}
+      renderPreview={(preview) => (
+        <TurnPreviewCard
+          key={preview.index}
+          {...preview}
+          agentId={agentId}
+          scope={scope}
+          conversation={conversation}
+          live={props.live}
+        />
+      )}
+    />
+  );
+});
+
+interface TurnRailProps extends Pick<TurnNavigatorProps, "viewportRef" | "hidden" | "reading" | "live" | "onJump"> {
+  turns: readonly { index: number; id: string }[];
+  hasNewer?: boolean;
+  storageKey?: string;
+  renderPreview: (props: {
+    index: number;
+    bookmark: string | undefined;
+    open: boolean;
+    hovering: boolean;
+    onBookmark: (id: string) => void;
+    onJump: () => void;
+  }) => ReactNode;
+}
+
+export function TurnRail(props: TurnRailProps) {
   // The scoped reader outlives its controls. Hiding a tab, searching, or rotating
   // into phone layout should dismiss a preview without losing the known tail.
-  const { conversation, hidden, viewportRef } = props;
-  const newest = conversation.turns.at(-1)?.index ?? 0;
+  const { turns, hasNewer, hidden, viewportRef } = props;
+  const newest = turns.at(-1)?.index ?? 0;
   const [extent, setExtent] = useState(newest);
-  const count = conversation.hasNewer ? Math.max(extent, newest) : newest;
+  const count = hasNewer ? Math.max(extent, newest) : newest;
   if (extent !== count) setExtent(count);
   const eligible = !hidden && count >= 2;
   const [compact, setCompact] = useState(false);
@@ -65,36 +106,37 @@ export const TurnNavigator = memo(function TurnNavigator(props: TurnNavigatorPro
   }, [eligible, viewportRef]);
   if (!eligible || compact) return null;
   return <TurnControls {...props} extent={count} />;
-});
+}
 
 function TurnControls({
-  agentId,
-  scope,
-  conversation,
+  turns,
+  hasNewer,
+  storageKey,
+  renderPreview,
   extent,
   reading,
   live,
   onJump,
-}: TurnNavigatorProps & { extent: number }) {
+}: TurnRailProps & { extent: number }) {
   const t = useT();
   const { overlays } = useShell();
   const root = useRef<HTMLElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const handle = useRef<HTMLButtonElement>(null);
-  const storageKey = `ramulus.turn-bookmarks.v1:${scope}`;
-  const [marks, setMarks] = useState(() => readTurnBookmarks(storageKey));
-  const ids = useMemo(() => new Map(conversation.turns.map((turn) => [turn.index, turn.id])), [conversation.turns]);
+
+  const [marks, setMarks] = useState(() => (storageKey ? readTurnBookmarks(storageKey) : new Map<number, string>()));
+  const ids = useMemo(() => new Map(turns.map((turn) => [turn.index, turn.id])), [turns]);
   const bookmarks = useMemo(
     () => new Map([...marks].filter(([index, id]) => !ids.has(index) || ids.get(index) === id)),
     [marks, ids],
   );
-  const newest = conversation.turns.at(-1)?.index ?? 0;
+  const newest = turns.at(-1)?.index ?? 0;
   const lastBookmark = useMemo(() => {
     let last = 0;
     for (const index of bookmarks.keys()) last = Math.max(last, index);
     return last;
   }, [bookmarks]);
-  const count = conversation.hasNewer ? Math.max(extent, lastBookmark) : newest;
+  const count = hasNewer ? Math.max(extent, lastBookmark) : newest;
   const current = Math.min(count, reading || newest);
   const [preview, setPreview] = useState<{ index: number; open: boolean; source: "pointer" | "keyboard" | "touch" }>({
     index: current,
@@ -111,6 +153,7 @@ function TurnControls({
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
+    if (!storageKey) return () => clearTimeout(leaveTimer.current);
     const sync = (e: StorageEvent) => {
       if (e.key === storageKey || e.key === null) setMarks(readTurnBookmarks(storageKey));
     };
@@ -122,12 +165,14 @@ function TurnControls({
   }, [storageKey]);
 
   const toggle = (id: string) => {
-    const next = readTurnBookmarks(storageKey);
+    const next = storageKey ? readTurnBookmarks(storageKey) : new Map(marks);
     if (next.get(selected) === id) next.delete(selected);
     else next.set(selected, id);
     try {
-      if (next.size) localStorage.setItem(storageKey, JSON.stringify([...next]));
-      else localStorage.removeItem(storageKey);
+      if (storageKey) {
+        if (next.size) localStorage.setItem(storageKey, JSON.stringify([...next]));
+        else localStorage.removeItem(storageKey);
+      }
       setMarks(next);
     } catch {
       overlays.toast(t("thread.bookmarkError"), { kind: "err" });
@@ -326,19 +371,14 @@ function TurnControls({
           inert={!open}
         >
           <div className="turn-preview">
-            <TurnPreviewCard
-              key={selected}
-              index={selected}
-              agentId={agentId}
-              conversation={conversation}
-              scope={scope}
-              bookmark={bookmarks.get(selected)}
-              live={live}
-              open={open}
-              hovering={source === "pointer"}
-              onBookmark={toggle}
-              onJump={() => jump(selected)}
-            />
+            {renderPreview({
+              index: selected,
+              bookmark: bookmarks.get(selected),
+              open,
+              hovering: source === "pointer",
+              onBookmark: toggle,
+              onJump: () => jump(selected),
+            })}
             {touch && <TurnScrubber index={selected} count={count} bookmarks={bookmarks} onPreview={previewTouch} />}
           </div>
         </div>

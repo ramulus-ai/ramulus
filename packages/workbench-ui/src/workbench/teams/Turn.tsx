@@ -1,20 +1,13 @@
 import type { RequestAnswer, TeamCommand, TeamRequest, TeamTurn } from "@ramulus/core";
 import { formatDateTime, formatTime } from "@ramulus/i18n/runtime";
-import { useState } from "react";
+
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { Markdown } from "../../markdown.tsx";
 import { useShell } from "../../shell/context.ts";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
 import { writeClipboardText } from "../actions.tsx";
-import {
-  AnswerActions,
-  AssistantMessage,
-  CopyButton,
-  LiveActivity,
-  MessageBubble,
-  TurnFooter,
-} from "../MessageParts.tsx";
+import { AnswerActions, AssistantMessage, LiveActivity, TurnFooter, UserMessage } from "../MessageParts.tsx";
 import { localizePermissionOption } from "../model/approval-guidance.ts";
 import { QuestionDock } from "../QuestionDock.tsx";
 
@@ -87,6 +80,8 @@ export function Turn({
   mine,
   creator,
   latest,
+  userHit,
+  replyHit,
   locked,
 }: {
   turn: TeamTurn;
@@ -97,12 +92,12 @@ export function Turn({
   mine: boolean;
   creator: boolean;
   latest: boolean;
+  userHit?: "match" | "active" | undefined;
+  replyHit?: "match" | "active" | undefined;
 }) {
   const t = useT(),
     locale = useLocale();
   const api = useShell();
-  const [editing, setEditing] = useState(false);
-  const [actsOpen, setActsOpen] = useState(false);
   const target = { threadId, expectedTurnId: turn.turnId };
   const author = name(turn.authorMemberId);
   const started = t("team.started", { name: name(turn.startedByMemberId) });
@@ -125,87 +120,77 @@ export function Turn({
   };
   return (
     <>
-      <article className="m user" data-msg-role="user" data-acts={actsOpen ? "open" : undefined} aria-label={author}>
-        <div className="team-author">
-          {delegated && (
-            <span className="ell" title={started}>
-              {started}
-            </span>
-          )}
-          {creator && <span>{t("team.creator")}</span>}
-          <b className="ell" title={author}>
-            {author}
-          </b>
-          <EntityAvatar seed={turn.authorMemberId} name={name(turn.authorMemberId, true)} size="md" />
-        </div>
-        {editing && mine && queued ? (
-          <form
-            className="user-edit-box"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void send(
-                { type: "agent.followUp.edit", ...target, text: String(new FormData(e.currentTarget).get("edit")) },
-                () => setEditing(false),
-              );
-            }}
-          >
-            <textarea
-              className="input user-edit-input"
-              required
-              maxLength={32000}
-              name="edit"
-              aria-label={t("team.change")}
-              defaultValue={turn.text}
-            />
-            <div className="user-edit-acts">
-              <button type="button" className="btn xs ghost" disabled={locked} onClick={() => setEditing(false)}>
-                {t("team.cancel")}
-              </button>
-              <button type="submit" className="btn xs primary" disabled={locked}>
-                {t("team.save")}
-              </button>
-            </div>
-          </form>
-        ) : (
-          <>
-            <MessageBubble text={turn.text} rawMode dir="auto" onToggleActions={() => setActsOpen((open) => !open)} />
-            <div className="user-foot">
-              <fieldset className="msg-acts" aria-label={t("msg.actions")}>
-                <time title={formatDateTime(turn.at, locale)} dateTime={new Date(turn.at).toISOString()}>
-                  {formatTime(turn.at, locale, { hour: "2-digit", minute: "2-digit" })}
-                </time>
-                <CopyButton text={turn.text} label={t("msg.copyText")} onCopy={copy} />
-              </fieldset>
-            </div>
-          </>
-        )}
-        {queued && (
-          <div className="rcpt">
-            <Icon name="clock" cls="xs" />
-            {status}
-            {mine && !editing && (
-              <>
-                <button type="button" className="link-btn" disabled={locked} onClick={() => setEditing(true)}>
-                  {t("team.change")}
-                </button>
-                <button
-                  type="button"
-                  className="link-btn"
-                  disabled={locked}
-                  onClick={() => send({ type: "agent.followUp.withdraw", ...target })}
-                >
-                  {t("team.withdraw")}
-                </button>
-              </>
+      <UserMessage
+        entryId={`user:${turn.turnId}`}
+        turnId={turn.turnId}
+        label={author}
+        text={turn.text}
+        inert
+        onCopy={copy}
+        findState={userHit}
+        forceExpanded={!!userHit}
+        byline={
+          <div className="team-author">
+            {delegated && (
+              <span className="ell" title={started}>
+                {started}
+              </span>
             )}
+            {creator && <span>{t("team.creator")}</span>}
+            <b className="ell" title={author}>
+              {author}
+            </b>
+            <EntityAvatar seed={turn.authorMemberId} name={name(turn.authorMemberId, true)} size="md" />
           </div>
-        )}
-      </article>
+        }
+        time={
+          <time title={formatDateTime(turn.at, locale)} dateTime={new Date(turn.at).toISOString()}>
+            {formatTime(turn.at, locale, { hour: "2-digit", minute: "2-digit" })}
+          </time>
+        }
+        edit={
+          queued && mine
+            ? {
+                label: t("team.change"),
+                submitLabel: t("team.save"),
+                cancelLabel: t("team.cancel"),
+                placeholder: t("team.change"),
+                disabled: locked,
+                maxLength: 32000,
+                inline: true,
+                onSubmit: async (text) => (await send({ type: "agent.followUp.edit", ...target, text })) === null,
+              }
+            : undefined
+        }
+        receipt={
+          queued && (
+            <>
+              <Icon name="clock" cls="xs" />
+              {status}
+            </>
+          )
+        }
+        withdraw={
+          mine && queued ? (
+            <button
+              type="button"
+              className="link-btn"
+              disabled={locked}
+              onClick={() => send({ type: "agent.followUp.withdraw", ...target })}
+            >
+              {t("team.withdraw")}
+            </button>
+          ) : null
+        }
+      />
       {!queued && (
         <AssistantMessage
           role="article"
           aria-label={t("team.agent")}
           turnId={turn.turnId}
+          data-find-entry={`reply:${turn.turnId}`}
+          data-msg-entry-id={`reply:${turn.turnId}`}
+          data-find-hit={replyHit}
           hasFoot={!live}
           streaming={live}
         >

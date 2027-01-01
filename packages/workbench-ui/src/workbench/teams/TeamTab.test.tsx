@@ -8,6 +8,7 @@ import { createStore } from "zustand/vanilla";
 import { I18nProvider } from "../../i18n.tsx";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
+import { primaryModifier } from "../../shell/navigation.test-support.ts";
 import { swipeStart } from "../../shell/swipe.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import type { ComposerEditorProps } from "../LazyComposerEditor.tsx";
@@ -482,4 +483,61 @@ it("uses workbench code and table cards without activating links, remote media o
   expect(reply.querySelectorAll(".md-block .rich-code")).toHaveLength(2);
   expect(reply.querySelector(".md-block table")?.textContent).toContain("notes");
   expect(reply.querySelector("a, img, iframe, [data-file-path], [data-ramulus-href]")).toBeNull();
+});
+
+it("searches authorized messages locally with the same shortcuts and highlights as personal threads", () => {
+  const { session, go, connection } = renderWorkspace("one", "read");
+  const turn = session.view.threads[0]!.turns[0]!;
+  Object.assign(turn, { status: "completed", reply: "Second review", requests: [] });
+  go(active);
+  const row = screen.getByRole("article", { name: "Robin" });
+  fireEvent.keyDown(row, { key: "f", code: "KeyF", ...primaryModifier() });
+  const input = screen.getByRole("textbox", { name: "Find in chat" });
+  fireEvent.change(input, { target: { value: "review" } });
+  expect(row.dataset.findHit).toBe("active");
+  const response = screen.getByRole("article", { name: "Agent" });
+  expect(response.dataset.findHit).toBe("match");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(response.dataset.findHit).toBe("active");
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(row.dataset.findHit).toBe("active");
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("search")).toBeNull();
+  expect(row.dataset.findHit).toBeUndefined();
+  expect(connection.snapshot).not.toHaveBeenCalled();
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("shares editor expansion, write and preview modes without enabling private links or persisting drafts", () => {
+  const { api, session, connection } = renderWorkspace("one", "collaborate");
+  const input = screen.getByRole("textbox");
+  const value = "**Review**\n\n[link](file:///private)\n![image](https://example.org/asset.png)";
+  fireEvent.change(input, { target: { value } });
+  const composer = input.closest(".composer")!;
+  expect(composer.getAttribute("data-target")).toBe(active);
+  fireEvent.click(screen.getByRole("button", { name: "Expand editor" }));
+  expect(composer.classList.contains("is-tall")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  expect(composer.querySelector(".composer-preview-pane strong")?.textContent).toBe("Review");
+  expect(composer.querySelector(".composer-preview-pane :is(a,img,iframe,[data-file-path])")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Write" }));
+  expect(composer.querySelector(".composer-preview-pane")).toBeNull();
+  expect(session.drafts.getState()[active]?.text).toBe(value);
+  expect(api.ui.getState().drafts[active]).toBeUndefined();
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("uses the shared raw toggle for rich user messages without activating team destinations", () => {
+  const { session, go } = renderWorkspace("one", "read");
+  const text = "**Check** [file](file:///private) ![image](https://example.org/asset.png)";
+  session.view.threads[0]!.turns[0]!.text = text;
+  go(active);
+  const row = screen.getByRole("article", { name: "Robin" });
+  expect(row.querySelector(".bubble strong")?.textContent).toBe("Check");
+  expect(row.querySelector("a,img,iframe,[data-file-path],[data-ramulus-href]")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "View raw" }));
+  expect(row.querySelector(".bubble")?.textContent).toBe(text);
+  fireEvent.click(screen.getByRole("button", { name: "View formatted" }));
+  expect(row.querySelector(".bubble strong")?.textContent).toBe("Check");
+  expect(row.querySelector("a,img,iframe")).toBeNull();
 });

@@ -18,3 +18,22 @@ export function DraftWelcome({ where, compact }: { where: string; compact?: bool
     </>
   );
 }
+
+export function DraftPage({
+  opening = false,
+  wrapRef,
+  className,
+  children,
+}: React.PropsWithChildren<{
+  opening?: boolean;
+  wrapRef?: React.RefObject<HTMLDivElement | null>;
+  className?: string;
+}>) {
+  return (
+    <div className={opening ? "conv" : `scroll new-agent-scroll${className ? ` ${className}` : ""}`}>
+      <div ref={wrapRef} data-shell-swipe="reading" className={opening ? "conv" : "newwrap"}>
+        {children}
+      </div>
+    </div>
+  );
+}

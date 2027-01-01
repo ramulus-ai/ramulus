@@ -71,6 +71,7 @@ import { usePresence } from "../ui/use-presence.ts";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { toggleArchive } from "../workbench/actions.tsx";
 import { requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
+import { isTeamConversation } from "../workbench/teams/sessions.ts";
 import { AppMenuButton } from "./AppMenuButton.tsx";
 import { keyArg, keyType } from "./api.ts";
 import {
@@ -758,7 +759,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const stackTab =
     seats.compact &&
     !isMobileSplit &&
-    ((mobileTab === "workbench" && (mobileView === "hub" || key?.startsWith("agent:"))) ||
+    ((mobileTab === "workbench" && (mobileView === "hub" || key?.startsWith("agent:") || isTeamConversation(key))) ||
       (mobileTab === "companion" && (mobileView === "hub" || companionTalk)))
       ? mobileTab
       : null;

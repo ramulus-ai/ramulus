@@ -1,0 +1,300 @@
+import {
+  type ComponentPropsWithoutRef,
+  type Dispatch,
+  type PropsWithChildren,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
+import { useShell, useTabHidden } from "../shell/context.ts";
+import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
+import { useOptionalUi, useShortcutChord } from "../state/ui-store.ts";
+import { ChristmasTrim } from "./ChristmasTrim.tsx";
+import { useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
+import type { ComposerEditorHandle } from "./LazyComposerEditor.tsx";
+import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
+
+export function useComposerMode() {
+  const [editorExpanded, setEditorExpanded] = useState(false);
+  const [previewMode, setPreviewMode] = useState(false);
+  useEffect(() => {
+    if (!editorExpanded && previewMode) setPreviewMode(false);
+  }, [editorExpanded, previewMode]);
+
+  return { editorExpanded, previewMode, setPreviewMode, setEditorExpanded };
+}
+
+export function useComposerSurface({
+  fold,
+  editorRef,
+  editorExpanded,
+  setEditorExpanded,
+  getText,
+}: {
+  fold: boolean;
+  editorRef: RefObject<ComposerEditorHandle | null>;
+  editorExpanded: boolean;
+  setEditorExpanded: Dispatch<SetStateAction<boolean>>;
+  getText: () => string;
+}) {
+  const hidden = useTabHidden(),
+    api = useShell(),
+    env = useDeviceEnvironment();
+  const sendKey = useOptionalUi((s) => s.prefs.sendKey, "enter");
+  const isVirtualKb = env.input.keyboardMode === "virtual";
+  const isTabletWeb =
+    (env.runtime === "browser" || env.runtime === "pwa-standalone") &&
+    (env.formFactor === "tablet" || env.os === "ipados");
+  const expandKbd = useShortcutChord("expand-composer");
+
+  const compactExpandStateRef = useRef<{
+    visuallyCompact: boolean;
+    restingCapsule: boolean;
+  }>({
+    visuallyCompact: false,
+    restingCapsule: false,
+  });
+  const foldedCaretLock = useFoldedDraftCaretLock({
+    isRestingCapsule: () => compactExpandStateRef.current.restingCapsule,
+    getText,
+    focusEnd: () => editorRef.current?.focus(),
+  });
+  const handleCompactExpand = useCallback(() => {
+    if (!compactExpandStateRef.current.visuallyCompact) return;
+    // Expanding a draft keeps the reading position. Send and Jump to latest
+    // own navigation, including when viewing an older page of the conversation.
+    foldedCaretLock.onExpand();
+  }, [foldedCaretLock]);
+  const { box, compact, expanded } = useCompactComposer(fold, {
+    hidden,
+    compactOnNarrow: !isTabletWeb,
+    forceExpanded: editorExpanded,
+    onExpand: handleCompactExpand,
+  });
+  const captureExpandMotion = useExpandedSurfaceMotion(box, editorExpanded);
+  const toggleEditorExpanded = useCallback(() => {
+    captureExpandMotion();
+    triggerHaptic(api.platform, api.ui, "selection");
+    setEditorExpanded((v) => !v);
+  }, [api.platform, api.ui, captureExpandMotion, setEditorExpanded]);
+
+  const enterKeyHint: "enter" | "send" = isVirtualKb || sendKey === "mod-enter" ? "enter" : "send";
+  return {
+    box,
+    compact,
+    expanded,
+    editorExpanded,
+    editorRef,
+    compactExpandStateRef,
+    foldedCaretLock,
+    toggleEditorExpanded,
+    expandKbd,
+    isVirtualKb,
+    isTabletWeb,
+    enterKeyHint,
+    sendKey,
+  };
+}
+type Surface = ReturnType<typeof useComposerSurface>;
+
+export function ComposerDock({ target, children }: PropsWithChildren<{ target: string }>) {
+  return (
+    <div className="dock" data-target={target}>
+      <div className="dock-in">
+        <ChristmasTrim />
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export function ComposerSurface({
+  surface,
+  target,
+  blocked: hardBlocked = false,
+  dragging = false,
+  command,
+  goal,
+  start,
+  foldable = true,
+  hasReference,
+  voicePhase,
+  hasText,
+  materials,
+  banner,
+  children,
+  ...drag
+}: PropsWithChildren<
+  {
+    surface: Surface;
+    target: string;
+    blocked?: boolean;
+    dragging?: boolean;
+    command?: string | undefined;
+    goal?: boolean;
+    start?: boolean;
+    foldable?: boolean;
+    hasReference?: boolean;
+    voicePhase?: string | undefined;
+    hasText: boolean;
+    materials?: boolean;
+    banner?: boolean;
+  } & Pick<ComponentPropsWithoutRef<"div">, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
+>) {
+  const api = useShell();
+  const { box, compact, expanded, editorExpanded, editorRef, compactExpandStateRef, foldedCaretLock } = surface;
+  const visuallyCompact = compact && foldable && !hasReference && !banner && !materials;
+  compactExpandStateRef.current = { visuallyCompact, restingCapsule: visuallyCompact && !expanded && !hardBlocked };
+  return (
+    /* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus and Escape keyboard exit */
+    <div
+      ref={box}
+      className={`composer${hardBlocked ? " disabled" : ""}${dragging ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
+      data-target={target}
+      data-armed-command={command}
+      data-goal-mode={goal ? "true" : undefined}
+      data-start={start ? "label" : undefined}
+      data-compact={compact && foldable ? "auto" : "off"}
+      data-expanded={compact && (expanded || hasReference) ? "true" : undefined}
+      data-voice-phase={voicePhase}
+      data-has-draft={hasText ? "true" : undefined}
+      data-has-materials={materials ? "true" : undefined}
+      data-has-blocked={banner ? "true" : undefined}
+      style={{ position: "relative" }}
+      {...drag}
+      onPointerDown={(e) => {
+        foldedCaretLock.armFromPointer(e.target);
+      }}
+      onPointerCancel={() => {
+        foldedCaretLock.cancelPointer();
+      }}
+      onMouseDown={(e) => {
+        if (compactExpandStateRef.current.restingCapsule) {
+          foldedCaretLock.armFromPointer(e.target);
+        }
+      }}
+      onClick={(e) => {
+        if (hardBlocked) return;
+        if (foldedCaretLock.consumeClick(e.target)) return;
+        if (!compact || expanded) return;
+        const target = e.target as Element | null;
+        if (target?.closest('button, a, input, [role="button"], .composer-editor')) return;
+        editorRef.current?.focus();
+      }}
+      onKeyDown={(e) => {
+        if (
+          !compact ||
+          e.key !== "Escape" ||
+          e.defaultPrevented ||
+          e.nativeEvent.isComposing ||
+          e.keyCode === 229 ||
+          api.overlays.hasOverlay()
+        )
+          return;
+        const active = document.activeElement;
+        if (!(active instanceof HTMLElement) || !e.currentTarget.contains(active)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        active.blur();
+      }}
+    >
+      {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
+      {children}
+    </div>
+  );
+}
+
+export function ComposerExpandButton({ surface, available }: { surface: Surface; available: boolean }) {
+  const { editorExpanded, isVirtualKb, toggleEditorExpanded, expandKbd } = surface;
+  const t = useT();
+  return editorExpanded || available ? (
+    <button
+      type="button"
+      className={`chip icon${editorExpanded ? " on" : ""}`}
+      aria-pressed={editorExpanded}
+      aria-label={t(editorExpanded ? "composer.collapse" : "composer.expand")}
+      data-tip={t(editorExpanded ? "composer.collapse" : "composer.expand")}
+      data-kbd={isVirtualKb ? undefined : expandKbd}
+      onClick={toggleEditorExpanded}
+    >
+      <Icon name={editorExpanded ? "down" : "up"} cls="xs" />
+    </button>
+  ) : null;
+}
+
+export function ComposerToolbar({
+  mobile,
+  hidden,
+  leading,
+  executor,
+  context,
+  mobileControls,
+  controls,
+  children,
+}: PropsWithChildren<{
+  mobile: boolean;
+  hidden?: boolean;
+  leading?: ReactNode;
+  executor?: ReactNode;
+  controls: ReactNode;
+  mobileControls?: ReactNode;
+  context?: ReactNode;
+}>) {
+  return (
+    <div className="cbar" hidden={hidden} data-mobile={mobile ? "true" : undefined}>
+      <div className="l">
+        {leading}
+        {mobile ? (
+          <div className="cbar-strip">
+            {executor}
+            {mobileControls ?? controls}
+            {context}
+          </div>
+        ) : (
+          controls
+        )}
+      </div>
+      <div className="r">
+        {!mobile && (
+          <>
+            {executor}
+            {context}
+          </>
+        )}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export function ComposerAddButton({
+  tip,
+  openMenu,
+  materialCount = 0,
+}: {
+  tip: string;
+  openMenu: (anchor: HTMLElement) => void;
+  materialCount?: number;
+}) {
+  const t = useT();
+  return (
+    <button
+      type="button"
+      className="chip icon"
+      data-composer-add=""
+      data-tip={tip}
+      aria-label={t("composer.attach.label")}
+      aria-haspopup="menu"
+      onClick={(e) => openMenu(e.currentTarget)}
+    >
+      <Icon name="plus" />
+      {materialCount > 0 ? <span className="attach-badge num">{materialCount}</span> : null}
+    </button>
+  );
+}

@@ -15,6 +15,11 @@ export function teamTarget(key: string | null) {
   return { id, workspace, item, file: item.startsWith("~") };
 }
 
+export function isTeamConversation(key: string | null | undefined) {
+  const { item, file } = teamTarget(key ?? null);
+  return !!item && !file;
+}
+
 export function recentThreads(view: TeamSnapshot, workspace: string) {
   const updated = (th: TeamThread) => th.turns.at(-1)?.at ?? th.createdAt;
   return view.threads.filter((th) => th.workspaceId === workspace).sort((a, b) => updated(b) - updated(a));

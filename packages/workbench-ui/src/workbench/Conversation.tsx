@@ -44,17 +44,17 @@ import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths 
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
-import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
+import { triggerHaptic } from "../shell/environment.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
 import { answerScope, outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
-import { primaryChord, resolveShortcutEvent } from "../state/shortcuts.ts";
+import { primaryChord } from "../state/shortcuts.ts";
 import { composerOf, newId, useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
-import { LoadingDots, SurfacePending } from "../ui/SurfacePending.tsx";
+import { LoadingDots } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { AccountLabel } from "./AccountLabel.tsx";
 import { ActivitySlot } from "./ActivitySection.tsx";
@@ -85,7 +85,7 @@ import {
 import { FollowUpQueue, type QueueOptimisticLaunch } from "./FollowUpQueue.tsx";
 import { canEnableFullAutopilot, enableFullAutopilot } from "./full-autopilot.tsx";
 import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
-import { JumpToLatest } from "./JumpToLatest.tsx";
+
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
 import { noteLabel } from "./labels.ts";
 import {
@@ -144,13 +144,8 @@ import {
   useReadingWork,
 } from "./Thread.tsx";
 import { ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
-import {
-  attachQuoteToTarget,
-  buildQuoteSnippetMaterial,
-  ThreadSelectionBar,
-  type ThreadSelectionQuote,
-} from "./ThreadSelectionBar.tsx";
-import { ThreadScroll, ThreadStage } from "./ThreadStage.tsx";
+import { attachQuoteToTarget, buildQuoteSnippetMaterial, type ThreadSelectionQuote } from "./ThreadSelectionBar.tsx";
+import { ThreadStage, useThreadFind } from "./ThreadStage.tsx";
 import { TurnNavigator } from "./TurnNavigator.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import {
@@ -160,11 +155,11 @@ import {
   scrollToFindMatch,
   useThreadHighlights,
 } from "./thread-find.ts";
+import { messageMenuItems, threadMenuTarget } from "./thread-menu.ts";
 import { canNestedScrollConsumeY } from "./thread-touch.ts";
-import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
 import { useAuthorizedSubmission } from "./use-draft-submission.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
-import { prefersReducedMotion } from "./use-smooth-stream.ts";
+
 import {
   type ThreadReadingAnchor,
   threadReadingInset,
@@ -553,9 +548,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [workerCursor, setWorkerCursor] = useState(0);
   const [approvingGateId, setApprovingGateId] = useState<string | null>(null);
   const agentExists = agent !== undefined;
-  const [findOpen, setFindOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState("");
-  const trimmedFindQuery = findQuery.trim();
+  const find = useThreadFind();
+  const {
+    findOpen,
+    setFindOpen,
+    trimmedFindQuery,
+    setFindQuery,
+    findIdx,
+    setFindIdx,
+    findStepNonce,
+    openFind,
+    closeFind: resetFind,
+  } = find;
   const hidden = useTabHidden();
   const windowForeground = useWindowForeground();
   const overlayCovered = useUi((s) => s.settings !== null || s.onboarding);
@@ -707,8 +711,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [pendingRecovery, setPendingRecovery] = useState<{ turnId: string; commandId: string } | null>(null);
   const [recoveredAuthTurns, setRecoveredAuthTurns] = useState<Set<string>>(() => new Set());
   const [findScope, setFindScope] = useState<ConversationSearchScope>("all");
-  const [findIdx, setFindIdx] = useState(0);
-  const [findStepNonce, setFindStepNonce] = useState(0);
   const [remoteFind, setRemoteFind] = useState<{
     query: string;
     scope: ConversationSearchScope;
@@ -727,7 +729,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const returningLatest = latestRequest?.agentId === agentId;
   const openingLatest = returningLatest && latestRequest.intent === "open" && !!threadConv?.hasNewer;
   const [latestError, setLatestError] = useState<string | null>(null);
-  const findInputRef = useRef<HTMLInputElement>(null);
   const threadRef = useRef<ThreadViewHandle>(null);
   const olderBarRef = useRef<HTMLDivElement>(null);
   const olderButtonRef = useRef<HTMLButtonElement>(null);
@@ -770,11 +771,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setRecoveredAuthTurns(new Set());
     setPendingRecovery(null);
     setOlderError(null);
-    setFindOpen(false);
-    setFindQuery("");
+    resetFind();
     setFindScope("all");
-    setFindIdx(0);
-    setFindStepNonce(0);
     setRemoteFind(null);
     setFindSearching(false);
     setRemoteFindFailed(false);
@@ -795,7 +793,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     findNavCompletedRef.current = false;
     lastInFlightRef.current = null;
     return () => aroundReqRef.current?.controller.abort();
-  }, [agentId]);
+  }, [agentId, resetFind]);
 
   // Remember whether this conversation had older pages so reaching Turn 1 morphs `.thread-older-bar`
   // into a matching-height `.thread-origin-cap` with 0px scrollMargin collapse.
@@ -1437,19 +1435,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const threadReady = threadConv?.status === "ready";
   const showReconnect = useDelayedPending(!convReady && connection === "reconnecting");
 
-  const {
-    stageRef,
-    scrollRef,
-    colRef,
-    pinned,
-    showJump,
-    readingEntryId,
-    pinToLatest,
-    jumpToLatest,
-    setTextSelection,
-    detachForNavigation,
-    beginPrependAnchor,
-  } = useThreadScroll({
+  const scroll = useThreadScroll({
     agentId,
     paneId,
     ready: !openingLatest && (threadReady || activeOptimistic !== null),
@@ -1460,6 +1446,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     offsetForAnchor: (anchor: ThreadReadingAnchor) => threadRef.current?.offsetForAnchor(anchor),
   });
 
+  const {
+    scrollRef,
+    pinned,
+    showJump,
+    readingEntryId,
+    pinToLatest,
+    jumpToLatest,
+    detachForNavigation,
+    beginPrependAnchor,
+  } = scroll;
   const readingTail = pinned && threadReady && !threadConv?.hasNewer;
   const entries = useReadingWork(agentId, timeline, projected, readingTail, scrollRef);
   const lastEntryIds = useRef<string[]>([]);
@@ -1489,34 +1485,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [entries, readingEntryId, readingTail, threadConv]);
   const readTurnId = readingTurn?.id;
   const readTurnIndex = readingTurn?.index;
-  useEffect(() => {
-    const viewport = scrollRef.current;
-    if (!viewport || hidden || !threadReady) return;
-    const doc = viewport.ownerDocument;
-    let active = false;
-    const update = (next: boolean) => {
-      if (active === next) return;
-      active = next;
-      setTextSelection(next);
-      api.host.setConversationSelection?.(agentId, next);
-    };
-    const onSelectionChange = () => {
-      const selection = doc.getSelection();
-      update(
-        Boolean(
-          selection &&
-            !selection.isCollapsed &&
-            (viewport.contains(selection.anchorNode) || viewport.contains(selection.focusNode)),
-        ),
-      );
-    };
-    onSelectionChange();
-    doc.addEventListener("selectionchange", onSelectionChange);
-    return () => {
-      doc.removeEventListener("selectionchange", onSelectionChange);
-      update(false);
-    };
-  }, [agentId, api.host, hidden, scrollRef, setTextSelection, threadReady]);
+  const onSelectionChange = useCallback(
+    (selected: boolean) => api.host.setConversationSelection?.(agentId, selected),
+    [api.host, agentId],
+  );
   useEffect(() => {
     if (hidden || scrollRef.current?.closest("[data-pane]")?.getAttribute("data-focus") === "false") return;
     if (!threadConv?.hasNewer || readingTail) api.host.setConversationReadAnchor?.(agentId, null);
@@ -1876,14 +1848,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     windowForeground,
   ]);
 
-  const openFind = useCallback(() => {
-    setFindOpen(true);
-    requestAnimationFrame(() => {
-      findInputRef.current?.focus();
-      findInputRef.current?.select();
-    });
-  }, []);
-
   const cancelWindowJump = useCallback(() => {
     aroundReqRef.current?.controller.abort();
     aroundReqRef.current = null;
@@ -1949,17 +1913,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   const closeFind = useCallback(() => {
     cancelWindowJump();
-    setFindOpen(false);
-    setFindQuery("");
+    resetFind();
     setFindScope("all");
-    setFindIdx(0);
-    setFindStepNonce(0);
     setRemoteFind(null);
     setFindSearching(false);
     setRemoteFindFailed(false);
     lastFindTargetRef.current = null;
     findNavCompletedRef.current = false;
-  }, [cancelWindowJump]);
+  }, [cancelWindowJump, resetFind]);
 
   const turnIndexById = useMemo(() => {
     const map = new Map<string, number>();
@@ -2096,6 +2057,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     hidden,
     pendingJump,
     readAround,
+    setFindIdx,
   ]);
 
   // Sync find index to a jump target if remote find hits settle right after the cross-destination jump.
@@ -2106,7 +2068,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       setFindIdx(hitIdx);
       setTransientJumpEntryId(null);
     }
-  }, [findHits, findOpen, transientJumpEntryId]);
+  }, [findHits, findOpen, transientJumpEntryId, setFindIdx]);
 
   // Gently clear transient jump focus ring when find bar is closed.
   useEffect(() => {
@@ -2130,16 +2092,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     }
     return [trimmedFindQuery];
   }, [findOpen, remoteFindFailed, trimmedFindQuery, useRemoteFind]);
-
-  const stepFind = useCallback(
-    (delta: number) => {
-      if (findHits.length === 0) return;
-      setTransientJumpEntryId(null);
-      setFindIdx((cur) => (((cur + delta) % findHits.length) + findHits.length) % findHits.length);
-      setFindStepNonce((n) => n + 1);
-    },
-    [findHits.length],
-  );
 
   // Navigate to active find hit: load aroundTurn window if target turn is unloaded, then scroll via ThreadViewHandle.
   useEffect(() => {
@@ -2346,7 +2298,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
     ingest();
     return subscribeConversationJump(agentId, ingest);
-  }, [agentId, detachForNavigation, openLatest]);
+  }, [agentId, detachForNavigation, openLatest, setFindQuery, setFindOpen, setFindIdx]);
 
   useEffect(() => {
     if (!threadConv?.hasMore || threadConv.oldestTurnIndex !== autoOlderCursorRef.current) {
@@ -2586,50 +2538,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       el.removeEventListener("touchcancel", onTouchEnd);
     };
   }, [agentId, api.platform, api.ui, conv?.cached, convReady, hidden, live, scrollRef]);
-
-  const onThreadKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.key === "Escape" && findOpen && !e.defaultPrevented) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeFind();
-        return;
-      }
-      const action = resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
-      if (action === "conversation-find") {
-        e.preventDefault();
-        e.stopPropagation();
-        openFind();
-        return;
-      }
-      if (action !== "prev-turn" && action !== "next-turn") return;
-      const scroller = scrollRef.current;
-      if (!scroller) return;
-      const anchors = Array.from(scroller.querySelectorAll<HTMLElement>("[data-turn-anchor]"));
-      if (anchors.length === 0) return;
-      e.preventDefault();
-      const sRect = scroller.getBoundingClientRect();
-      const scale = threadScrollScale(scroller, sRect.height);
-      const currentTop = scroller.scrollTop;
-      const inset = threadReadingInset(scroller);
-      const tops = anchors.map((el) => (el.getBoundingClientRect().top - sRect.top) / scale + currentTop - inset);
-      const target =
-        action === "prev-turn"
-          ? tops.findLast((top) => top < currentTop - 16)
-          : tops.find((top) => top > currentTop + 24);
-      if (target === undefined) return;
-      setTransientJumpEntryId(null);
-      // Stop the live follow loop before giving the browser a scroll target.
-      // Otherwise the next streamed line can cancel the shortcut mid-glide.
-      const top = Math.max(0, target - 12);
-      if (top >= scroller.scrollHeight - scroller.clientHeight) jumpToLatest();
-      else {
-        detachForNavigation();
-        scroller.scrollTo({ top, behavior: prefersReducedMotion() ? "auto" : "smooth" });
-      }
-    },
-    [api, closeFind, detachForNavigation, findOpen, jumpToLatest, openFind, scrollRef],
-  );
 
   const unresolvedRunIdRef = useRef<string | null>(unresolvedRun?.id ?? null);
   unresolvedRunIdRef.current = unresolvedRun?.id ?? null;
@@ -4433,13 +4341,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     (e: React.MouseEvent<HTMLDivElement>) => {
       const cur = agentRef.current;
       if (!cur) return;
-      const targetEl = e.target instanceof Element ? e.target : null;
-      // A hold may dispatch contextmenu before the browser marks the selected word.
-      if (isTouchContextMenu(e.nativeEvent) && targetEl?.closest("[data-msg-role]")) return;
-      if (globalThis.getSelection?.()?.toString()) return;
-      if (targetEl?.closest("input, textarea, [contenteditable='true'], a[href], .composer")) return;
-
-      e.preventDefault();
+      const targetEl = threadMenuTarget(e);
+      if (!targetEl) return;
       const anchor = e.currentTarget;
       const point = { x: e.clientX, y: e.clientY };
       const shortcuts = api.ui.getState().prefs.shortcuts;
@@ -4635,23 +4538,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           })();
           const msgRole: "user" | "assistant" = msgEl?.dataset.msgRole === "user" ? "user" : "assistant";
           items.push(
-            {
-              label: t("msg.copyMessage"),
-              icon: "copy",
-              run: () => {
-                void writeClipboardText(msgText).then((ok) => {
-                  if (ok) api.overlays.toast(t("msg.copied"));
-                });
-              },
-            },
-            {
-              label: t("msg.quoteReply"),
-              icon: "quote",
-              disabled: cur.archived,
-              run: () => {
-                const trimmed = msgText.trim();
-                if (!trimmed) return;
-                const excerpt = trimmed.length > 4000 ? `${trimmed.slice(0, 4000)}…` : trimmed;
+            ...messageMenuItems(
+              api,
+              msgEl,
+              msgText,
+              (excerpt) => {
                 const target = agentKey(cur.id);
                 const mat = buildQuoteSnippetMaterial({
                   surface: "conversation",
@@ -4670,7 +4561,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 api.overlays.toast(t("sel.quoteAddedToast"), { kind: "ok", ms: 1800 });
                 focusComposerForTarget(api, target);
               },
-            },
+              cur.archived,
+            ),
           );
           if (isCloudShareSignedIn()) {
             items.push({
@@ -4691,16 +4583,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                     api.overlays.toast(res.error, { kind: "err" });
                   }
                 });
-              },
-            });
-          }
-          if (msgEl?.dataset.msgRole === "user" && hasRichUserMarkdown(msgText)) {
-            const isRaw = msgEl.dataset.userRaw === "true";
-            items.push({
-              label: t(isRaw ? "msg.viewRendered" : "msg.viewRaw"),
-              icon: isRaw ? "read" : "code",
-              run: () => {
-                msgEl.dispatchEvent(new CustomEvent("ramulus:toggle-user-raw"));
               },
             });
           }
@@ -5337,650 +5219,587 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const onWorktreeTransfer = ws?.git && !ws.unavailable ? openWorktreeTransfer : undefined;
 
   return (
-    /* biome-ignore lint/a11y/noStaticElementInteractions: delegates Cmd/Ctrl+ArrowUp/Down turn jumping, Cmd/Ctrl+F find, and 5-group conversation context menu */
-    <div className="conv" data-executing={executing} onKeyDown={onThreadKeyDown} onContextMenu={onConvContextMenu}>
-      <ThreadStage stageRef={stageRef}>
-        {retryingConv ? <div className="swr-bar conv-swr-bar" aria-hidden="true" /> : null}
-        {findOpen ? (
-          <search className="conv-findbar" aria-label={t("chat.find")}>
-            <div className="conv-findbar-row">
-              <Icon name="search" cls="sm" />
-              <input
-                ref={findInputRef}
-                className="conv-findbar-input"
-                type="text"
-                value={findQuery}
-                placeholder={t("chat.findPlaceholder")}
-                aria-label={t("chat.find")}
-                onChange={(ev) => {
-                  const value = ev.currentTarget.value;
-                  if (value.trim() !== trimmedFindQuery) {
-                    cancelWindowJump();
-                    setFindIdx(0);
-                  }
-                  setFindQuery(value);
+    <ThreadStage
+      scroll={scroll}
+      onSelectionChange={onSelectionChange}
+      executing={executing}
+      onContextMenu={onConvContextMenu}
+      onNavigate={() => setTransientJumpEntryId(null)}
+      ready={threadReady}
+      reveal={revealFromLoad}
+      loading={loadingThread}
+      empty={!!(!historyNotice && conv && conv.status !== "loading" && !entries.length)}
+      follow={!threadConv?.hasNewer}
+      beforeFind={retryingConv ? <div className="swr-bar conv-swr-bar" aria-hidden="true" /> : null}
+      search={{
+        find,
+        count: findHits.length,
+        searching: findSearching,
+        onClose: closeFind,
+        onStep: () => setTransientJumpEntryId(null),
+        onQueryChange: cancelWindowJump,
+        scopes: (
+          <fieldset className="conv-findbar-scopes" aria-label={t("chat.find")}>
+            {FIND_SCOPES.map((scope) => (
+              <button
+                key={scope}
+                type="button"
+                className="conv-findbar-scope"
+                aria-pressed={findScope === scope}
+                onClick={() => {
+                  if (scope === findScope) return;
+                  cancelWindowJump();
+                  setFindScope(scope);
+                  setFindIdx(0);
                 }}
-                onKeyDown={(ev) => {
-                  if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
-                  if (ev.key === "Escape") {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    closeFind();
-                  } else if (ev.key === "Enter") {
-                    ev.preventDefault();
-                    stepFind(ev.shiftKey ? -1 : 1);
-                  }
-                }}
-              />
-              {trimmedFindQuery ? (
-                <span className="conv-findbar-count num" aria-live="polite">
-                  {findSearching ? (
-                    <SurfacePending variant="inline" labelKey="chat.findSearching" />
-                  ) : findHits.length > 0 ? (
-                    t("chat.findMatches", { current: safeFindIdx + 1, total: findHits.length })
-                  ) : (
-                    t("chat.findNoMatches")
-                  )}
-                </span>
-              ) : null}
-              <span className="conv-findbar-sep" aria-hidden="true" />
-              <button
-                type="button"
-                className="ibtn sm"
-                aria-label={t("chat.findPrev")}
-                data-tip={t("chat.findPrev")}
-                disabled={findHits.length === 0}
-                onClick={() => stepFind(-1)}
               >
-                <Icon name="arrowUp" cls="xs" />
+                {t(`chat.findScope.${scope}` as "chat.findScope.all")}
               </button>
-              <button
-                type="button"
-                className="ibtn sm"
-                aria-label={t("chat.findNext")}
-                data-tip={t("chat.findNext")}
-                disabled={findHits.length === 0}
-                onClick={() => stepFind(1)}
-              >
-                <Icon name="arrowDown" cls="xs" />
-              </button>
-              <button
-                type="button"
-                className="ibtn sm"
-                aria-label={t("common.close")}
-                data-tip={t("common.close")}
-                onClick={closeFind}
-              >
-                <Icon name="x" cls="xs" />
-              </button>
-            </div>
-            <fieldset className="conv-findbar-scopes" aria-label={t("chat.find")}>
-              {FIND_SCOPES.map((scope) => (
-                <button
-                  key={scope}
-                  type="button"
-                  className="conv-findbar-scope"
-                  aria-pressed={findScope === scope}
-                  onClick={() => {
-                    if (scope === findScope) return;
-                    cancelWindowJump();
-                    setFindScope(scope);
-                    setFindIdx(0);
-                  }}
-                >
-                  {t(`chat.findScope.${scope}` as "chat.findScope.all")}
-                </button>
-              ))}
-            </fieldset>
-            {readNotice}
-          </search>
-        ) : (
-          readNotice
-        )}
-        {threadReady ? historyRecovery : null}
-        {attentionWorkers.length > 0
-          ? (() => {
-              const safeIdx =
-                ((workerCursor % attentionWorkers.length) + attentionWorkers.length) % attentionWorkers.length;
-              const activeWorker = attentionWorkers[safeIdx];
-              if (!activeWorker) return null;
-              const activeAssignmentId = activeWorker.assignmentId;
-              const activeWorkerAgentId = activeWorker.agentId;
-              const gateBusy = Boolean(activeAssignmentId && approvingGateId === activeAssignmentId);
-              return (
-                <div className={`conv-worker-strip${mobile ? " is-mobile" : ""}`} role="status" aria-live="polite">
-                  <span className="conv-worker-strip-dot" aria-hidden="true" />
-                  <span className="conv-worker-strip-copy ell">
-                    <strong>{t("orch.inline.workerNeedsAttention", { count: attentionWorkers.length })}</strong>
-                    <span>
-                      {" "}
-                      · {activeWorker.title}: {activeWorker.summary}
+            ))}
+          </fieldset>
+        ),
+      }}
+      notice={readNotice}
+      above={
+        <>
+          {threadReady ? historyRecovery : null}
+          {attentionWorkers.length > 0
+            ? (() => {
+                const safeIdx =
+                  ((workerCursor % attentionWorkers.length) + attentionWorkers.length) % attentionWorkers.length;
+                const activeWorker = attentionWorkers[safeIdx];
+                if (!activeWorker) return null;
+                const activeAssignmentId = activeWorker.assignmentId;
+                const activeWorkerAgentId = activeWorker.agentId;
+                const gateBusy = Boolean(activeAssignmentId && approvingGateId === activeAssignmentId);
+                return (
+                  <div className={`conv-worker-strip${mobile ? " is-mobile" : ""}`} role="status" aria-live="polite">
+                    <span className="conv-worker-strip-dot" aria-hidden="true" />
+                    <span className="conv-worker-strip-copy ell">
+                      <strong>{t("orch.inline.workerNeedsAttention", { count: attentionWorkers.length })}</strong>
+                      <span>
+                        {" "}
+                        · {activeWorker.title}: {activeWorker.summary}
+                      </span>
                     </span>
-                  </span>
-                  <div className="conv-worker-strip-acts">
-                    {attentionWorkers.length > 1 ? (
-                      <span className="conv-worker-strip-cycle">
+                    <div className="conv-worker-strip-acts">
+                      {attentionWorkers.length > 1 ? (
+                        <span className="conv-worker-strip-cycle">
+                          <button
+                            type="button"
+                            className="conv-stepper-btn"
+                            aria-label={t("orch.inline.prevWorker")}
+                            onClick={() =>
+                              setWorkerCursor((c) => (c - 1 + attentionWorkers.length) % attentionWorkers.length)
+                            }
+                          >
+                            <Icon name="back" cls="xs" />
+                          </button>
+                          <span className="conv-stepper-pos num">
+                            {safeIdx + 1}/{attentionWorkers.length}
+                          </span>
+                          <button
+                            type="button"
+                            className="conv-stepper-btn"
+                            aria-label={t("orch.inline.nextWorker")}
+                            onClick={() => setWorkerCursor((c) => (c + 1) % attentionWorkers.length)}
+                          >
+                            <Icon name="fwd" cls="xs" />
+                          </button>
+                        </span>
+                      ) : null}
+                      {activeWorker.isGate && activeAssignmentId ? (
                         <button
                           type="button"
-                          className="conv-stepper-btn"
-                          aria-label={t("orch.inline.prevWorker")}
+                          className="btn xs primary"
+                          disabled={gateBusy || !live}
+                          aria-busy={gateBusy || undefined}
+                          onClick={() => {
+                            if (gateBusy) return;
+                            setApprovingGateId(activeAssignmentId);
+                            void runCommand(api.host, "assignment.approve", {
+                              assignmentId: activeAssignmentId,
+                            })
+                              .then((r) => {
+                                if (r.error) api.overlays.toast(r.error, { kind: "err" });
+                                else api.overlays.toast(t("orch.gateApproved"), { kind: "ok" });
+                              })
+                              .finally(() => {
+                                setApprovingGateId((cur) => (cur === activeAssignmentId ? null : cur));
+                              });
+                          }}
+                        >
+                          {gateBusy ? <span className="spin" /> : <Icon name="check" cls="xs" />}
+                          <span>{t("orch.approveGate")}</span>
+                        </button>
+                      ) : null}
+                      {activeWorkerAgentId ? (
+                        <button
+                          type="button"
+                          className="btn xs"
                           onClick={() =>
-                            setWorkerCursor((c) => (c - 1 + attentionWorkers.length) % attentionWorkers.length)
+                            api.openTab(agentKey(activeWorkerAgentId), {
+                              dest: linkedDestination(api),
+                              ...(mobile ? {} : { beside: { paneId, force: true } }),
+                            })
                           }
                         >
-                          <Icon name="back" cls="xs" />
+                          <span>{t(mobile ? "orch.openAgent" : "orch.inline.openBeside")}</span>
+                          <Icon name="arrowR" cls="xs" />
                         </button>
-                        <span className="conv-stepper-pos num">
-                          {safeIdx + 1}/{attentionWorkers.length}
-                        </span>
-                        <button
-                          type="button"
-                          className="conv-stepper-btn"
-                          aria-label={t("orch.inline.nextWorker")}
-                          onClick={() => setWorkerCursor((c) => (c + 1) % attentionWorkers.length)}
-                        >
-                          <Icon name="fwd" cls="xs" />
-                        </button>
-                      </span>
-                    ) : null}
-                    {activeWorker.isGate && activeAssignmentId ? (
-                      <button
-                        type="button"
-                        className="btn xs primary"
-                        disabled={gateBusy || !live}
-                        aria-busy={gateBusy || undefined}
-                        onClick={() => {
-                          if (gateBusy) return;
-                          setApprovingGateId(activeAssignmentId);
-                          void runCommand(api.host, "assignment.approve", {
-                            assignmentId: activeAssignmentId,
-                          })
-                            .then((r) => {
-                              if (r.error) api.overlays.toast(r.error, { kind: "err" });
-                              else api.overlays.toast(t("orch.gateApproved"), { kind: "ok" });
-                            })
-                            .finally(() => {
-                              setApprovingGateId((cur) => (cur === activeAssignmentId ? null : cur));
-                            });
-                        }}
-                      >
-                        {gateBusy ? <span className="spin" /> : <Icon name="check" cls="xs" />}
-                        <span>{t("orch.approveGate")}</span>
-                      </button>
-                    ) : null}
-                    {activeWorkerAgentId ? (
-                      <button
-                        type="button"
-                        className="btn xs"
-                        onClick={() =>
-                          api.openTab(agentKey(activeWorkerAgentId), {
-                            dest: linkedDestination(api),
-                            ...(mobile ? {} : { beside: { paneId, force: true } }),
-                          })
-                        }
-                      >
-                        <span>{t(mobile ? "orch.openAgent" : "orch.inline.openBeside")}</span>
-                        <Icon name="arrowR" cls="xs" />
-                      </button>
-                    ) : null}
+                      ) : null}
+                    </div>
                   </div>
+                );
+              })()
+            : null}
+        </>
+      }
+      overlays={
+        <>
+          {" "}
+          {turnNavigator}
+          {threadConv?.hasNewer && threadReady && !openingLatest ? (
+            <div className="conv-history-bar" role="status">
+              <div className="conv-history-pill">
+                <Icon name="history" cls="xs" />
+                <span className="conv-history-label num">
+                  {(() => {
+                    const from = threadConv.oldestTurnIndex ?? threadConv.turns[0]?.index ?? 1;
+                    const to =
+                      threadConv.newestTurnIndex ?? threadConv.turns[threadConv.turns.length - 1]?.index ?? from;
+                    return from === to
+                      ? t("chat.viewingHistoryTurn", { turn: from })
+                      : t("chat.viewingHistoryWindow", { from, to });
+                  })()}
+                </span>
+                {latestError ? (
+                  <span className="inline-err conv-page-error">
+                    {t("thread.returnLatestFailed", { message: latestError })}
+                  </span>
+                ) : newerError ? (
+                  <span className="inline-err conv-page-error">
+                    {t("thread.loadNewerFailed", { message: newerError })}
+                  </span>
+                ) : null}
+                <div className="conv-history-acts">
+                  {api.host.loadNewerTurns ? (
+                    <LoadMoreButton
+                      className="xs ghost"
+                      pending={newerBusy}
+                      disabled={returningLatest || !live}
+                      label={newerError ? t("common.retry") : t("chat.loadNewer")}
+                      onClick={() => void handleLoadNewer({ manual: true })}
+                    />
+                  ) : null}
+                  {api.host.returnToLatestTurns ? (
+                    <button
+                      type="button"
+                      className="btn xs primary"
+                      disabled={returningLatest || !live}
+                      aria-busy={returningLatest || undefined}
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => void handleReturnToLatest()}
+                    >
+                      {showReturningLatest ? (
+                        <span className="spin" aria-hidden="true" />
+                      ) : (
+                        <Icon name="down" cls="xs" />
+                      )}
+                      <span>{latestError ? t("common.retry") : t("chat.returnToLatest")}</span>
+                    </button>
+                  ) : null}
                 </div>
-              );
-            })()
-          : null}
-        <ThreadScroll scrollRef={scrollRef} pinned={pinned && !threadConv?.hasNewer}>
-          <div
-            className="col"
-            ref={colRef}
-            data-ready={threadReady ? "true" : undefined}
-            data-reveal={revealFromLoad ? "fade" : undefined}
-            data-loading={loadingThread ? "true" : undefined}
-            data-empty-conv={
-              !historyNotice && conv && conv.status !== "loading" && !entries.length ? "true" : undefined
-            }
+              </div>
+            </div>
+          ) : null}
+          {activeFork ? (
+            <div
+              className="conv-fork-dock"
+              data-stacked={jumpVisible ? "true" : undefined}
+              role="status"
+              aria-live="polite"
+            >
+              <div className="conv-fork-pill">
+                <span className="conv-fork-orb" aria-hidden="true">
+                  <span className="conv-fork-ring" />
+                  <Icon name="branch" cls="xs" />
+                </span>
+                <span className="conv-fork-lbl">
+                  {activeFork.reason === "edit_resend"
+                    ? t("agent.forkingBranch")
+                    : activeFork.fromTurnIndex != null && activeFork.fromTurnIndex > 0
+                      ? t("agent.forkingFromTurn", { turn: activeFork.fromTurnIndex })
+                      : activeFork.strategyHint === "native"
+                        ? t("agent.forkingNative")
+                        : t("agent.forkingCarry")}
+                </span>
+                <span className="conv-fork-bar" aria-hidden="true" />
+              </div>
+            </div>
+          ) : null}
+        </>
+      }
+      jumpKey={`${agentId}:${jumpDockKey}`}
+      jump={{
+        visible: jumpVisible,
+        unseen: unseenReplies,
+        executing,
+        attention: needsAttentionJump,
+        onJump: () => {
+          setTransientJumpEntryId(null);
+          jumpToLatest();
+        },
+      }}
+      selection={{
+        disabled: agentArchived || isNativeSubagent,
+        onAddToChat: handleSelectionAddToChat,
+        onAskInFork: !agentArchived && !isNativeSubagent ? handleSelectionAskInFork : undefined,
+        resolveTurnIndex: resolveSelectionTurnIndex,
+        resolveForkStrategyBadge: resolveSelectionForkBadge,
+      }}
+      dock={
+        isNativeSubagent ? (
+          <section
+            className="subagent-managed-dock"
+            data-state={agent.state}
+            data-parent-attn={parent?.attention ? "true" : undefined}
+            aria-label={t("orch.subagent.badge")}
           >
-            {threadConv?.hasMore && threadReady && !openingLatest ? (
-              <div
-                ref={olderBarRef}
-                className="thread-older-bar"
-                data-state={olderError ? "error" : showOlderLoading ? "loading" : "idle"}
-              >
-                {olderError ? (
-                  <div className="thread-older-err-pill" role="status">
-                    <Icon name="info" cls="xs" />
-                    <span className="thread-older-err-text">
-                      {t("thread.loadOlderFailed", { message: olderError })}
-                    </span>
-                    <button
-                      ref={olderButtonRef}
-                      type="button"
-                      className="thread-older-retry"
-                      disabled={olderBusy || !live}
-                      aria-busy={olderBusy || undefined}
-                      onClick={() => void loadOlder({ manual: true })}
-                    >
-                      <Icon name="reload" cls="xs" />
-                      <span>{t("common.retry")}</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="thread-older-rail">
-                    <button
-                      ref={olderButtonRef}
-                      type="button"
-                      className="thread-older-pill"
-                      disabled={olderBusy || !live}
-                      aria-busy={olderBusy || undefined}
-                      aria-label={showOlderLoading ? t("thread.loadingOlder") : undefined}
-                      onClick={() => void loadOlder({ manual: true })}
-                    >
-                      <Icon name="arrowUp" cls="xs" />
-                      <span className="thread-older-label">{t("thread.loadOlder")}</span>
-                      {showOlderLoading ? <LoadingDots className="thread-older-dots" /> : null}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : showOriginCap && entries.length > 0 ? (
-              <div className="thread-origin-cap">
-                <div className="thread-origin-rail">
-                  <span className="thread-origin-pill">
-                    <span className="thread-origin-dot" aria-hidden="true" />
-                    <span>{t("thread.conversationStart")}</span>
+            <div className="subagent-managed-stack">
+              <ActivitySlot key={agentId}>
+                {activePlan ? <PlanDock key={activePlan.id} item={activePlan} executing={executing} embedded /> : null}
+              </ActivitySlot>
+              <div className="subagent-managed-card">
+                <div className="subagent-managed-copy">
+                  <span
+                    className={`subagent-managed-dot is-${running ? "run" : agent.state === "failed" ? "err" : "ok"}`}
+                    aria-hidden="true"
+                  >
+                    {running ? (
+                      <span className="orch-dot-pulse" />
+                    ) : (
+                      <Icon name={agent.state === "failed" ? "info" : "child"} cls="xs" />
+                    )}
                   </span>
+                  <div className="subagent-managed-text">
+                    <span className="subagent-managed-line">
+                      {parent?.attention
+                        ? t("orch.subagent.managedParentAttn")
+                        : running
+                          ? t("orch.subagent.managedRunning")
+                          : t("orch.subagent.managedIdle")}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            ) : null}
-            {showThreadHost ||
-            parent ||
-            isNativeSubagent ||
-            navSiblingIdx >= 0 ||
-            forkSrc ||
-            transfers.length > 0 ||
-            (!nearComposer && accountButton) ? (
-              <div className="conv-lineage" data-native-subagent={isNativeSubagent || undefined}>
-                {showThreadHost ? <HostChip source={wsSource} fallbackName={ws?.hostId} showLocal compact /> : null}
-                {parent ? (
-                  <button
-                    type="button"
-                    className="pill conv-lineage-chip"
-                    aria-label={isNativeSubagent ? parentLabel : undefined}
-                    data-tip={isNativeSubagent ? parentLabel : undefined}
-                    onClick={() =>
-                      api.openTab(agentKey(parent.id), {
-                        dest: linkedDestination(api),
-                        beside: { paneId },
-                      })
-                    }
-                  >
-                    <Icon name={isNativeSubagent ? "child" : "tree"} cls="xs" />
-                    {isNativeSubagent ? (
-                      <span className="conv-lineage-short" aria-hidden="true">
-                        {parent.title}
-                      </span>
-                    ) : null}
-                    <span>{parentLabel}</span>
-                  </button>
-                ) : null}
-                {isNativeSubagent &&
-                agent.nativeSubagent?.role &&
-                agent.nativeSubagent.role.trim().toLowerCase() !== agent.title.trim().toLowerCase() ? (
-                  <span className="pill conv-lineage-meta mono" data-tip={agent.nativeSubagent.role}>
-                    <span>{agent.nativeSubagent.role}</span>
-                  </span>
-                ) : null}
-                {isNativeSubagent && agent.nativeSubagent?.background ? (
-                  <span className="pill conv-lineage-meta">
-                    <Icon name="clock" cls="xs" />
-                    <span>{t("orch.subagent.background")}</span>
-                  </span>
-                ) : null}
-                {navSiblingIdx >= 0 ? (
-                  <nav
-                    className="conv-lineage-stepper"
-                    aria-label={t(isNativeSubagent ? "orch.subagent.badge" : "orch.sibling.badge")}
-                  >
+                <div className="subagent-managed-acts">
+                  {parent ? (
                     <button
                       type="button"
-                      className="conv-stepper-btn"
-                      disabled={!prevNavSibling}
-                      aria-label={
-                        prevNavSibling
-                          ? t(isNativeSubagent ? "orch.subagent.prevSibling" : "orch.sibling.prev", {
-                              title: prevNavSibling.title,
-                            })
-                          : t(isNativeSubagent ? "orch.subagent.badge" : "orch.sibling.badge")
+                      className={`btn sm${parent.attention ? " primary" : ""}`}
+                      onClick={() =>
+                        api.openTab(agentKey(parent.id), { dest: linkedDestination(api), beside: { paneId } })
                       }
-                      data-tip={
-                        prevNavSibling
-                          ? t(isNativeSubagent ? "orch.subagent.prevSibling" : "orch.sibling.prev", {
-                              title: prevNavSibling.title,
-                            })
-                          : undefined
-                      }
-                      onClick={(e) => navigateToSibling(prevNavSibling, e.metaKey || e.ctrlKey)}
                     >
-                      <Icon name="back" cls="xs" />
+                      <Icon name="tree" cls="xs" />
+                      <span>{t("orch.subagent.openParent")}</span>
                     </button>
-                    <span className="conv-stepper-pos num">
-                      {navSiblingIdx + 1}/{navSiblings.length}
-                    </span>
-                    <button
-                      type="button"
-                      className="conv-stepper-btn"
-                      disabled={!nextNavSibling}
-                      aria-label={
-                        nextNavSibling
-                          ? t(isNativeSubagent ? "orch.subagent.nextSibling" : "orch.sibling.next", {
-                              title: nextNavSibling.title,
-                            })
-                          : t(isNativeSubagent ? "orch.subagent.badge" : "orch.sibling.badge")
-                      }
-                      data-tip={
-                        nextNavSibling
-                          ? t(isNativeSubagent ? "orch.subagent.nextSibling" : "orch.sibling.next", {
-                              title: nextNavSibling.title,
-                            })
-                          : undefined
-                      }
-                      onClick={(e) => navigateToSibling(nextNavSibling, e.metaKey || e.ctrlKey)}
-                    >
-                      <Icon name="fwd" cls="xs" />
-                    </button>
-                  </nav>
-                ) : null}
-                {forkSrc ? (
+                  ) : null}
                   <button
                     type="button"
-                    className="pill conv-lineage-chip"
-                    data-fork-mode={agent.forkMode ?? undefined}
-                    onClick={() =>
-                      api.openTab(agentKey(forkSrc.id), { dest: linkedDestination(api), beside: { paneId } })
-                    }
+                    className={`btn sm${!parent?.attention ? " primary" : ""}`}
+                    onClick={() => {
+                      void onFork().then((err) => {
+                        if (err) api.overlays.toast(err, { kind: "err" });
+                      });
+                    }}
                   >
                     <Icon name="branch" cls="xs" />
-                    <span>
-                      {forkSrc.workspaceId !== agent.workspaceId
-                        ? t("orch.inline.transferredFrom", { title: forkSrc.title })
-                        : forkLineageLabel(t, agent, forkSrc.title)}
-                    </span>
+                    <span>{t("orch.subagent.continueNew")}</span>
                   </button>
-                ) : null}
-                {transfers.slice(0, 3).map((tr) => {
-                  const trWs = api.host.getState().workspaces.find((w) => w.id === tr.workspaceId);
-                  return (
-                    <button
-                      key={tr.id}
-                      type="button"
-                      className="pill conv-lineage-chip conv-lineage-transfer"
-                      onClick={() =>
-                        api.openTab(agentKey(tr.id), {
-                          dest: linkedDestination(api),
-                          beside: { paneId },
-                        })
-                      }
-                    >
-                      <Icon name="fwd" cls="xs" />
-                      <span>{trWs?.branch || tr.title}</span>
-                    </button>
-                  );
-                })}
-                {!nearComposer && accountButton}
-              </div>
-            ) : null}
-            {nativeTasks?.unlinked.length ? (
-              <div className="m tight act-line" role="status" aria-label={t("taskDock.title")}>
-                <Icon name="term" cls="sm" />
-                <span>{t(live ? "orch.subagent.background" : "term.offline")}</span>
-                <span className="ell" dir="auto">
-                  {nativeTasks.unlinked.join(" · ")}
-                </span>
-              </div>
-            ) : null}
-            {loadingThread ? (
-              <ThreadLoading />
-            ) : !historyNotice && !entries.length ? (
-              <EmptyState
-                surface="stage"
-                scene="conversation"
-                className="es-conv"
-                title={t("conv.empty")}
-                body={t("conv.emptyHint")}
-              />
-            ) : actions ? (
-              <WorkspaceFileLookupContext.Provider value={fileLookupWorkspace === wsId ? null : requestFileLookup}>
-                <ThreadView
-                  ref={threadRef}
-                  entries={entries}
-                  actions={actions}
-                  meta={meta}
-                  freshIds={freshIds}
-                  prependedIds={prependedIds}
-                  initialPinned={pinned}
-                  pinned={pinned}
-                  hasMore={Boolean(threadConv?.hasMore)}
-                  hasNewer={Boolean(threadConv?.hasNewer)}
-                  revealTail={revealFromLoad}
-                  scrollRef={scrollRef}
-                />
-              </WorkspaceFileLookupContext.Provider>
-            ) : null}
-            {!threadReady ? historyRecovery : null}
-          </div>
-        </ThreadScroll>
-        {turnNavigator}
-        {threadConv?.hasNewer && threadReady && !openingLatest ? (
-          <div className="conv-history-bar" role="status">
-            <div className="conv-history-pill">
-              <Icon name="history" cls="xs" />
-              <span className="conv-history-label num">
-                {(() => {
-                  const from = threadConv.oldestTurnIndex ?? threadConv.turns[0]?.index ?? 1;
-                  const to = threadConv.newestTurnIndex ?? threadConv.turns[threadConv.turns.length - 1]?.index ?? from;
-                  return from === to
-                    ? t("chat.viewingHistoryTurn", { turn: from })
-                    : t("chat.viewingHistoryWindow", { from, to });
-                })()}
-              </span>
-              {latestError ? (
-                <span className="inline-err conv-page-error">
-                  {t("thread.returnLatestFailed", { message: latestError })}
-                </span>
-              ) : newerError ? (
-                <span className="inline-err conv-page-error">
-                  {t("thread.loadNewerFailed", { message: newerError })}
-                </span>
-              ) : null}
-              <div className="conv-history-acts">
-                {api.host.loadNewerTurns ? (
-                  <LoadMoreButton
-                    className="xs ghost"
-                    pending={newerBusy}
-                    disabled={returningLatest || !live}
-                    label={newerError ? t("common.retry") : t("chat.loadNewer")}
-                    onClick={() => void handleLoadNewer({ manual: true })}
-                  />
-                ) : null}
-                {api.host.returnToLatestTurns ? (
-                  <button
-                    type="button"
-                    className="btn xs primary"
-                    disabled={returningLatest || !live}
-                    aria-busy={returningLatest || undefined}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={() => void handleReturnToLatest()}
-                  >
-                    {showReturningLatest ? <span className="spin" aria-hidden="true" /> : <Icon name="down" cls="xs" />}
-                    <span>{latestError ? t("common.retry") : t("chat.returnToLatest")}</span>
+                  <button type="button" className="btn sm ghost" onClick={() => void copyAgentContext(api, agent)}>
+                    <Icon name="copy" cls="xs" />
+                    <span>{t("agent.copyContext")}</span>
                   </button>
-                ) : null}
-              </div>
-            </div>
-          </div>
-        ) : null}
-        {activeFork ? (
-          <div
-            className="conv-fork-dock"
-            data-stacked={jumpVisible ? "true" : undefined}
-            role="status"
-            aria-live="polite"
-          >
-            <div className="conv-fork-pill">
-              <span className="conv-fork-orb" aria-hidden="true">
-                <span className="conv-fork-ring" />
-                <Icon name="branch" cls="xs" />
-              </span>
-              <span className="conv-fork-lbl">
-                {activeFork.reason === "edit_resend"
-                  ? t("agent.forkingBranch")
-                  : activeFork.fromTurnIndex != null && activeFork.fromTurnIndex > 0
-                    ? t("agent.forkingFromTurn", { turn: activeFork.fromTurnIndex })
-                    : activeFork.strategyHint === "native"
-                      ? t("agent.forkingNative")
-                      : t("agent.forkingCarry")}
-              </span>
-              <span className="conv-fork-bar" aria-hidden="true" />
-            </div>
-          </div>
-        ) : null}
-        <JumpToLatest
-          key={`${agentId}:${jumpDockKey}`}
-          visible={jumpVisible}
-          unseen={unseenReplies}
-          executing={executing}
-          attention={needsAttentionJump}
-          onJump={() => {
-            setTransientJumpEntryId(null);
-            jumpToLatest();
-          }}
-        />
-        <ThreadSelectionBar
-          containerRef={stageRef}
-          scrollRef={scrollRef}
-          surface="conversation"
-          disabled={agentArchived || isNativeSubagent}
-          onAddToChat={handleSelectionAddToChat}
-          onAskInFork={!agentArchived && !isNativeSubagent ? handleSelectionAskInFork : undefined}
-          resolveTurnIndex={resolveSelectionTurnIndex}
-          resolveForkStrategyBadge={resolveSelectionForkBadge}
-        />
-      </ThreadStage>
-      {isNativeSubagent ? (
-        <section
-          className="subagent-managed-dock"
-          data-state={agent.state}
-          data-parent-attn={parent?.attention ? "true" : undefined}
-          aria-label={t("orch.subagent.badge")}
-        >
-          <div className="subagent-managed-stack">
-            <ActivitySlot key={agentId}>
-              {activePlan ? <PlanDock key={activePlan.id} item={activePlan} executing={executing} embedded /> : null}
-            </ActivitySlot>
-            <div className="subagent-managed-card">
-              <div className="subagent-managed-copy">
-                <span
-                  className={`subagent-managed-dot is-${running ? "run" : agent.state === "failed" ? "err" : "ok"}`}
-                  aria-hidden="true"
-                >
-                  {running ? (
-                    <span className="orch-dot-pulse" />
-                  ) : (
-                    <Icon name={agent.state === "failed" ? "info" : "child"} cls="xs" />
-                  )}
-                </span>
-                <div className="subagent-managed-text">
-                  <span className="subagent-managed-line">
-                    {parent?.attention
-                      ? t("orch.subagent.managedParentAttn")
-                      : running
-                        ? t("orch.subagent.managedRunning")
-                        : t("orch.subagent.managedIdle")}
-                  </span>
                 </div>
               </div>
-              <div className="subagent-managed-acts">
-                {parent ? (
-                  <button
-                    type="button"
-                    className={`btn sm${parent.attention ? " primary" : ""}`}
-                    onClick={() =>
-                      api.openTab(agentKey(parent.id), { dest: linkedDestination(api), beside: { paneId } })
-                    }
-                  >
-                    <Icon name="tree" cls="xs" />
-                    <span>{t("orch.subagent.openParent")}</span>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className={`btn sm${!parent?.attention ? " primary" : ""}`}
-                  onClick={() => {
-                    void onFork().then((err) => {
-                      if (err) api.overlays.toast(err, { kind: "err" });
-                    });
-                  }}
-                >
-                  <Icon name="branch" cls="xs" />
-                  <span>{t("orch.subagent.continueNew")}</span>
-                </button>
-                <button type="button" className="btn sm ghost" onClick={() => void copyAgentContext(api, agent)}>
-                  <Icon name="copy" cls="xs" />
-                  <span>{t("agent.copyContext")}</span>
-                </button>
-              </div>
             </div>
+          </section>
+        ) : (
+          <Composer
+            target={target}
+            paneId={paneId}
+            agentId={agent.id}
+            workspaceId={agent.workspaceId}
+            fixedExecutor={canSwitchExecutor ? null : agent.executor}
+            fixedExecutorReason={canSwitchExecutor ? undefined : fixedExecutorReason}
+            resumableExecutors={resumableExecutors}
+            resumableSessionDeltas={resumableSessionDeltas}
+            revertExecutor={revertExecutor}
+            current={composerCurrent}
+            orch={composerOrch}
+            builtinSkills={composerBuiltinSkills}
+            contextUsage={agent.lastContextUsage ?? null}
+            isolatedProfileName={isolatedProfileName}
+            accountNotice={nearComposer && accountButton}
+            accountProfile={hostProfiles.find((p) => p.id === isolatedProfileId)}
+            independentCredential={accountStatus === "ready" && convAuth.independentCredential}
+            onCompact={onCompact}
+            nativeGoal={agent.nativeGoal ?? null}
+            agentState={agent.state}
+            goalInThread={goalReceipt !== null}
+            nativeId={agent.nativeRef?.nativeId ?? null}
+            onReview={onReview}
+            onFork={onFork}
+            onWorktreeTransfer={onWorktreeTransfer}
+            onResetSession={onResetSession}
+            onRename={onRename}
+            running={running}
+            usage={agent.usage ?? null}
+            historyPrompts={historyPrompts}
+            questions={composerQuestions}
+            queuedQuestions={queuedQuestions}
+            pendingApprovals={eligibleApprovalCount}
+            followUps={followUpsNode}
+            plan={activePlan}
+            onRetryOutbox={onRetryOutbox}
+            autoResumeBar={autoResumeBar}
+            blocked={blocked}
+            prepareSend={prepareSend}
+            reviewAccountSend={reviewAccountSend}
+            onSent={onSent}
+            {...(canStop && { onStop: stop })}
+            onConfigure={onConfigure}
+            onSwitchExecutor={isPreSendSwitch ? undefined : onSwitchExecutor}
+            onAnswer={onAnswer}
+            onEditorFocus={onComposerFocus}
+          />
+        )
+      }
+    >
+      {threadConv?.hasMore && threadReady && !openingLatest ? (
+        <div
+          ref={olderBarRef}
+          className="thread-older-bar"
+          data-state={olderError ? "error" : showOlderLoading ? "loading" : "idle"}
+        >
+          {olderError ? (
+            <div className="thread-older-err-pill" role="status">
+              <Icon name="info" cls="xs" />
+              <span className="thread-older-err-text">{t("thread.loadOlderFailed", { message: olderError })}</span>
+              <button
+                ref={olderButtonRef}
+                type="button"
+                className="thread-older-retry"
+                disabled={olderBusy || !live}
+                aria-busy={olderBusy || undefined}
+                onClick={() => void loadOlder({ manual: true })}
+              >
+                <Icon name="reload" cls="xs" />
+                <span>{t("common.retry")}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="thread-older-rail">
+              <button
+                ref={olderButtonRef}
+                type="button"
+                className="thread-older-pill"
+                disabled={olderBusy || !live}
+                aria-busy={olderBusy || undefined}
+                aria-label={showOlderLoading ? t("thread.loadingOlder") : undefined}
+                onClick={() => void loadOlder({ manual: true })}
+              >
+                <Icon name="arrowUp" cls="xs" />
+                <span className="thread-older-label">{t("thread.loadOlder")}</span>
+                {showOlderLoading ? <LoadingDots className="thread-older-dots" /> : null}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : showOriginCap && entries.length > 0 ? (
+        <div className="thread-origin-cap">
+          <div className="thread-origin-rail">
+            <span className="thread-origin-pill">
+              <span className="thread-origin-dot" aria-hidden="true" />
+              <span>{t("thread.conversationStart")}</span>
+            </span>
           </div>
-        </section>
-      ) : (
-        <Composer
-          target={target}
-          paneId={paneId}
-          agentId={agent.id}
-          workspaceId={agent.workspaceId}
-          fixedExecutor={canSwitchExecutor ? null : agent.executor}
-          fixedExecutorReason={canSwitchExecutor ? undefined : fixedExecutorReason}
-          resumableExecutors={resumableExecutors}
-          resumableSessionDeltas={resumableSessionDeltas}
-          revertExecutor={revertExecutor}
-          current={composerCurrent}
-          orch={composerOrch}
-          builtinSkills={composerBuiltinSkills}
-          contextUsage={agent.lastContextUsage ?? null}
-          isolatedProfileName={isolatedProfileName}
-          accountNotice={nearComposer && accountButton}
-          accountProfile={hostProfiles.find((p) => p.id === isolatedProfileId)}
-          independentCredential={accountStatus === "ready" && convAuth.independentCredential}
-          onCompact={onCompact}
-          nativeGoal={agent.nativeGoal ?? null}
-          agentState={agent.state}
-          goalInThread={goalReceipt !== null}
-          nativeId={agent.nativeRef?.nativeId ?? null}
-          onReview={onReview}
-          onFork={onFork}
-          onWorktreeTransfer={onWorktreeTransfer}
-          onResetSession={onResetSession}
-          onRename={onRename}
-          running={running}
-          usage={agent.usage ?? null}
-          historyPrompts={historyPrompts}
-          questions={composerQuestions}
-          queuedQuestions={queuedQuestions}
-          pendingApprovals={eligibleApprovalCount}
-          followUps={followUpsNode}
-          plan={activePlan}
-          onRetryOutbox={onRetryOutbox}
-          autoResumeBar={autoResumeBar}
-          blocked={blocked}
-          prepareSend={prepareSend}
-          reviewAccountSend={reviewAccountSend}
-          onSent={onSent}
-          {...(canStop && { onStop: stop })}
-          onConfigure={onConfigure}
-          onSwitchExecutor={isPreSendSwitch ? undefined : onSwitchExecutor}
-          onAnswer={onAnswer}
-          onEditorFocus={onComposerFocus}
+        </div>
+      ) : null}
+      {showThreadHost ||
+      parent ||
+      isNativeSubagent ||
+      navSiblingIdx >= 0 ||
+      forkSrc ||
+      transfers.length > 0 ||
+      (!nearComposer && accountButton) ? (
+        <div className="conv-lineage" data-native-subagent={isNativeSubagent || undefined}>
+          {showThreadHost ? <HostChip source={wsSource} fallbackName={ws?.hostId} showLocal compact /> : null}
+          {parent ? (
+            <button
+              type="button"
+              className="pill conv-lineage-chip"
+              aria-label={isNativeSubagent ? parentLabel : undefined}
+              data-tip={isNativeSubagent ? parentLabel : undefined}
+              onClick={() =>
+                api.openTab(agentKey(parent.id), {
+                  dest: linkedDestination(api),
+                  beside: { paneId },
+                })
+              }
+            >
+              <Icon name={isNativeSubagent ? "child" : "tree"} cls="xs" />
+              {isNativeSubagent ? (
+                <span className="conv-lineage-short" aria-hidden="true">
+                  {parent.title}
+                </span>
+              ) : null}
+              <span>{parentLabel}</span>
+            </button>
+          ) : null}
+          {isNativeSubagent &&
+          agent.nativeSubagent?.role &&
+          agent.nativeSubagent.role.trim().toLowerCase() !== agent.title.trim().toLowerCase() ? (
+            <span className="pill conv-lineage-meta mono" data-tip={agent.nativeSubagent.role}>
+              <span>{agent.nativeSubagent.role}</span>
+            </span>
+          ) : null}
+          {isNativeSubagent && agent.nativeSubagent?.background ? (
+            <span className="pill conv-lineage-meta">
+              <Icon name="clock" cls="xs" />
+              <span>{t("orch.subagent.background")}</span>
+            </span>
+          ) : null}
+          {navSiblingIdx >= 0 ? (
+            <nav
+              className="conv-lineage-stepper"
+              aria-label={t(isNativeSubagent ? "orch.subagent.badge" : "orch.sibling.badge")}
+            >
+              <button
+                type="button"
+                className="conv-stepper-btn"
+                disabled={!prevNavSibling}
+                aria-label={
+                  prevNavSibling
+                    ? t(isNativeSubagent ? "orch.subagent.prevSibling" : "orch.sibling.prev", {
+                        title: prevNavSibling.title,
+                      })
+                    : t(isNativeSubagent ? "orch.subagent.badge" : "orch.sibling.badge")
+                }
+                data-tip={
+                  prevNavSibling
+                    ? t(isNativeSubagent ? "orch.subagent.prevSibling" : "orch.sibling.prev", {
+                        title: prevNavSibling.title,
+                      })
+                    : undefined
+                }
+                onClick={(e) => navigateToSibling(prevNavSibling, e.metaKey || e.ctrlKey)}
+              >
+                <Icon name="back" cls="xs" />
+              </button>
+              <span className="conv-stepper-pos num">
+                {navSiblingIdx + 1}/{navSiblings.length}
+              </span>
+              <button
+                type="button"
+                className="conv-stepper-btn"
+                disabled={!nextNavSibling}
+                aria-label={
+                  nextNavSibling
+                    ? t(isNativeSubagent ? "orch.subagent.nextSibling" : "orch.sibling.next", {
+                        title: nextNavSibling.title,
+                      })
+                    : t(isNativeSubagent ? "orch.subagent.badge" : "orch.sibling.badge")
+                }
+                data-tip={
+                  nextNavSibling
+                    ? t(isNativeSubagent ? "orch.subagent.nextSibling" : "orch.sibling.next", {
+                        title: nextNavSibling.title,
+                      })
+                    : undefined
+                }
+                onClick={(e) => navigateToSibling(nextNavSibling, e.metaKey || e.ctrlKey)}
+              >
+                <Icon name="fwd" cls="xs" />
+              </button>
+            </nav>
+          ) : null}
+          {forkSrc ? (
+            <button
+              type="button"
+              className="pill conv-lineage-chip"
+              data-fork-mode={agent.forkMode ?? undefined}
+              onClick={() => api.openTab(agentKey(forkSrc.id), { dest: linkedDestination(api), beside: { paneId } })}
+            >
+              <Icon name="branch" cls="xs" />
+              <span>
+                {forkSrc.workspaceId !== agent.workspaceId
+                  ? t("orch.inline.transferredFrom", { title: forkSrc.title })
+                  : forkLineageLabel(t, agent, forkSrc.title)}
+              </span>
+            </button>
+          ) : null}
+          {transfers.slice(0, 3).map((tr) => {
+            const trWs = api.host.getState().workspaces.find((w) => w.id === tr.workspaceId);
+            return (
+              <button
+                key={tr.id}
+                type="button"
+                className="pill conv-lineage-chip conv-lineage-transfer"
+                onClick={() =>
+                  api.openTab(agentKey(tr.id), {
+                    dest: linkedDestination(api),
+                    beside: { paneId },
+                  })
+                }
+              >
+                <Icon name="fwd" cls="xs" />
+                <span>{trWs?.branch || tr.title}</span>
+              </button>
+            );
+          })}
+          {!nearComposer && accountButton}
+        </div>
+      ) : null}
+      {nativeTasks?.unlinked.length ? (
+        <div className="m tight act-line" role="status" aria-label={t("taskDock.title")}>
+          <Icon name="term" cls="sm" />
+          <span>{t(live ? "orch.subagent.background" : "term.offline")}</span>
+          <span className="ell" dir="auto">
+            {nativeTasks.unlinked.join(" · ")}
+          </span>
+        </div>
+      ) : null}
+      {loadingThread ? (
+        <ThreadLoading />
+      ) : !historyNotice && !entries.length ? (
+        <EmptyState
+          surface="stage"
+          scene="conversation"
+          className="es-conv"
+          title={t("conv.empty")}
+          body={t("conv.emptyHint")}
         />
-      )}
-    </div>
+      ) : actions ? (
+        <WorkspaceFileLookupContext.Provider value={fileLookupWorkspace === wsId ? null : requestFileLookup}>
+          <ThreadView
+            ref={threadRef}
+            entries={entries}
+            actions={actions}
+            meta={meta}
+            freshIds={freshIds}
+            prependedIds={prependedIds}
+            initialPinned={pinned}
+            pinned={pinned}
+            hasMore={Boolean(threadConv?.hasMore)}
+            hasNewer={Boolean(threadConv?.hasNewer)}
+            revealTail={revealFromLoad}
+            scrollRef={scrollRef}
+          />
+        </WorkspaceFileLookupContext.Provider>
+      ) : null}
+      {!threadReady ? historyRecovery : null}
+    </ThreadStage>
   );
 });

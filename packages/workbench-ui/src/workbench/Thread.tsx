@@ -56,7 +56,6 @@ import {
 } from "../perf-instrumentation.ts";
 import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
-import { triggerHaptic } from "../shell/environment.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { UiContext, useOptionalUi, useUi } from "../state/ui-store.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
@@ -77,7 +76,7 @@ import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { writeClipboardText } from "./actions.tsx";
 import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
 import { CodemodeRow } from "./CodemodeRow.tsx";
-import { extractGoalCommand, formatGoalDuration } from "./GoalDock.tsx";
+import { formatGoalDuration } from "./GoalDock.tsx";
 import {
   extractExecuteInput,
   hasShellInput,
@@ -87,16 +86,9 @@ import {
 } from "./HoverPeeks.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
-import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
+
 import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
-import {
-  AnswerActions,
-  AssistantMessage,
-  CopyButton,
-  LiveActivity,
-  MessageBubble,
-  TurnFooter,
-} from "./MessageParts.tsx";
+import { AnswerActions, AssistantMessage, CopyButton, LiveActivity, TurnFooter, UserMessage } from "./MessageParts.tsx";
 import {
   approvalGuidanceKey,
   approvalReason,
@@ -131,7 +123,7 @@ import {
 import type { ThreadTasks } from "./model/native-tasks.ts";
 import { toolOutputPage } from "./model/tool-output.ts";
 import { PlanChecklist } from "./PlanDock.tsx";
-import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
+
 import { useItemDetailHydration } from "./use-item-detail-hydration.ts";
 
 const orchestrationCardsMod = lazyModule(() => import("./OrchestrationCards.tsx"));
@@ -722,10 +714,8 @@ function UserBubble({
   const api = useShell();
   const t = useT();
   const mediaPreview = useMediaPreview();
-  const sendKeyPref = useUi((s) => s.prefs.sendKey);
+
   const threadEntries = useContext(ThreadEntriesContext);
-  const rowRef = useRef<HTMLDivElement>(null);
-  const editEditorRef = useRef<ComposerEditorHandle>(null);
   const [expanded = false, setExpanded] = useMessageFold("resume");
   const [capsuleBodyMounted, setCapsuleBodyMounted] = useState(false);
   if (expanded && !capsuleBodyMounted) setCapsuleBodyMounted(true);
@@ -734,45 +724,8 @@ function UserBubble({
     const timer = setTimeout(() => setCapsuleBodyMounted(false), 240);
     return () => clearTimeout(timer);
   }, [capsuleBodyMounted, expanded]);
-  const [rawMode, setRawMode] = useState(false);
-  const [actsOpen, setActsOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [editText, setEditText] = useState(e.item.text);
-  const [submittingEdit, setSubmittingEdit] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentRef | null>(null);
-  const hasRichMd = useMemo(() => hasRichUserMarkdown(e.item.text), [e.item.text]);
-
-  useEffect(() => {
-    const el = rowRef.current;
-    if (!el || !hasRichMd) return;
-    const onToggleRaw = () => setRawMode((v) => !v);
-    el.addEventListener("ramulus:toggle-user-raw", onToggleRaw);
-    return () => el.removeEventListener("ramulus:toggle-user-raw", onToggleRaw);
-  }, [hasRichMd]);
-
-  const startEdit = useCallback(() => {
-    setEditText(e.item.text);
-    setEditing(true);
-    requestAnimationFrame(() => {
-      editEditorRef.current?.focus();
-    });
-  }, [e.item.text]);
-
-  const submitEdit = useCallback(async () => {
-    const trimmed = editText.trim();
-    if (!trimmed || submittingEdit || !actions.editAndResend) return;
-    setSubmittingEdit(true);
-    try {
-      await Promise.resolve(actions.editAndResend(e.item.turnId, trimmed));
-      setEditing(false);
-    } finally {
-      setSubmittingEdit(false);
-    }
-  }, [actions, e.item.turnId, editText, submittingEdit]);
-
   const attachments = e.item.attachments ?? [];
-  const goalCmd = extractGoalCommand(e.item.text, e.item.mentions, rawMode);
-  const strippedGoal = goalCmd && !goalCmd.isControl ? goalCmd : null;
   const imageSources = useMemo(
     () => attachmentImageSources(attachments, actions.quoteAttachment, actions.agent?.workspaceId),
     [actions.quoteAttachment, actions.agent?.workspaceId, attachments],
@@ -840,352 +793,256 @@ function UserBubble({
   }
 
   return (
-    <div
-      ref={rowRef}
-      className="m user"
-      data-turn-anchor={e.id}
-      data-msg-turn-id={e.optimistic ? undefined : e.item.turnId}
-      data-msg-entry-id={e.id}
-      data-msg-role="user"
-      data-user-raw={rawMode ? "true" : undefined}
-      data-find-entry={e.id}
-      data-find-hit={findState}
-      data-fresh={fresh && !e.optimistic && !e.reconciledKey ? "true" : undefined}
-      data-optimistic={e.optimistic ? "true" : undefined}
-      data-editing={editing ? "true" : undefined}
-      data-forking-turn={forkingTurn ? "true" : undefined}
-      data-acts={actsOpen ? "open" : undefined}
+    <UserMessage
+      entryId={e.id}
+      turnId={e.optimistic ? undefined : e.item.turnId}
+      findState={findState}
+      fresh={!!(fresh && !e.optimistic && !e.reconciledKey)}
+      optimistic={!!e.optimistic}
+      forking={forkingTurn}
+      text={e.item.text}
+      mentions={e.item.mentions}
+      forceExpanded={revealMatch}
+      workspaceId={actions.agent?.workspaceId}
+      workspacePath={actions.agent?.workspacePath}
+      workspaces={actions.workspaces}
+      knownFiles={actions.knownFiles}
+      onOpenFile={actions.openFile}
+      onOpenAgent={actions.openAgent}
+      onOpenWorkspace={actions.openWorkspace}
+      onLink={actions.onLink}
+      onCopy={actions.copy}
+      edit={
+        !e.optimistic && actions.editAndResend && e.item.text
+          ? {
+              label: t("chat.editResend"),
+              placeholder: t("chat.editResendPlaceholder"),
+              cancelLabel: t("common.cancel"),
+              submitLabel: t("chat.editResendSubmit"),
+              onSubmit: async (text) => {
+                await actions.editAndResend?.(e.item.turnId, text);
+                return true;
+              },
+            }
+          : undefined
+      }
+      branch={
+        showBranch && branch && branch.total >= 2 ? (
+          <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
+        ) : null
+      }
+      more={<MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />}
     >
-      {editing ? (
-        <div className="user-edit-box">
-          <ComposerEditor
-            ref={editEditorRef}
-            value={editText}
-            tokens={e.item.mentions}
-            placeholder={t("chat.editResendPlaceholder")}
-            ariaLabel={t("chat.editResend")}
-            disabled={submittingEdit}
-            autoFocus
-            onChange={(nextText) => setEditText(nextText)}
-            onKeyDown={(ev) => {
-              if (ev.key === "Escape" && !submittingEdit) {
-                ev.preventDefault();
-                setEditing(false);
-                return true;
-              }
-              if (ev.key === "Enter") {
-                const mod = ev.metaKey || ev.ctrlKey;
-                if (sendKeyPref === "mod-enter") {
-                  if (!mod) return false;
-                  ev.preventDefault();
-                  void submitEdit();
-                  return true;
-                }
-                if (ev.shiftKey) return false;
-                ev.preventDefault();
-                void submitEdit();
-                return true;
-              }
-              return false;
-            }}
-          />
-          <div className="user-edit-acts">
-            <button type="button" className="btn xs ghost" disabled={submittingEdit} onClick={() => setEditing(false)}>
-              {t("common.cancel")}
-            </button>
-            <button
-              type="button"
-              className="btn xs primary"
-              disabled={submittingEdit || !editText.trim()}
-              aria-busy={submittingEdit || undefined}
-              onClick={() => void submitEdit()}
-            >
-              {submittingEdit ? <span className="spin" /> : null}
-              <span>{t("chat.editResendSubmit")}</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <>
-          {e.item.text ? (
-            <MessageBubble
-              rich={hasRichMd && !rawMode}
-              onToggleActions={() => setActsOpen((v) => !v)}
-              text={e.item.text}
-              mentions={e.item.mentions}
-              rawMode={rawMode}
-              forceExpanded={revealMatch}
-              workspaceId={actions.agent?.workspaceId}
-              workspacePath={actions.agent?.workspacePath}
-              workspaces={actions.workspaces}
-              knownFiles={actions.knownFiles}
-              onOpenFile={actions.openFile}
-              onOpenAgent={actions.openAgent}
-              onOpenWorkspace={actions.openWorkspace}
-              onLink={actions.onLink}
-              onCopy={actions.copy}
-            />
+      {imageSources.length > 0 || materialChips.length > 0 ? (
+        <div className="message-materials">
+          {imageSources.length > 0 ? (
+            <div className="message-images">
+              <ImageGallery sources={imageSources} getGallery={getGallery} />
+            </div>
           ) : null}
-          {imageSources.length > 0 || materialChips.length > 0 ? (
-            <div className="message-materials">
-              {imageSources.length > 0 ? (
-                <div className="message-images">
-                  <ImageGallery sources={imageSources} getGallery={getGallery} />
-                </div>
-              ) : null}
-              {materialChips.length > 0 ? (
-                <div className="message-material-chips">
-                  {materialChips.map((att) => {
-                    const mediaKind = attachmentPreviewKind(att);
-                    const iconName = att.selector
-                      ? "pin"
-                      : att.kind === "snippet"
-                        ? "code"
-                        : mediaKind === "video"
-                          ? "film"
-                          : mediaKind === "audio"
-                            ? "volume"
-                            : mediaKind === "pdf"
-                              ? "file"
-                              : "clip";
-                    const downloadName = resolveDownloadFilename({
-                      fileName: att.name,
-                      sourcePath: att.sourcePath,
-                      mime: att.mime,
-                      fallbackBase: "attachment",
+          {materialChips.length > 0 ? (
+            <div className="message-material-chips">
+              {materialChips.map((att) => {
+                const mediaKind = attachmentPreviewKind(att);
+                const iconName = att.selector
+                  ? "pin"
+                  : att.kind === "snippet"
+                    ? "code"
+                    : mediaKind === "video"
+                      ? "film"
+                      : mediaKind === "audio"
+                        ? "volume"
+                        : mediaKind === "pdf"
+                          ? "file"
+                          : "clip";
+                const downloadName = resolveDownloadFilename({
+                  fileName: att.name,
+                  sourcePath: att.sourcePath,
+                  mime: att.mime,
+                  fallbackBase: "attachment",
+                });
+                const localPath =
+                  att.sourcePath && actions.agent?.workspaceId
+                    ? resolveLocalWorkspaceFilePath(api.host, actions.agent.workspaceId, att.sourcePath)
+                    : null;
+                const createAttTicket = api.host.client.createAttachmentStreamTicket;
+                const loadStreamUrl =
+                  typeof createAttTicket === "function"
+                    ? () =>
+                        createAttTicket(att.id, { download: true })
+                          .then((ticket) => ticket?.url ?? null)
+                          .catch(() => null)
+                    : undefined;
+                const readAtt = api.host.client.readAttachment;
+                const loadBlob = typeof readAtt === "function" ? () => readAtt(att.id, { variant: "full" }) : undefined;
+                const canReadAtt = Boolean(loadStreamUrl || loadBlob || localPath);
+                const source = {
+                  filename: downloadName,
+                  mimeType: att.mime,
+                  localPath: loadBlob || loadStreamUrl ? null : localPath,
+                  loadStreamUrl,
+                  loadBlob,
+                  platform: api.platform,
+                  overlays: api.overlays,
+                  t,
+                };
+                const isTextAtt = isTextLikeAttachment(att.mime, downloadName);
+                const openMediaAttachment = () => {
+                  const req = mediaPreview
+                    ? buildAttachmentMediaPreviewRequest(att, api.host.client, {
+                        platform: api.platform,
+                        revealPath: localPath,
+                        onOpenFile: actions.openFile,
+                        onDownloadError: (err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }),
+                      })
+                    : null;
+                  if (mediaPreview && req) mediaPreview.open(req);
+                  else setPreviewAttachment(att);
+                };
+                const buildAttachmentMenu = (): MenuItem[] => {
+                  const items: MenuItem[] = [];
+                  if (att.selector && actions.focusPin) {
+                    items.push({
+                      label: t("media.lightbox.locate"),
+                      icon: "pin",
+                      run: () => actions.focusPin?.(att),
                     });
-                    const localPath =
-                      att.sourcePath && actions.agent?.workspaceId
-                        ? resolveLocalWorkspaceFilePath(api.host, actions.agent.workspaceId, att.sourcePath)
-                        : null;
-                    const createAttTicket = api.host.client.createAttachmentStreamTicket;
-                    const loadStreamUrl =
-                      typeof createAttTicket === "function"
-                        ? () =>
-                            createAttTicket(att.id, { download: true })
-                              .then((ticket) => ticket?.url ?? null)
-                              .catch(() => null)
-                        : undefined;
-                    const readAtt = api.host.client.readAttachment;
-                    const loadBlob =
-                      typeof readAtt === "function" ? () => readAtt(att.id, { variant: "full" }) : undefined;
-                    const canReadAtt = Boolean(loadStreamUrl || loadBlob || localPath);
-                    const source = {
-                      filename: downloadName,
-                      mimeType: att.mime,
-                      localPath: loadBlob || loadStreamUrl ? null : localPath,
-                      loadStreamUrl,
-                      loadBlob,
-                      platform: api.platform,
-                      overlays: api.overlays,
-                      t,
-                    };
-                    const isTextAtt = isTextLikeAttachment(att.mime, downloadName);
-                    const openMediaAttachment = () => {
-                      const req = mediaPreview
-                        ? buildAttachmentMediaPreviewRequest(att, api.host.client, {
+                  }
+                  if (mediaKind) {
+                    items.push({
+                      label: t("media.previewAttachment"),
+                      icon: "read",
+                      run: openMediaAttachment,
+                    });
+                  }
+                  if (att.sourcePath) {
+                    const sourcePath = att.sourcePath;
+                    items.push({
+                      label: t("file.view"),
+                      icon: "file",
+                      run: () => actions.openFile(sourcePath, att.lineStart ?? undefined),
+                    });
+                  }
+                  if (items.length > 0 && canReadAtt) {
+                    items.push({ sep: true });
+                  }
+                  if (canReadAtt) {
+                    if (canCopyFileNatively(api.platform)) {
+                      items.push({
+                        label: t("media.copyFile"),
+                        icon: "copy",
+                        run: () => void copyMediaFile(source),
+                      });
+                    }
+                    if (isTextAtt && loadBlob) {
+                      items.push({
+                        label: t("media.copyFileText"),
+                        icon: "copy",
+                        run: () =>
+                          void copyMediaFileText({
+                            loadBlob,
                             platform: api.platform,
-                            revealPath: localPath,
-                            onOpenFile: actions.openFile,
-                            onDownloadError: (err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }),
-                          })
-                        : null;
-                      if (mediaPreview && req) mediaPreview.open(req);
-                      else setPreviewAttachment(att);
-                    };
-                    const buildAttachmentMenu = (): MenuItem[] => {
-                      const items: MenuItem[] = [];
-                      if (att.selector && actions.focusPin) {
-                        items.push({
-                          label: t("media.lightbox.locate"),
-                          icon: "pin",
-                          run: () => actions.focusPin?.(att),
-                        });
+                            overlays: api.overlays,
+                            t,
+                          }),
+                      });
+                    }
+                    items.push({
+                      label: t("media.downloadAttachment"),
+                      icon: "download",
+                      run: () => void saveMediaFile(source),
+                    });
+                    if (canSaveAsNatively(api.platform)) {
+                      items.push({
+                        label: t("media.saveAs"),
+                        icon: "download",
+                        run: () => void saveMediaFile({ ...source, mode: "save-as" }),
+                      });
+                    }
+                  }
+                  if (localPath && api.platform.revealPath) {
+                    items.push({
+                      label: t("ws.reveal"),
+                      icon: "folder",
+                      run: () => api.platform.revealPath?.(localPath),
+                    });
+                  }
+                  if (actions.quoteAttachment) {
+                    const quoteAttachment = actions.quoteAttachment;
+                    if (items.length > 0) items.push({ sep: true });
+                    items.push({
+                      label: t("media.lightbox.quote"),
+                      icon: "reply",
+                      run: () => quoteAttachment(att),
+                    });
+                  }
+                  return items;
+                };
+                return (
+                  <span className="message-attachment" key={att.id}>
+                    <button
+                      type="button"
+                      className={`inline-material ${att.selector ? "is-pin" : mediaKind ? `is-media is-${mediaKind}` : "is-file"}`}
+                      title={
+                        att.selector
+                          ? `${att.name} (${att.selector})`
+                          : mediaKind
+                            ? `${t("media.previewAttachment")}: ${att.name}`
+                            : (att.sourcePath ?? `${att.name}${att.size ? ` · ${formatImageBytes(att.size)}` : ""}`)
                       }
-                      if (mediaKind) {
-                        items.push({
-                          label: t("media.previewAttachment"),
-                          icon: "read",
-                          run: openMediaAttachment,
-                        });
-                      }
-                      if (att.sourcePath) {
-                        const sourcePath = att.sourcePath;
-                        items.push({
-                          label: t("file.view"),
-                          icon: "file",
-                          run: () => actions.openFile(sourcePath, att.lineStart ?? undefined),
-                        });
-                      }
-                      if (items.length > 0 && canReadAtt) {
-                        items.push({ sep: true });
-                      }
-                      if (canReadAtt) {
-                        if (canCopyFileNatively(api.platform)) {
-                          items.push({
-                            label: t("media.copyFile"),
-                            icon: "copy",
-                            run: () => void copyMediaFile(source),
-                          });
-                        }
-                        if (isTextAtt && loadBlob) {
-                          items.push({
-                            label: t("media.copyFileText"),
-                            icon: "copy",
-                            run: () =>
-                              void copyMediaFileText({
-                                loadBlob,
-                                platform: api.platform,
-                                overlays: api.overlays,
-                                t,
-                              }),
-                          });
-                        }
-                        items.push({
-                          label: t("media.downloadAttachment"),
-                          icon: "download",
-                          run: () => void saveMediaFile(source),
-                        });
-                        if (canSaveAsNatively(api.platform)) {
-                          items.push({
-                            label: t("media.saveAs"),
-                            icon: "download",
-                            run: () => void saveMediaFile({ ...source, mode: "save-as" }),
-                          });
-                        }
-                      }
-                      if (localPath && api.platform.revealPath) {
-                        items.push({
-                          label: t("ws.reveal"),
-                          icon: "folder",
-                          run: () => api.platform.revealPath?.(localPath),
-                        });
-                      }
-                      if (actions.quoteAttachment) {
-                        const quoteAttachment = actions.quoteAttachment;
-                        if (items.length > 0) items.push({ sep: true });
-                        items.push({
-                          label: t("media.lightbox.quote"),
-                          icon: "reply",
-                          run: () => quoteAttachment(att),
-                        });
-                      }
-                      return items;
-                    };
-                    return (
-                      <span className="message-attachment" key={att.id}>
-                        <button
-                          type="button"
-                          className={`inline-material ${att.selector ? "is-pin" : mediaKind ? `is-media is-${mediaKind}` : "is-file"}`}
-                          title={
-                            att.selector
-                              ? `${att.name} (${att.selector})`
-                              : mediaKind
-                                ? `${t("media.previewAttachment")}: ${att.name}`
-                                : (att.sourcePath ?? `${att.name}${att.size ? ` · ${formatImageBytes(att.size)}` : ""}`)
+                      onClick={(ev) => {
+                        if (att.selector && actions.focusPin) actions.focusPin(att);
+                        else if (mediaKind) {
+                          openMediaAttachment();
+                        } else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
+                        else {
+                          const items = buildAttachmentMenu();
+                          if (items.length > 0) {
+                            api.overlays.menu(ev.currentTarget, items, { align: "start" });
                           }
-                          onClick={(ev) => {
-                            if (att.selector && actions.focusPin) actions.focusPin(att);
-                            else if (mediaKind) {
-                              openMediaAttachment();
-                            } else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
-                            else {
-                              const items = buildAttachmentMenu();
-                              if (items.length > 0) {
-                                api.overlays.menu(ev.currentTarget, items, { align: "start" });
-                              }
-                            }
-                          }}
-                          onContextMenu={(ev) => {
-                            const items = buildAttachmentMenu();
-                            if (items.length === 0) return;
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            api.overlays.menu(ev.currentTarget, items, { point: { x: ev.clientX, y: ev.clientY } });
-                          }}
-                        >
-                          <Icon name={iconName} />
-                          <span className="ell">
-                            {att.name}
-                            {att.lineStart != null
-                              ? att.lineEnd != null && att.lineEnd !== att.lineStart
-                                ? `:${att.lineStart}-${att.lineEnd}`
-                                : `:${att.lineStart}`
-                              : att.lineCount
-                                ? ` · ${att.lineCount}L`
-                                : mediaKind || (!att.sourcePath && att.size > 0)
-                                  ? ` · ${formatImageBytes(att.size)}`
-                                  : ""}
-                          </span>
-                        </button>
-                        {canReadAtt && !att.selector && att.kind !== "snippet" ? (
-                          <FileActions source={source} revealPath={localPath} />
-                        ) : null}
+                        }
+                      }}
+                      onContextMenu={(ev) => {
+                        const items = buildAttachmentMenu();
+                        if (items.length === 0) return;
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        api.overlays.menu(ev.currentTarget, items, { point: { x: ev.clientX, y: ev.clientY } });
+                      }}
+                    >
+                      <Icon name={iconName} />
+                      <span className="ell">
+                        {att.name}
+                        {att.lineStart != null
+                          ? att.lineEnd != null && att.lineEnd !== att.lineStart
+                            ? `:${att.lineStart}-${att.lineEnd}`
+                            : `:${att.lineStart}`
+                          : att.lineCount
+                            ? ` · ${att.lineCount}L`
+                            : mediaKind || (!att.sourcePath && att.size > 0)
+                              ? ` · ${formatImageBytes(att.size)}`
+                              : ""}
                       </span>
-                    );
-                  })}
-                </div>
-              ) : null}
+                    </button>
+                    {canReadAtt && !att.selector && att.kind !== "snippet" ? (
+                      <FileActions source={source} revealPath={localPath} />
+                    ) : null}
+                  </span>
+                );
+              })}
             </div>
           ) : null}
-          {previewAttachment ? (
-            <AttachmentPreviewModal
-              attachment={previewAttachment}
-              workspaceId={actions.agent?.workspaceId}
-              onClose={() => setPreviewAttachment(null)}
-              onOpenFile={actions.openFile}
-            />
-          ) : null}
-          {strippedGoal ? (
-            <div className="user-goal-caption">
-              <Icon name="goal" cls="xs" />
-              <span>
-                {strippedGoal.name === "goal" ? t("goal.sentAs") : t("goal.sentAsCommand", { cmd: strippedGoal.token })}
-              </span>
-            </div>
-          ) : null}
-          <div className="user-foot">
-            {showBranch && branch && branch.total >= 2 ? (
-              <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
-            ) : null}
-            <fieldset className="msg-acts" aria-label={t("msg.actions")}>
-              {hasRichMd ? (
-                <button
-                  type="button"
-                  className={`ibtn${rawMode ? " on" : ""}`}
-                  aria-pressed={rawMode}
-                  data-tip={t(rawMode ? "msg.viewRendered" : "msg.viewRaw")}
-                  aria-label={t(rawMode ? "msg.viewRendered" : "msg.viewRaw")}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    triggerHaptic(api.platform, api.ui, "selection");
-                    setRawMode((v) => !v);
-                  }}
-                >
-                  <Icon name={rawMode ? "read" : "code"} />
-                </button>
-              ) : null}
-              {!e.optimistic && actions.editAndResend && e.item.text ? (
-                <button
-                  type="button"
-                  className="ibtn"
-                  data-tip={t("chat.editResend")}
-                  aria-label={t("chat.editResend")}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    startEdit();
-                  }}
-                >
-                  <Icon name="edit" />
-                </button>
-              ) : null}
-              <CopyButton text={e.item.text} label={t("msg.copyText")} onCopy={actions.copy} />
-              <MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />
-            </fieldset>
-          </div>
-        </>
-      )}
-    </div>
+        </div>
+      ) : null}
+      {previewAttachment ? (
+        <AttachmentPreviewModal
+          attachment={previewAttachment}
+          workspaceId={actions.agent?.workspaceId}
+          onClose={() => setPreviewAttachment(null)}
+          onOpenFile={actions.openFile}
+        />
+      ) : null}
+    </UserMessage>
   );
 }
 
