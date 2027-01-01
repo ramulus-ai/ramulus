@@ -14,6 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,7 +68,7 @@ async function startMultiAccountFixture(
   } = {},
 ) {
   const home = opts.home ?? mkdtempSync(join(tmpdir(), "ramulus-multi-acct-"));
-  if (!opts.home) cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  if (!opts.home) cleanup.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }));
   const env: NodeJS.ProcessEnv = {
     PATH: "",
     HOME: home,
@@ -291,8 +292,8 @@ describe("Local account discovery and credential import", () => {
     expect(host.repo.accountPools()).toEqual([]);
   });
 
-  it("cancels a pending background pass and never requests Keychain presence or secret access", async () => {
-    const { host, home, adapters, env } = await startMultiAccountFixture();
+  it("sends with the default login while discovery hangs and cancels without Keychain access", async () => {
+    const { host, home, client, adapters, env } = await startMultiAccountFixture();
     const keychain = vi.fn(async () => true);
     const discovery = new ProfileDiscoveryService({
       repo: host.repo,
@@ -316,10 +317,30 @@ describe("Local account discovery and credential import", () => {
     }
     const stop = new AbortController();
     const probe = vi.spyOn(adapters[0]!.auth!, "probeProfile").mockImplementation(() => new Promise(() => {}));
-    const pass = service.addLocalAccounts(stop.signal);
-    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
-    stop.abort();
-    await pass;
+    const pass = service.addLocalAccounts(stop.signal, 60_000);
+    try {
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+      const created = await client.command("agent.create", {
+        workspaceId: host.repo.workspaces()[0]!.id,
+        executor: "codex",
+        model: null,
+        effort: null,
+        permissionMode: "ask",
+        parentId: null,
+        text: "Continue",
+        mentions: [],
+      });
+      expect(created.status).toBe("accepted");
+      const session = await adapters[0]!.waitForSend(1);
+      expect(session.options.env?.CODEX_HOME).toBeUndefined();
+      expect(session.sent).toHaveLength(1);
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await expect.poll(() => host.repo.agent(created.result!.agentId!)?.state).toBe("idle");
+      expect(probe.mock.calls[0]?.[2]?.aborted).toBe(false);
+    } finally {
+      stop.abort();
+      await pass;
+    }
     expect(host.profiles.list()).toHaveLength(1);
     expect(probe.mock.calls[0]?.[2]?.aborted).toBe(true);
     expect(keychain).not.toHaveBeenCalled();
@@ -382,8 +403,8 @@ describe("Local account discovery and credential import", () => {
   it("discovers allowlisted Codex, Claude, CodexBar, cswap, and agy accounts without leaking secrets or escaping $HOME", async () => {
     const home = mkdtempSync(join(tmpdir(), "ramulus-discover-"));
     const outside = mkdtempSync(join(tmpdir(), "ramulus-outside-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-    cleanup.push(() => rmSync(outside, { recursive: true, force: true }));
+    cleanup.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }));
+    cleanup.push(() => rm(outside, { recursive: true, force: true, maxRetries: 5 }));
 
     const secretCodexRt = "rt_super_secret_codex_refresh_token_123456";
     const secretClaudeRt = "claude_super_secret_refresh_token_abcdef";
@@ -1453,7 +1474,7 @@ describe("Local account discovery and credential import", () => {
 
   function interruptClaudeImport(at: "prepared" | "published" | "retired") {
     const dir = mkdtempSync(join(tmpdir(), "ramulus-import-cut-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
     const previous = '{"theme":"dark","mcpServers":{"test":{}},"unknown":42}\n';
     const program = `
       import { chmodSync, writeFileSync } from "node:fs";

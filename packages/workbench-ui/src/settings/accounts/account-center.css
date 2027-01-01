@@ -344,8 +344,13 @@
     background: transparent;
     box-shadow: none;
   }
-  .account-center .acct-row-actions .acct-start-chat:is(:hover, :focus-visible, :active) {
+  .account-center .acct-row-actions .acct-start-chat:is(:focus-visible, :active) {
     background: var(--hover);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .account-center .acct-row-actions .acct-start-chat:hover {
+      background: var(--hover);
+    }
   }
   .acct-reading:has(> .acct-quota-toggle) {
     grid-template-columns: minmax(0, 1fr) 44px;

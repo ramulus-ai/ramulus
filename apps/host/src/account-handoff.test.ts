@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -70,7 +71,7 @@ async function fixture(status: "ready" | "needs-login" | "not-installed" = "read
   );
   cleanup.push(async () => {
     await host.close();
-    rmSync(home, { force: true, recursive: true });
+    await rm(home, { force: true, recursive: true, maxRetries: 5 });
   });
   await host.executors.refresh();
   const repo = host.repo;

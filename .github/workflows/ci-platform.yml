@@ -58,7 +58,7 @@ jobs:
           pnpm --filter @ramulus/agents test src/internal/probe.test.ts -t 'bounded native discovery' --maxWorkers=1
           pnpm --filter @ramulus/host test src/application/agents/executors.test.ts -t 'Windows cold discovery' --maxWorkers=1
           pnpm --filter @ramulus/agents test src/codex.test.ts src/claude.test.ts -t 'diagnoses an invalid explicit CODEX_HOME|keeps unverified login separate' --maxWorkers=1
-          pnpm --filter @ramulus/agents test src/auth-methods.test.ts -t 'exposes complete auth|Windows logged-out exit|ignores Windows login output|supports Codex protocol|supports OpenCode multi-account|supports Grok Build native' --maxWorkers=1
+          pnpm --filter @ramulus/agents test src/auth-methods.test.ts -t 'exposes complete auth|Windows logged-out exit|ignores Windows login output|supports Codex protocol|supports OpenCode multi-account|supports Grok Build native|detects OMP models' --maxWorkers=1
       - name: Check Windows MCP launchers, MinGit and terminal paths
         run: |
           pnpm --filter @ramulus/mcp-client test src/index.test.ts --maxWorkers=1

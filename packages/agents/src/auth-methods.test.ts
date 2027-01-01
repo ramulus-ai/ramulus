@@ -863,7 +863,7 @@ console.log("managed:kimi-code  type=kimi  models=0  source=oauth");
     mkdirSync(join(home, ".claude"), { recursive: true });
     writeFileSync(
       join(home, ".claude", "settings.json"),
-      JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", ANTHROPIC_AUTH_TOKEN: "mp_tok" } }),
+      `\uFEFF${JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", ANTHROPIC_AUTH_TOKEN: "mp_tok" } })}`,
     );
     mkdirSync(join(home, ".codex"), { recursive: true });
     writeFileSync(join(home, ".codex", "config.toml"), 'openai_base_url = "http://127.0.0.1:3425/backend-api/codex"\n');

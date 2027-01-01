@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -62,7 +63,7 @@ async function startPoolFixture(
   const executor = opts.executor ?? "codex";
   const home = opts.home ?? mkdtempSync(join(tmpdir(), "ramulus-pools-"));
   if (!opts.home) {
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    cleanup.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }));
   }
   const adapter = opts.adapter ?? createControlledAdapter(executor);
   const host = createHost(
@@ -3906,7 +3907,7 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
   });
   it("preserves references, consent and cooldowns in mixed pools across Host restart", async () => {
     const sharedHome = mkdtempSync(join(tmpdir(), "ramulus-pools-persist-"));
-    cleanup.push(() => rmSync(sharedHome, { recursive: true, force: true }));
+    cleanup.push(() => rm(sharedHome, { recursive: true, force: true, maxRetries: 5 }));
 
     const h1 = await startPoolFixture({ executor: "codex", home: sharedHome });
     const profA = await h1.client.profiles.create({
@@ -5038,7 +5039,7 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
     const { host } = await startPoolFixture();
     const adapter = createControlledAdapter("codex");
     const dir = mkdtempSync(join(tmpdir(), "pool-install-"));
-    cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
+    cleanup.push(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
     const binary = join(dir, "test-executor");
     writeFileSync(binary, "fixture", { mode: 0o700 });
     const probe = adapter.probe.bind(adapter);

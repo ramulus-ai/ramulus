@@ -41,7 +41,7 @@ describe("account launch on the Host OS", () => {
   const home = mkdtempSync(join(tmpdir(), "ramulus 登录 "));
   const env = { HOME: home, USERPROFILE: home, PATH: "", RAMULUS_VAULT_FILE_ONLY: "1" };
   const db = openDb(join(home, "host.db"));
-  const repo = new Repo(db, () => null);
+  const repo = new Repo(db, () => ({ unavailable: null, git: null, branch: null, primary: true, worktree: false }));
   const adapters = createAgentAdapters({ env });
   const vault = new SecretVault(home, "local", repo, env);
   const profiles = new ProfileService(home, repo, new Executors(adapters, repo), env, vault);

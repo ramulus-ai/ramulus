@@ -80,7 +80,8 @@ function resolveEnvVarRef(raw: string, env: NodeJS.ProcessEnv): boolean {
 
 async function readTextSafe(path: string): Promise<string | null> {
   try {
-    return await readFile(path, "utf8");
+    // Windows editors may prefix JSON or TOML with a UTF-8 byte order mark.
+    return (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
   } catch {
     return null;
   }
@@ -284,7 +285,7 @@ export function stripYamlInlineApiKeys(raw: string): string {
 /** Strips inline `apiKey` / `headers` credentials when cloning Pi `models.json` into an isolated profile. */
 export function stripJsonProviderSecrets(raw: string): string {
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const parsed = JSON.parse(raw.trimStart()) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return raw;
     const providers = parsed.providers;
     if (providers && typeof providers === "object" && !Array.isArray(providers)) {

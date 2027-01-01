@@ -170,6 +170,7 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
   }
   if (profile.executor === "claude") {
     env.CLAUDE_CODE_OAUTH_TOKEN ??= "";
+    env.ANTHROPIC_CUSTOM_HEADERS ??= "";
     for (const flag of manifest?.nativeEnv.cloudAuthEnvVars ?? []) env[flag.envVar] ??= "";
   }
   if (profile.executor === "gemini") {
