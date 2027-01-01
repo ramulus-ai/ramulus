@@ -32,12 +32,12 @@ import type {
   ProfileImportResult,
   ProfileProbeResult,
 } from "@ramulus/core";
-import { AgentProfile } from "@ramulus/core";
+import { AgentProfile, automaticProfileImport, canAutoAddAccount } from "@ramulus/core";
 import { hostText } from "../i18n.ts";
 import type { SecretVault } from "../security/vault.ts";
 import type { Repo } from "../storage/repo.ts";
 import { newId } from "../util/ids.ts";
-import type { ProfileDiscoveryService } from "./profile-discovery.ts";
+import type { InternalDiscoveredCandidate, ProfileDiscoveryService } from "./profile-discovery.ts";
 import { PROFILE_OAUTH_VAULT_NAMESPACE, ProfileError, type ProfileService } from "./profiles.ts";
 
 const CLAUDE_SETUP_TOKEN_RE = /^sk-ant-oat[0-9A-Za-z_-]{16,}$/;
@@ -175,7 +175,7 @@ export function extractCodexAuthMetadata(rawJson: string): {
 } | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(rawJson.trimStart());
   } catch {
     return null;
   }
@@ -609,10 +609,7 @@ export function parseAgyImportPayload(
   );
 }
 
-export async function extractClaudeDirMetadata(
-  dirReal: string,
-  homeReal: string,
-): Promise<{
+export async function extractClaudeDirMetadata(dirReal: string): Promise<{
   email: string | null;
   displayName: string | null;
   orgOrWorkspace: string | null;
@@ -625,10 +622,10 @@ export async function extractClaudeDirMetadata(
     try {
       const target = join(dirReal, name);
       const real = await realpath(target);
-      const rel = relative(homeReal, real);
+      const rel = relative(dirReal, real);
       if (rel.startsWith("..") || isAbsolute(rel)) return null;
       const st = await stat(real);
-      if (!st.isFile() || st.size === 0 || st.size > MAX_LOCAL_CRED_BYTES) return null;
+      if (!st.isFile() || st.nlink > 1 || st.size === 0 || st.size > MAX_LOCAL_CRED_BYTES) return null;
       return await readFile(real, "utf8");
     } catch {
       return null;
@@ -658,7 +655,7 @@ export async function extractClaudeDirMetadata(
     } else {
       // Directory might hold an expired or access-only credentials file; still inspect metadata.
       try {
-        const obj = asObj(JSON.parse(credRaw));
+        const obj = asObj(JSON.parse(credRaw.trimStart()));
         const oauth = asObj(obj?.claudeAiOauth) ?? obj;
         expiresAt = normalizeEpochMs(oauth?.expiresAt ?? oauth?.expires_at);
         hasRefreshToken = Boolean(asStr(oauth?.refreshToken) ?? asStr(oauth?.refresh_token));
@@ -671,7 +668,7 @@ export async function extractClaudeDirMetadata(
 
   if (metaRaw) {
     try {
-      const parsed = asObj(JSON.parse(metaRaw));
+      const parsed = asObj(JSON.parse(metaRaw.trimStart()));
       const acct = asObj(parsed?.oauthAccount);
       if (acct) {
         email = email ?? asStr(acct.emailAddress) ?? asStr(acct.email);
@@ -834,7 +831,7 @@ function profileFile(profile: AgentProfile, name: string) {
 
 function parseObject(raw: string) {
   try {
-    const value = asObj(JSON.parse(raw));
+    const value = asObj(JSON.parse(raw.trimStart()));
     if (value) return value;
   } catch {
     /* Do not relay credential contents in parse errors. */
@@ -1085,6 +1082,7 @@ export class ProfileImportService {
   readonly #profiles: ProfileService;
   readonly #vault: SecretVault;
   readonly #discovery: ProfileDiscoveryService;
+  #resumeAtSource: string | undefined;
   readonly #getBaseEnv: () => NodeJS.ProcessEnv;
   readonly #readAgyKeychainSecret: (env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<string | null>;
 
@@ -1329,8 +1327,7 @@ export class ProfileImportService {
     const profiles = this.#repo.agentProfiles(executor);
     if (opts.canonicalDir) {
       const target = resolve(opts.canonicalDir);
-      const byDir = profiles.find((p) => resolve(p.directory) === target);
-      if (byDir) return byDir;
+      return profiles.find((p) => resolve(p.directory) === target) ?? null;
     }
     const emailLower = opts.email?.trim().toLowerCase();
     if (emailLower) {
@@ -1496,6 +1493,49 @@ export class ProfileImportService {
     });
   }
 
+  /** Serial, bounded admission keeps native probes out of the interactive startup path. */
+  async addLocalAccounts(signal: AbortSignal, timeoutMs = 8_000): Promise<number> {
+    const { found } = await this.#discovery.scan(signal);
+    // Prefer new sign-ins, but resume a time-limited pass at the first unchecked
+    // source. Otherwise the same slow probes can consume every maintenance window.
+    const queue = found.filter(({ candidate }) => !candidate.alreadyManagedProfileId);
+    const pending = new Set<string>();
+    for (const entry of found) {
+      const { alreadyManagedProfileId: id, executor, hasRefreshToken } = entry.candidate;
+      if (!id || !hasRefreshToken || pending.has(id) || !this.#profiles.canVerifyImport(executor)) continue;
+      if (this.#repo.needsInitialProfileCheck(id, entry.candidate.id)) {
+        pending.add(id);
+        queue.push(entry);
+      }
+    }
+    const resume = queue.findIndex(({ candidate }) => candidate.id === this.#resumeAtSource);
+    if (resume > 0) queue.push(...queue.splice(0, resume));
+    this.#resumeAtSource = undefined;
+    let added = 0;
+    for (const entry of queue) {
+      if (signal.aborted) {
+        this.#resumeAtSource = entry.candidate.id;
+        break;
+      }
+      const { alreadyManagedProfileId: id, executor } = entry.candidate;
+      try {
+        if (id) {
+          if (this.#repo.needsInitialProfileCheck(id, entry.candidate.id))
+            await this.#profiles.probe(id, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
+          continue;
+        }
+        const input = automaticProfileImport(entry.candidate);
+        if (!input || !this.#profiles.canVerifyImport(executor)) continue;
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+        await this.#importDiscovered(input, deadline, entry);
+        added++;
+      } catch {
+        // A missing file, duplicate, revoked login or unavailable CLI is local to this source.
+      }
+    }
+    return added;
+  }
+
   async import(input: ProfileImportRequest, signal?: AbortSignal): Promise<ProfileImportResult> {
     if (input.kind === "discovered") {
       return this.#importDiscovered(input, signal);
@@ -1506,8 +1546,9 @@ export class ProfileImportService {
   async #importDiscovered(
     input: Extract<ProfileImportRequest, { kind: "discovered" }>,
     signal?: AbortSignal,
+    scanned?: InternalDiscoveredCandidate,
   ): Promise<ProfileImportResult> {
-    const resolved = await this.#discovery.resolveCandidate(input.candidateId, signal);
+    const resolved = scanned ?? (await this.#discovery.resolveCandidate(input.candidateId, signal));
     if (!resolved) {
       throw new ProfileError(404, "candidate_not_found", "Discovered account candidate not found; scan again");
     }
@@ -1516,6 +1557,20 @@ export class ProfileImportService {
     if (restriction) throw restriction;
     const mode = input.mode ?? candidate.recommendedMode;
     const warnings = new Set<AccountImportWarning>(candidate.warnings);
+    if (input.automatic) {
+      if (
+        !canAutoAddAccount(candidate) ||
+        input.targetProfileId ||
+        input.forceOverwrite ||
+        input.allowKeychainRead ||
+        input.skipProbe ||
+        mode !== candidate.recommendedMode
+      ) {
+        throw new ProfileError(409, "profile_changed", "This login cannot be added automatically");
+      }
+      signal?.throwIfAborted();
+      this.#discovery.assertNewSource(resolved);
+    }
 
     // Case 1: Mount standalone local directory as external (zero-copy, shares RT rotation, delete never touches disk).
     if (candidate.sourceKind === "external_dir" && mode === "external") {
@@ -1558,15 +1613,25 @@ export class ProfileImportService {
           name: (input.name ?? candidate.suggestedName).slice(0, 80),
           directory: absPath,
         },
-        { emit: false, pending: true },
+        { stage: true, pending: true },
       );
+      if (input.automatic) {
+        signal?.throwIfAborted();
+        if (created.directory !== absPath) throw conflict();
+        this.#discovery.assertNewSource(resolved);
+      }
       const enriched: AgentProfile = {
         ...created,
         origin: "discovered",
         sourceHint: candidate.pathHint,
         updatedAt: Date.now(),
       };
-      this.#repo.write(() => this.#repo.saveAgentProfile(enriched, { emit: false }));
+      this.#repo.write(() =>
+        this.#repo.saveAgentProfile(enriched, {
+          emit: false,
+          initialCheckSource: input.automatic ? candidate.id : undefined,
+        }),
+      );
 
       if (input.skipProbe) {
         warnings.add("verify_deferred");
@@ -1648,6 +1713,7 @@ export class ProfileImportService {
       sourceHint: candidate.pathHint,
       targetProfileId: input.targetProfileId ?? null,
       source: input.candidateId,
+      automaticSource: input.automatic ? resolved : undefined,
       overwriteVersion: input.overwriteVersion,
       forceOverwrite: input.forceOverwrite,
       cloneBaseConfig: input.cloneBaseConfig,
@@ -1705,6 +1771,7 @@ export class ProfileImportService {
       sourceHint: string;
       targetProfileId: string | null;
       source: string;
+      automaticSource?: InternalDiscoveredCandidate | undefined;
       overwriteVersion?: string | undefined;
       forceOverwrite: boolean;
       cloneBaseConfig: boolean;
@@ -1752,7 +1819,7 @@ export class ProfileImportService {
           name: opts.name.slice(0, 80),
           cloneBaseConfig: opts.cloneBaseConfig,
         },
-        { stage: true },
+        { stage: true, signal: opts.signal },
       ));
     const lease = this.#profiles.acquireLogin(profile.executor, profile);
     const id = newId("import");
@@ -1786,6 +1853,10 @@ export class ProfileImportService {
       opts.signal?.throwIfAborted();
       const verifyTarget = () => {
         lease.check();
+        if (opts.automaticSource) {
+          opts.signal?.throwIfAborted();
+          this.#discovery.assertNewSource(opts.automaticSource);
+        }
         if (!targetExisting) return;
         const current = this.#profiles.get(profile.id);
         if (
@@ -1812,7 +1883,8 @@ export class ProfileImportService {
       verifyTarget();
       this.#repo.write(() => this.#repo.saveAgentProfile(prepared));
       publishFiles(dir, prepared, journal.files);
-      const publish = () => this.#repo.saveAgentProfile(published);
+      const publish = () =>
+        this.#repo.saveAgentProfile(published, { initialCheckSource: opts.automaticSource?.candidate.id });
       if (profile.vaultSecretBacked || parsed.vaultSecret) {
         this.#vault.publishWithSecrets(() => {
           if (profile.vaultSecretBacked) {
@@ -1898,7 +1970,7 @@ export class ProfileImportService {
     try {
       const res = await this.#profiles.probe(profileId, signal, { emit: false });
       if (res.state === "unauthenticated") {
-        await this.#profiles.remove(profileId, { emit: false }).catch(() => {});
+        await this.#profiles.remove(profileId, { emit: false, rollback: true }).catch(() => {});
         throw new ProfileError(
           422,
           "credential_invalid",

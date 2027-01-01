@@ -45,8 +45,17 @@ export interface CompactConversationWorkerRequest extends CompactConversationWor
 // Transfer the encoded bytes so the Host does not have to clone and encode a large string.
 export type CompactConversationWorkerResult = { stale: true } | { stale: false; body: Uint8Array<ArrayBuffer> };
 
+export interface CompactReaderClose {
+  close: true;
+  dbPath: string;
+  id: number;
+}
+
+type ReaderDb = Pick<HostInstance["repo"]["db"], "name">;
+const readerState = new WeakMap<ReaderDb, "active" | "closed">();
+
 interface PendingRead {
-  resolve: (result: CompactConversationWorkerResult) => void;
+  resolve: (result: CompactConversationWorkerResult | null) => void;
   reject: (error: unknown) => void;
 }
 
@@ -68,12 +77,12 @@ function ensureCompactWorker(): Worker {
     for (const read of pending.values()) read.reject(error);
     pending.clear();
   };
-  worker.on("message", (message: { id: number; result?: CompactConversationWorkerResult; error?: string }) => {
+  worker.on("message", (message: { id: number; result?: CompactConversationWorkerResult | null; error?: string }) => {
     const read = pending.get(message.id);
     if (!read) return;
     pending.delete(message.id);
     if (pending.size === 0) worker.unref();
-    if (message.result) read.resolve(message.result);
+    if (message.result !== undefined) read.resolve(message.result);
     else read.reject(new Error(message.error ?? "Conversation compact worker failed"));
   });
   worker.on("error", fail);
@@ -84,14 +93,13 @@ function ensureCompactWorker(): Worker {
   return worker;
 }
 
-function requestRead(request: Omit<CompactConversationWorkerRequest, "id">) {
-  const worker = ensureCompactWorker();
+function post(worker: Worker, request: Omit<CompactConversationWorkerRequest, "id"> | Omit<CompactReaderClose, "id">) {
   const id = ++requestId;
-  return new Promise<CompactConversationWorkerResult>((resolve, reject) => {
+  return new Promise<CompactConversationWorkerResult | null>((resolve, reject) => {
     pending.set(id, { resolve, reject });
     worker.ref();
     try {
-      worker.postMessage({ ...request, id } satisfies CompactConversationWorkerRequest);
+      worker.postMessage({ ...request, id } satisfies CompactConversationWorkerRequest | CompactReaderClose);
     } catch (error) {
       pending.delete(id);
       if (pending.size === 0) worker.unref();
@@ -100,12 +108,29 @@ function requestRead(request: Omit<CompactConversationWorkerRequest, "id">) {
   });
 }
 
+async function requestRead(request: Omit<CompactConversationWorkerRequest, "id">) {
+  const result = await post(ensureCompactWorker(), request);
+  if (!result) throw new Error("Unexpected conversation reader close");
+  return result;
+}
+
+// The shared worker processes messages in order. Drain reads for this Host and
+// release its WAL handle before closing the writer, even on a quick restart.
+export async function closeCompactConversationReader(db: ReaderDb): Promise<void> {
+  const active = readerState.get(db) === "active";
+  readerState.set(db, "closed");
+  if (!reader || !active) return;
+  await post(reader, { close: true, dbPath: db.name });
+}
+
 export async function compactConversationPageInWorker(
   host: HostInstance,
   plan: CompactConversationWorkerPlan,
 ): Promise<CompactConversationWorkerResult> {
   const dbPath = host.repo.db.name;
   if (!dbPath || host.repo.db.memory) throw new Error("Conversation worker needs a file-backed database");
+  if (readerState.get(host.repo.db) === "closed") throw new Error("Conversation reader closed");
+  readerState.set(host.repo.db, "active");
   const liveItems = host.runtimeLiveItems(plan.agentId);
   const request = { ...plan, dbPath, liveItems };
   // Streaming text may change without advancing the durable cursor. Never share those snapshots.

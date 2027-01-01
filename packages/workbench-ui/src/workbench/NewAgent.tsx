@@ -3,16 +3,14 @@
 import "./new-agent-orchestration.css";
 import { cacheScopeKey, type HostStore, newCommandId } from "@ramulus/client";
 import {
-  type AccountPool,
   type AgentAuthOverride,
-  type AgentProfile,
   accountBindingPreview,
   type BuiltinSkillsPolicy,
   builtinSkillsPoliciesEqual,
   type CommandOf,
   type ExecutorBinding,
+  type ExecutorInfo,
   effectiveAccountBinding,
-  type HostCredential,
   isAllBuiltinSkillsEnabled,
   isExecutorCompatibleWithProvider,
   matchModelOption,
@@ -22,7 +20,9 @@ import {
   type Receipt,
   rawExecutorKey,
   type SuitePackage,
+  supportsTargetedLogin,
   unscopeIdentifier,
+  type Workspace,
 } from "@ramulus/core";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
@@ -41,8 +41,10 @@ import { useHostResource } from "../model/use-host-resource.ts";
 import { pluginPreview, storeBuild } from "../plugins/channel.ts";
 import { rememberCreation } from "../plugins/creation.ts";
 import { accountStatus } from "../settings/accounts/account-quotas.ts";
+import { executorSignIn, reviewSignIn } from "../settings/accounts/sign-in.ts";
 import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
 import { canManageAgentAuth, canManageAgentSoftware } from "../settings/agents/use-agent-software.ts";
+import { useWebStepUpStatus } from "../settings/agents/use-step-up.ts";
 import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { animateMobileCreate, captureMobileCreateComposer, handoffMobileCreate } from "../shell/stage-motion.ts";
@@ -98,8 +100,10 @@ import {
   draftProfileOption,
   hasIndependentCredential,
   matchesNativeTarget,
+  nativeAccountChoices,
   nativeAccountLabel,
   nativeTarget,
+  openAccountReview,
   poolChoicePreview,
   poolOption,
   profileLoginIssue,
@@ -107,6 +111,7 @@ import {
   switchSharedLogin,
 } from "./model/account-choice.ts";
 import { type OptimisticSend, recordFirstPrompt } from "./model/entries.ts";
+import { useConversationAccounts } from "./model/use-conversation-accounts.ts";
 import { useWorktreeBase } from "./model/worktree-telemetry.ts";
 import { OpeningPrompt } from "./Thread.tsx";
 import { useAuthorizedSubmission } from "./use-draft-submission.ts";
@@ -224,11 +229,6 @@ function firstPromptFromSubmission(submission: DraftSubmission | undefined, tabK
   };
 }
 
-const EMPTY_PROFILES: readonly AgentProfile[] = [];
-const EMPTY_CREDS: readonly HostCredential[] = [];
-const EMPTY_BINDINGS: readonly ExecutorBinding[] = [];
-const EMPTY_POOLS: readonly AccountPool[] = [];
-
 export function NewAgentDraft({
   tabKey,
   defaultWorkspaceId,
@@ -272,27 +272,39 @@ export function NewAgentDraft({
     const hostKey = permissionHostKey(api.host, { workspaceId: ws?.id ?? wsId });
     return typeof hostKey === "string" ? api.host.directory?.hostState?.(hostKey)?.peerHosts : s.peerHosts;
   });
-  const draftHostKey = ws ? (api.host.directory?.sourceForWorkspace(ws.id)?.key ?? "local") : "local";
-  const agentProfiles = useHostTree(
-    (s) =>
-      (api.host.directory?.hostState?.(draftHostKey) ?? (draftHostKey === "local" ? s : null))?.agentProfiles ??
-      EMPTY_PROFILES,
+  const source = ws ? api.host.directory?.sourceForWorkspace(ws.id) : undefined;
+  const draftHostKey = source?.key ?? "local";
+  const connection = useHostTree((s) => (ws && api.host.connectionForWorkspace?.(ws.id)) || s.connection);
+  const selectedClient = api.host.directory?.clientForHost?.(draftHostKey);
+  const targetClient = selectedClient ?? api.host.client;
+  const hasReadyRuntime = executors.some(
+    (e) => e.readiness.status === "ready" || e.readiness.status === "partial" || e.readiness.status === "probing",
   );
-  const vaultCredentials = useHostTree(
-    (s) =>
-      (api.host.directory?.hostState?.(draftHostKey) ?? (draftHostKey === "local" ? s : null))?.vaultCredentials ??
-      EMPTY_CREDS,
+  const webSignIn = useWebStepUpStatus(
+    targetClient,
+    api.platform.kind,
+    !hidden &&
+      !!ws &&
+      connection === "live" &&
+      !hasReadyRuntime &&
+      executors.some((e) => e.readiness.status === "needs-login") &&
+      !source?.capabilities &&
+      (source?.local ?? !isRemote(ws, host)),
   );
-  const executorBindings = useHostTree(
-    (s) =>
-      (api.host.directory?.hostState?.(draftHostKey) ?? (draftHostKey === "local" ? s : null))?.executorBindings ??
-      EMPTY_BINDINGS,
+  const accounts = useConversationAccounts(
+    api.host,
+    ws?.id ?? "",
+    draftHostKey,
+    !hidden && Boolean(ws),
+    connection,
+    (!api.host.directory || Boolean(source)) && (!source?.capabilities || source.capabilities.includes("admin")),
   );
-  const accountPools = useHostTree(
-    (s) =>
-      (api.host.directory?.hostState?.(draftHostKey) ?? (draftHostKey === "local" ? s : null))?.accountPools ??
-      EMPTY_POOLS,
-  );
+  const {
+    profiles: agentProfiles,
+    credentials: vaultCredentials,
+    bindings: executorBindings,
+    pools: accountPools,
+  } = accounts;
   const authOverride = prefs.accountChoice;
   const rawExec = rawExecutorKey(prefs.executor);
   useAccountClock({ profiles: agentProfiles, executors, pools: accountPools });
@@ -306,15 +318,16 @@ export function NewAgentDraft({
     ws && unscopeIdentifier(ws.id),
     ws && unscopeIdentifier(ws.projectId),
   );
-  const expectedDefault =
-    ws && !authOverride && activeExec?.accountRoutingVersion && activeExec.kind === "external"
-      ? accountBindingPreview(effBinding, {
+  const defaultFor = (exec: ExecutorInfo | undefined, binding: ExecutorBinding | null) =>
+    ws && !authOverride && exec?.accountRoutingVersion && exec.kind === "external"
+      ? accountBindingPreview(binding, {
           profile: (id) => agentProfiles.find((item) => item.id === id),
           credential: (id) => vaultCredentials.find((item) => item.id === id),
           pool: (id) => accountPools.find((item) => item.id === id),
-          accounts: activeExec.auth?.accounts,
+          accounts: exec.auth?.accounts,
         })
       : null;
+  const expectedDefault = defaultFor(activeExec, effBinding);
   const hasInput = useUi((state) => Boolean(state.drafts[tabKey] || state.draftMaterials[tabKey]?.length));
   const carriesHistory = useUi(
     (state) =>
@@ -326,21 +339,28 @@ export function NewAgentDraft({
       ) ?? false,
   );
   const accountAuthority = ws && expectedDefault ? accountDraftAuthority(api.host, ws.id) : null;
-  const previewForWorkspace = (workspaceId: string) =>
-    ws && expectedDefault
-      ? JSON.stringify([draftHostKey, accountAuthority, workspaceId, ws.projectId, rawExec, expectedDefault])
+  const previewForWorkspace = (
+    workspaceId: string,
+    projectId = ws?.projectId,
+    executor = rawExec,
+    target = expectedDefault,
+  ) =>
+    projectId && target
+      ? JSON.stringify([draftHostKey, accountAuthority, workspaceId, projectId, executor, target])
       : null;
   const preview = ws ? previewForWorkspace(ws.id) : null;
   const reviewedDefault = prefs.reviewedDefault ?? null;
-  // Attachments, restored drafts and account changes can arrive without an editor event.
+  // A still-probing CLI cannot establish the starting identity of a new draft.
+  // Keep any earlier review (including one restored from disk) until it matches again.
+  const initialPreview = activeExec?.readiness.status === "probing" && !effBinding ? null : preview;
   useLayoutEffect(() => {
-    if (pending) return;
-    const next = reviewedDraftDefault(prefs, hasInput, preview);
+    if (pending || hidden) return;
+    const next = reviewedDraftDefault(prefs, hasInput, initialPreview);
     if (next === reviewedDefault) return;
     api.ui.getState().set((state) => ({
       comp: { ...state.comp, [tabKey]: { ...composerOf(state, tabKey), reviewedDefault: next } },
     }));
-  }, [api.ui, hasInput, pending, prefs, preview, reviewedDefault, tabKey]);
+  }, [api.ui, hasInput, hidden, initialPreview, pending, prefs, reviewedDefault, tabKey]);
   const defaultChanged = hasInput && !authOverride && reviewedDefault !== null && reviewedDefault !== preview;
   const setAuthOverride = (accountChoice: { executor: string; hostKey: string; target: AgentAuthOverride } | null) => {
     api.ui.getState().set((state) => ({
@@ -355,7 +375,7 @@ export function NewAgentDraft({
     }));
   };
   const [dispatchScope, setDispatchScope] = useState<{ workspaceId: string; peerIds: string[] } | null>(null);
-  useEnsureDeferredSnapshot(!hidden && !!ws, "library", "accounts");
+  useEnsureDeferredSnapshot(!hidden && !!ws, "library");
   const library = useHostTree((s) => s.library);
   const librarySettings = useHostTree((s) => s.librarySettings);
   const globalBuiltinSkills = useMemo(
@@ -382,7 +402,6 @@ export function NewAgentDraft({
     if (prefs.perm !== "read-only") autoSyncedReadOnlyRef.current = false;
   }, [prefs.perm]);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const accountMenuButton = useRef<HTMLButtonElement>(null);
   const sendOrigin = useRef<ReturnType<typeof captureMobileCreateComposer>>(null);
   const sendMotion = useRef<ReturnType<typeof animateMobileCreate>>(undefined);
   const sendingFromHub = isMobileHub && !!pending?.sending;
@@ -734,13 +753,49 @@ export function NewAgentDraft({
     );
   }
 
-  const source = api.host.directory?.sourceForWorkspace(ws.id);
   const projectName = labels.personal(project, source) ?? project?.name;
   const workspaceName = labels.workspace(ws);
   const where =
     projectName && projectName.trim().toLowerCase() !== workspaceName.trim().toLowerCase()
       ? `${projectName} · ${workspaceName}`
       : workspaceName;
+  // An explicit picker action can move a plain prompt between native defaults.
+  // Keep expectedDefault on the request even if the catalog is still loading.
+  // The Host rejects a missing binding or changed identity before creating a chat.
+  // Never carry this decision across a Host, grant, configured rule or stale review.
+  const pickedDefault = (nextWs: Workspace, nextExec: ExecutorInfo | undefined) => {
+    if (
+      accounts.status === "forbidden" ||
+      accounts.status === "offline" ||
+      !nextExec ||
+      !preview ||
+      !accountAuthority ||
+      reviewedDefault !== preview ||
+      authOverride ||
+      effBinding ||
+      carriesHistory ||
+      nextWs.unavailable ||
+      nextWs.archived ||
+      (api.host.directory?.sourceForWorkspace(nextWs.id)?.key ?? "local") !== draftHostKey ||
+      accountDraftAuthority(api.host, nextWs.id) !== accountAuthority
+    )
+      return undefined;
+    const nextRaw = rawExecutorKey(nextExec.id);
+    if (
+      !nextRaw ||
+      effectiveAccountBinding(
+        executorBindings,
+        nextRaw,
+        unscopeIdentifier(nextWs.id),
+        unscopeIdentifier(nextWs.projectId),
+      )
+    )
+      return undefined;
+    const target = defaultFor(nextExec, null);
+    if (!target || nextExec.readiness.status === "probing") return undefined;
+    return previewForWorkspace(nextWs.id, nextWs.projectId, nextRaw, target) ?? undefined;
+  };
+
   const selectTargetWorkspace = (nextWsId: string, checkoutId?: string) =>
     api.ui.getState().set((s) => {
       const current = composerOf(s, tabKey);
@@ -761,8 +816,15 @@ export function NewAgentDraft({
           },
         };
       }
-      if (cur.executorTouched) {
-        return { comp: { ...s.comp, [tabKey]: { ...cur, workspaceId: nextWsId } } };
+      const nextWs = workspaces.find((item) => item.id === nextWsId);
+      const reviewed = nextWs && cur.reviewedDefault === preview ? pickedDefault(nextWs, activeExec) : undefined;
+      if (cur.executorTouched || reviewed) {
+        return {
+          comp: {
+            ...s.comp,
+            [tabKey]: { ...cur, workspaceId: nextWsId, ...(reviewed && { reviewedDefault: reviewed }) },
+          },
+        };
       }
       return {
         comp: {
@@ -845,7 +907,6 @@ export function NewAgentDraft({
   const remote = source ? !source.local : isRemote(ws, host);
   const hostKey = source?.key ?? "local";
   const hostKind = source ? (source.local ? "local" : "remote") : host?.kind;
-  const targetClient = api.host.directory?.clientForHost?.(hostKey) ?? api.host.client;
   const canAuth = canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, source);
   const canSoftware = canManageAgentSoftware(api.platform.kind, hostKind, targetClient.baseUrl, source);
   const activeOverride =
@@ -952,12 +1013,43 @@ export function NewAgentDraft({
     (independentCredential ||
       accountProfile?.lastAccountSummary?.status === "active" ||
       accountProfile?.lastAccountSummary?.status === "available");
-  const hasReadyExecutor =
-    independentReady ||
-    executors.some(
-      (e) => e.readiness.status === "ready" || e.readiness.status === "partial" || e.readiness.status === "probing",
+  const hasReadyExecutor = independentReady || hasReadyRuntime;
+  const openHostAccounts = () => api.openSettings("providers", `host:${hostKey}`);
+  const signIn = (executor: ExecutorInfo) => {
+    const id = unscopeIdentifier(executor.id);
+    const binding = effectiveAccountBinding(
+      executorBindings,
+      id,
+      unscopeIdentifier(ws.id),
+      unscopeIdentifier(ws.projectId),
     );
-  const needsLoginQuick = executors.filter((e) => e.readiness.status === "needs-login").slice(0, 3);
+    // A shortcut must never redirect a draft-specific account to the shared CLI login.
+    if (
+      accounts.status !== "ready" ||
+      (api.host.directory && !selectedClient) ||
+      !canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, source, webSignIn.elevated) ||
+      !supportsTargetedLogin(executor) ||
+      (binding && binding.scope.kind !== "executor_default") ||
+      authOverride?.executor === id
+    )
+      return openHostAccounts();
+    const destination = executorSignIn(executor, binding ?? undefined, agentProfiles);
+    if (destination.kind !== "signIn") return openHostAccounts();
+    const { profile } = destination;
+    void import("../settings/agents/AuthWizard.tsx").then((m) =>
+      m.openAuthWizard(api, {
+        executor,
+        hostKey,
+        remoteHost: remote,
+        ...(profile && { profileId: profile.id, profileName: profile.name, profileMode: profile.mode }),
+        settingsLogin: reviewSignIn(binding ?? undefined, profile, executor),
+      }),
+    );
+  };
+  const needsLoginQuick = executors
+    .filter((e) => e.readiness.status === "needs-login")
+    .sort((a, b) => Number(b.id === activeExec?.id) - Number(a.id === activeExec?.id))
+    .slice(0, 3);
   const flagshipMissing = executors
     .filter((e) => e.kind === "external" && e.readiness.status === "not-installed")
     .sort((a, b) => {
@@ -972,32 +1064,15 @@ export function NewAgentDraft({
   const zeroReadyCard =
     executors.length > 0 && !hasReadyExecutor ? (
       <section className="zero-agent-card" aria-label={t("agents.store.zeroReadyTitle")}>
-        <b>{t("agents.store.zeroReadyTitle")}</b>
-        <p>{t("agents.store.zeroReadyDesc")}</p>
         {needsLoginQuick.length > 0 ? (
-          <div className="zero-agent-quick">
+          <div className="zero-agent-logins">
             {needsLoginQuick.map((e) => (
-              <div className="zero-agent-row" key={e.id}>
-                <span className="set-logo" style={{ width: 22, height: 22 }}>
+              <button key={e.id} type="button" className="btn" onClick={() => signIn(e)}>
+                <span className="set-logo" aria-hidden="true">
                   <ExecLogo executor={e.id} />
                 </span>
-                <span className="ell">{e.name}</span>
-                <button
-                  type="button"
-                  className="btn xs primary"
-                  onClick={() => {
-                    if (canAuth) {
-                      void import("../settings/agents/AuthWizard.tsx").then((m) =>
-                        m.openAuthWizard(api, { executor: e, hostKey, remoteHost: remote }),
-                      );
-                    } else {
-                      api.ui.getState().set(() => ({ settings: "agents" }));
-                    }
-                  }}
-                >
-                  {t("agents.store.pill.signIn")}
-                </button>
-              </div>
+                <span className="ell">{t("auth.wizardTitle", { name: e.name })}</span>
+              </button>
             ))}
           </div>
         ) : flagshipMissing.length > 0 ? (
@@ -1033,21 +1108,19 @@ export function NewAgentDraft({
               );
             })}
           </div>
-        ) : null}
+        ) : (
+          <b>{t("agents.store.zeroReadyTitle")}</b>
+        )}
         <div className="zero-agent-acts">
           <button
             type="button"
-            className="btn sm primary"
+            className="btn sm ghost"
             onClick={() => api.ui.getState().set(() => ({ settings: "agents" }))}
           >
             <Icon name="agent" cls="xs" />
             {t("agents.store.manageAgents")}
           </button>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => api.ui.getState().set(() => ({ settings: "providers" }))}
-          >
+          <button type="button" className="btn sm ghost" onClick={openHostAccounts}>
             <Icon name="key" cls="xs" />
             {t("accounts.title")}
           </button>
@@ -1069,7 +1142,10 @@ export function NewAgentDraft({
         hostLabels={labels}
         sourceForWorkspace={(id) => api.host.directory?.sourceForWorkspace(id)}
         disabled={!!pending || !!waitingRunId || checkoutLocked}
-        onSelectWorkspace={(nextId) => selectTargetWorkspace(nextId)}
+        onSelectWorkspace={(nextId) => {
+          selectTargetWorkspace(nextId);
+          if (hasInput && env.input.keyboardMode !== "virtual" && !env.keyboardAware) focusNewComposer();
+        }}
         onAddWorkspace={(pid) => api.actions.addWorkspace(pid)}
         onCreateProject={() => api.actions.createProject()}
         worktreeEnabled={false}
@@ -1428,190 +1504,156 @@ export function NewAgentDraft({
             : invalidAccount && hasInput
               ? t("accountChoice.drift")
               : null;
-  const accountNotice =
-    !openingPrompt && notice ? (
-      <div className="new-account-notice" role="status">
-        <Icon name="info" cls="xs" />
-        <span>{notice}</span>
-      </div>
-    ) : null;
+  const canPin = activeExec?.auth?.canPinAccount;
+  const nativeAccounts = nativeAccountChoices(activeExec);
+  const hasAccountOptions = Boolean(
+    invalidAccount ||
+      authOverride ||
+      inherited ||
+      matchingPools.length ||
+      matchingProfiles.length ||
+      matchingCreds.length ||
+      (nativeAccounts.length > 1 && (canPin || (canAuth && targetClient.agentAuth))),
+  );
+  const openDraftAccounts = (anchor?: HTMLElement) => {
+    if (!rawExec || !wrapRef.current || openingPrompt || pending || waitingRunId) return;
+    // Only an action requiring a specific destination needs the account catalog.
+    if (accounts.status === "failed" || accounts.status === "loading") {
+      if (accounts.status === "failed") accounts.retry();
+      api.overlays.toast(t("accountAction.loading"), { kind: "info" });
+      return;
+    }
+    if (accounts.status === "forbidden" || accounts.status === "offline") {
+      api.overlays.toast(t(accounts.status === "forbidden" ? "accountAction.noAccess" : "accountAction.offline"), {
+        kind: "info",
+      });
+      return;
+    }
+    const defaultDetail = missingBinding
+      ? t("accountChoice.reselect")
+      : (inherited ??
+        (shared ? nativeAccountLabel(shared, accountContext.nativeAccounts) : t("newAgent.authEffectiveNative")));
+    const items = accountMenuItems(t, openHostAccounts, [
+      {
+        label: t("newAgent.authEffectiveDefault", { detail: defaultDetail }),
+        sub: defaultOption.summary,
+        checked: !authOverride && !invalidAccount,
+        disabled: !defaultOption.available,
+        run: () => setAuthOverride(null),
+      },
+      ...(nativeAccounts.length && (canPin || (canAuth && targetClient.agentAuth))
+        ? [
+            { sep: true as const },
+            ...nativeAccounts.map((acct) => {
+              const status = accountStatus(acct);
+              return {
+                label: nativeAccountLabel(acct, accountContext.nativeAccounts),
+                sub: [
+                  canPin ? t("accountChoice.fixed") : t("accountChoice.shared"),
+                  status === "expired" && t("accounts.statusExpired"),
+                  status === "invalid" && t("newAgent.authCredInvalid"),
+                  acct.provider,
+                  acct.plan,
+                  choiceQuota(t, locale, acct, prefs.model),
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+                ...(canPin ? { checked: !invalidAccount && matchesNativeTarget(activeOverride?.target, acct) } : {}),
+                disabled:
+                  !activeExec?.accountRoutingVersion ||
+                  (!canPin && acct.isActive) ||
+                  status === "invalid" ||
+                  status === "expired",
+                run: () => {
+                  if (canPin) setAuthOverride({ executor: rawExec, hostKey, target: nativeTarget(acct) });
+                  else if (activeExec) void switchSharedLogin(api, hostKey, activeExec, rawExec, acct, ws.id);
+                },
+              };
+            }),
+          ]
+        : []),
+      ...(matchingPools.length ? [{ sep: true as const }] : []),
+      ...matchingPools.map((pool) => {
+        const label = t("newAgent.authOverridePool", { name: pool.name });
+        const option = poolOption(t, locale, pool, accountContext);
+        return {
+          label,
+          sub: option.summary,
+          disabled: !activeExec?.accountRoutingVersion || !option.available,
+          icon: "bolt" as const,
+          checked:
+            !invalidAccount &&
+            activeOverride?.target.kind === "account_pool" &&
+            activeOverride.target.poolId === pool.id,
+          run: () =>
+            setAuthOverride({
+              hostKey,
+              executor: rawExec,
+              target: {
+                kind: "account_pool",
+                poolId: pool.id,
+                expectedRevision: pool.configRevision ?? null,
+              },
+            }),
+        };
+      }),
+      ...(matchingProfiles.length ? [{ sep: true as const }] : []),
+      ...matchingProfiles.map((p) => {
+        const option = draftProfileOption(t, locale, p, prefs.model, requireIndependent);
+        return {
+          label: t("newAgent.authOverrideProfile", { name: p.name }),
+          sub: [t("accountChoice.fixed"), option.summary].join(" · "),
+          disabled: !activeExec?.accountRoutingVersion || !option.available,
+          checked:
+            !invalidAccount &&
+            activeOverride?.target.kind === "isolated_profile" &&
+            activeOverride.target.profileId === p.id,
+          run: () =>
+            setAuthOverride({
+              hostKey,
+              executor: rawExec,
+              target: {
+                kind: "isolated_profile",
+                profileId: p.id,
+                expectedRevision: p.configRevision ?? null,
+              },
+            }),
+        };
+      }),
+      ...(matchingCreds.length ? [{ sep: true as const }] : []),
+      ...matchingCreds.map((c) => ({
+        label: t("newAgent.authOverrideCred", { name: c.label }),
+        sub:
+          c.verifyStatus === "invalid"
+            ? `${c.provider} · ${t("newAgent.authCredInvalid")}`
+            : `${c.provider} · ${credentialSummary(t, c)} · ${t("accountChoice.fixed")}`,
+        disabled: !activeExec?.accountRoutingVersion || c.verifyStatus === "invalid",
+        checked:
+          !invalidAccount &&
+          activeOverride?.target.kind === "host_credential" &&
+          activeOverride.target.credentialId === c.id,
+        run: () =>
+          setAuthOverride({
+            hostKey,
+            executor: rawExec,
+            target: {
+              kind: "host_credential",
+              credentialId: c.id,
+              expectedRevision: c.configRevision ?? null,
+            },
+          }),
+      })),
+    ]);
+    if (invalidAccount) {
+      openAccountReview(api, wrapRef.current, items, notice);
+    } else if (anchor) {
+      api.overlays.menu(anchor, items, { align: "end", side: "top", cls: "wide" });
+    }
+  };
 
   const orchBarEl = openingPrompt
     ? null
     : (() => {
-        let authChip: ReactNode = null;
-        if (rawExec) {
-          const canPin = activeExec?.auth?.canPinAccount;
-          const nativeAccounts =
-            canPin || activeExec?.auth?.canSwitchAccount
-              ? (activeExec?.auth?.accounts.filter(
-                  (item) =>
-                    item.source === "native_store" &&
-                    (canPin ? item.stableIdentity : item.stableIdentity !== false) &&
-                    item.id,
-                ) ?? [])
-              : [];
-          if (
-            defaultChanged ||
-            authOverride ||
-            effBinding ||
-            matchingPools.length > 0 ||
-            matchingProfiles.length > 0 ||
-            matchingCreds.length > 0 ||
-            nativeAccounts.length > 0
-          ) {
-            const defaultDetail = missingBinding
-              ? t("accountChoice.reselect")
-              : (inherited ??
-                (shared
-                  ? nativeAccountLabel(shared, accountContext.nativeAccounts)
-                  : t("newAgent.authEffectiveNative")));
-            const accountLabel = authOverride ? (selectedLabel ?? t("accountChoice.reselect")) : defaultDetail;
-            const shortName = showRule ? selection.name : null;
-            authChip = (
-              <button
-                type="button"
-                ref={accountMenuButton}
-                className={`new-orch-aux is-account${activeOverride ? " is-active" : ""}`}
-                aria-label={`${t("newAgent.authShort")} · ${accountLabel}`}
-                aria-haspopup="menu"
-                disabled={!!pending || !!waitingRunId}
-                onClick={(event) =>
-                  api.overlays.menu(
-                    event.currentTarget,
-                    accountMenuItems(t, () => api.openSettings("providers"), [
-                      {
-                        label: t("newAgent.authEffectiveDefault", { detail: defaultDetail }),
-                        sub: defaultOption.summary,
-                        checked: !authOverride && !invalidAccount,
-                        disabled: !defaultOption.available,
-                        run: () => setAuthOverride(null),
-                      },
-                      ...(nativeAccounts.length && (canPin || (canAuth && targetClient.agentAuth))
-                        ? [
-                            { sep: true as const },
-                            ...nativeAccounts.map((acct) => {
-                              const status = accountStatus(acct);
-                              return {
-                                label: nativeAccountLabel(acct, accountContext.nativeAccounts),
-                                sub: [
-                                  canPin ? t("accountChoice.fixed") : t("accountChoice.shared"),
-                                  status === "expired" && t("accounts.statusExpired"),
-                                  status === "invalid" && t("newAgent.authCredInvalid"),
-                                  acct.provider,
-                                  acct.plan,
-                                  choiceQuota(t, locale, acct, prefs.model),
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · "),
-                                ...(canPin
-                                  ? { checked: !invalidAccount && matchesNativeTarget(activeOverride?.target, acct) }
-                                  : {}),
-                                disabled:
-                                  !activeExec?.accountRoutingVersion ||
-                                  (!canPin && acct.isActive) ||
-                                  status === "invalid" ||
-                                  status === "expired",
-                                run: () => {
-                                  if (canPin)
-                                    setAuthOverride({ executor: rawExec, hostKey, target: nativeTarget(acct) });
-                                  else if (activeExec)
-                                    void switchSharedLogin(api, hostKey, activeExec, rawExec, acct, ws.id);
-                                },
-                              };
-                            }),
-                          ]
-                        : []),
-                      ...(matchingPools.length ? [{ sep: true as const }] : []),
-                      ...matchingPools.map((pool) => {
-                        const label = t("newAgent.authOverridePool", { name: pool.name });
-                        const option = poolOption(t, locale, pool, accountContext);
-                        return {
-                          label,
-                          sub: option.summary,
-                          disabled: !activeExec?.accountRoutingVersion || !option.available,
-                          icon: "bolt" as const,
-                          checked:
-                            !invalidAccount &&
-                            activeOverride?.target.kind === "account_pool" &&
-                            activeOverride.target.poolId === pool.id,
-                          run: () =>
-                            setAuthOverride({
-                              hostKey,
-                              executor: rawExec,
-                              target: {
-                                kind: "account_pool",
-                                poolId: pool.id,
-                                expectedRevision: pool.configRevision ?? null,
-                              },
-                            }),
-                        };
-                      }),
-                      ...(matchingProfiles.length ? [{ sep: true as const }] : []),
-                      ...matchingProfiles.map((p) => {
-                        const option = draftProfileOption(t, locale, p, prefs.model, requireIndependent);
-                        return {
-                          label: t("newAgent.authOverrideProfile", { name: p.name }),
-                          sub: [t("accountChoice.fixed"), option.summary].join(" · "),
-                          disabled: !activeExec?.accountRoutingVersion || !option.available,
-                          checked:
-                            !invalidAccount &&
-                            activeOverride?.target.kind === "isolated_profile" &&
-                            activeOverride.target.profileId === p.id,
-                          run: () =>
-                            setAuthOverride({
-                              hostKey,
-                              executor: rawExec,
-                              target: {
-                                kind: "isolated_profile",
-                                profileId: p.id,
-                                expectedRevision: p.configRevision ?? null,
-                              },
-                            }),
-                        };
-                      }),
-                      ...(matchingCreds.length ? [{ sep: true as const }] : []),
-                      ...matchingCreds.map((c) => ({
-                        label: t("newAgent.authOverrideCred", { name: c.label }),
-                        sub:
-                          c.verifyStatus === "invalid"
-                            ? `${c.provider} · ${t("newAgent.authCredInvalid")}`
-                            : `${c.provider} · ${credentialSummary(t, c)} · ${t("accountChoice.fixed")}`,
-                        disabled: !activeExec?.accountRoutingVersion || c.verifyStatus === "invalid",
-                        checked:
-                          !invalidAccount &&
-                          activeOverride?.target.kind === "host_credential" &&
-                          activeOverride.target.credentialId === c.id,
-                        run: () =>
-                          setAuthOverride({
-                            hostKey,
-                            executor: rawExec,
-                            target: {
-                              kind: "host_credential",
-                              credentialId: c.id,
-                              expectedRevision: c.configRevision ?? null,
-                            },
-                          }),
-                      })),
-                    ]),
-                    { align: "start", side: "top", cls: "wide" },
-                  )
-                }
-              >
-                <Icon name={shortName && effectiveTarget?.kind === "account_pool" ? "bolt" : "key"} cls="xs" />
-                {shortName || authOverride ? (
-                  <span className="tray-account-name">{shortName || accountLabel}</span>
-                ) : (
-                  <>
-                    <span className="tray-lbl-full">{defaultDetail}</span>
-                    <span className="tray-lbl-short">{t("newAgent.authShort")}</span>
-                  </>
-                )}
-                <Icon name="down" cls="xs orch-chip-chev" />
-              </button>
-            );
-          }
-        }
         const peerChip: ReactNode =
           dispatchPeers.length > 0 ? (
             <button
@@ -1686,7 +1728,6 @@ export function NewAgentDraft({
         const extraAux = (
           <span className="new-orch-aux-grp">
             {builtinsChip}
-            {authChip}
             {peerChip}
           </span>
         );
@@ -1901,10 +1942,11 @@ export function NewAgentDraft({
   const composerEl = (
     <Composer
       target={tabKey}
-      draftAccountPreview={preview}
+      draftAccountPreview={initialPreview}
       accountProfile={accountProfile}
       draftAuth={staleChoice ? null : activeOverride?.target}
       independentCredential={independentCredential}
+      loginActionVisible={!!zeroReadyCard && !openingPrompt && needsLoginQuick.some((e) => e.id === activeExec?.id)}
       reviewCarriedCreate={async (receipt) => {
         if (!supportsCarry || (!isMobileHub && api.activeKey() !== tabKey)) return false;
         const reference = receipt.result?.targetReference;
@@ -1974,27 +2016,13 @@ export function NewAgentDraft({
                         text: t("carriedCreate.upgrade"),
                         action: { label: t("accountChoice.newChat"), run: () => openEmptyDraft(api, ws.id) },
                       }
-                    : invalidAccount
-                      ? {
-                          allowEditing: true,
-                          text: hasInput
-                            ? t("composer.notSent")
-                            : showRule
-                              ? t("accountChoice.review")
-                              : t("accountChoice.unavailable"),
-                          err: true,
-                          action: {
-                            label: t("accountChoice.reselect"),
-                            run: () => {
-                              accountMenuButton.current?.focus({ preventScroll: true });
-                              accountMenuButton.current?.click();
-                            },
-                          },
-                        }
-                      : waitingRunId
-                        ? { text: t("plans.status.starting") }
-                        : null))
+                    : waitingRunId
+                      ? { text: t("plans.status.starting") }
+                      : null))
       }
+      defaultForExecutorPick={(exec) => pickedDefault(ws, exec)}
+      onOpenDraftAccounts={hasAccountOptions && !pending && !waitingRunId ? openDraftAccounts : undefined}
+      onSendReviewRequired={invalidAccount ? openDraftAccounts : undefined}
       beforeSend={
         showWorktreeDrawer
           ? {
@@ -2185,7 +2213,6 @@ export function NewAgentDraft({
             </div>
           )}
         </div>
-        {accountNotice}
         {composerEl}
       </div>
     );
@@ -2201,7 +2228,6 @@ export function NewAgentDraft({
       }
       welcome={welcome}
       composer={composerEl}
-      notice={accountNotice}
     >
       {openingPrompt ? null : (
         <div className="new-composer-tray">

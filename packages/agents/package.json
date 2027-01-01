@@ -16,6 +16,7 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "catalog:",
     "@ramulus/core": "workspace:*",
+    "smol-toml": "catalog:",
     "strip-json-comments": "catalog:",
     "yaml": "catalog:",
     "zod": "catalog:"

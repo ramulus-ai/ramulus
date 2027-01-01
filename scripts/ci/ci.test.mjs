@@ -159,8 +159,6 @@ test("PR Windows guard selects windows-latest on platform-sensitive paths and bo
     "apps/host/src/workspace/pty-holder-daemon.ts",
     "apps/host/src/util/pty-spawn.ts",
     "apps/host/src/util/pty-spawn.test.ts",
-    "apps/host/src/agents/profiles.ts",
-    "apps/host/src/application/agents/auth-service.ts",
     "apps/host/src/runtime/manager.ts",
     "apps/cli/src/main.ts",
     "apps/desktop/src/main/bridge.ts",
@@ -185,6 +183,44 @@ test("PR Windows guard selects windows-latest on platform-sensitive paths and bo
     labels: ["test-cross-platform"],
   });
   assert.deepEqual([labeled.platformWindows, labeled.platformMacos], [true, true]);
+});
+
+test("account contracts, adapters and Host login changes select both native runners", () => {
+  for (const file of [
+    "apps/host/src/agents/profiles.ts",
+    "apps/host/src/agents/profile-discovery.ts",
+    "apps/host/src/agents/profile-import.ts",
+    "apps/host/src/agents/profile-launch.test.ts",
+    "apps/host/src/agent-auth-vault-profiles.test.ts",
+    "apps/host/src/profile-discovery-import.test.ts",
+    "apps/host/src/conversation-page-worker.ts",
+    "apps/host/src/conversation-page.test.ts",
+    "apps/host/src/agents/magpie-quotas.ts",
+    "apps/host/src/agents/account-pools.ts",
+    "apps/host/src/application/agents/auth-service.ts",
+    "apps/host/src/application/agents/auth-resolver.test.ts",
+    "apps/host/src/application/agents/account-send.ts",
+    "apps/host/src/security/vault.ts",
+    "packages/core/src/accounts.ts",
+    "packages/core/src/account-routing.ts",
+    "packages/agents/src/registry.ts",
+    "packages/agents/src/cli-sessions.test.ts",
+    "packages/agents/src/auth-methods.test.ts",
+    "packages/agents/src/internal/acp-discovery.ts",
+    "packages/agents/src/acp-registry.ts",
+    "packages/agents/src/custom-acp.test.ts",
+    "packages/agents/src/native-sync-spec.ts",
+    "packages/agents/src/internal/hermes-home.ts",
+    "packages/agents/src/internal/pi-auth-env.ts",
+    "packages/agents/src/internal/profile-config.ts",
+    "apps/host/src/agents/profile-config.ts",
+    "packages/agents/src/claude.ts",
+    "packages/agents/src/codex.ts",
+    "packages/agents/src/pi.ts",
+  ]) {
+    const selected = scope(file, "host");
+    assert.deepEqual([selected.platformWindows, selected.platformMacos], [true, true], file);
+  }
 });
 
 test("PR migration changes request Windows and macOS runtime coverage", () => {
@@ -883,7 +919,8 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(platform, /cli-sessions\.test\.ts/);
   assert.match(platform, /diagnoses an invalid explicit CODEX_HOME/);
   assert.match(platform, /keeps unverified login separate/);
-  assert.match(platform, /ignores Windows login output/);
+  const authMethods = readFileSync(new URL("../../packages/agents/src/auth-methods.test.ts", import.meta.url), "utf8");
+  assert.match(authMethods, /ignores Windows login output/);
   assert.match(platform, /Windows terminal creation recovery/);
   assert.match(platform, /executors\.test\.ts -t 'Windows cold discovery'/);
   assert.match(platform, /probe\.test\.ts -t 'bounded native discovery'/);
@@ -897,7 +934,30 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
     assert.match(title, new RegExp(terminalPattern));
   }
   assert.match(platform, /makes managed MinGit\|terminal OSC 7/);
-  assert.match(platform, /agent-auth-vault-profiles\.test\.ts .*runs real node-pty/);
+  for (const os of ["windows", "macos"]) {
+    const job = platform.split(`\n  ${os}:\n`)[1].split(/\n {2}[\w-]+:\n/)[0];
+    for (const suite of ["cli-sessions", "auth-methods"]) {
+      const command = job.split("\n").find((line) => line.includes(`src/${suite}.test.ts`));
+      assert.ok(command?.includes("pnpm --filter @ramulus/agents test"), `${os} missing ${suite}`);
+      assert.doesNotMatch(command, /\s(?:-t|--testNamePattern)(?:[=\s]|$)/, `${os} filters ${suite}`);
+    }
+    const login = job.split("\n").find((line) => line.includes("src/agent-auth-vault-profiles.test.ts"));
+    assert.ok(login?.includes("pnpm --filter @ramulus/host test"), os);
+    assert.doesNotMatch(login, /\s(?:-t|--testNamePattern)(?:[=\s]|$)/, os);
+    const accounts = job.split("\n").find((line) => line.includes("src/agents/profile-launch.test.ts"));
+    assert.ok(accounts?.includes("pnpm --filter @ramulus/host test"), os);
+    for (const file of [
+      "profile-discovery-import",
+      "application/agents/auth-resolver",
+      "agents/magpie-quotas",
+      "account-handoff",
+      "account-pools-failover",
+      "conversation-page",
+      "runtime-auth-recovery",
+    ])
+      assert.ok(accounts.includes(`src/${file}.test.ts`), `${os} missing ${file}`);
+    assert.doesNotMatch(accounts, / -(?:t |-testNamePattern)/);
+  }
   assert.match(platform, /macos-runner:\s+if: inputs\.macos/);
   assert.match(platform, /pnpm install --frozen-lockfile --ignore-scripts/);
   assert.match(platform, /node scripts\/ci\/smoke-platform\.mjs/);

@@ -759,11 +759,8 @@ async function probeClaudeLogin(
         stableIdentity: Boolean(accountId),
         ...(str(status.orgId) ? { organizationId: str(status.orgId) } : {}),
         provider: apiProvider || "anthropic",
-        source: env.CLAUDE_CONFIG_DIR
-          ? "isolated_profile"
-          : env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN
-            ? "host_env"
-            : "native_store",
+        // A custom CLI home can be the user's normal login. The Host knows when it selected a profile.
+        source: env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN ? "host_env" : "native_store",
         authKind,
         status: "active",
         email,

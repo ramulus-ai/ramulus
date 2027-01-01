@@ -1092,6 +1092,115 @@ describe("Companion matter handoff", () => {
     expect(start?.[2]).not.toBe(save?.[2]);
   });
 
+  it("appends the next Work page on scroll, keeps resolved matters and avoids repeated reads", async () => {
+    const template = createFixtureState().companionMatters[companionId]![0]!;
+    const matters = Array.from({ length: 43 }, (_, i) => ({
+      ...template,
+      matterId: `matter-${i}`,
+      slug: `matter-${i}`,
+      title: `Entry ${i}`,
+      status: i === 0 ? ("resolved" as const) : ("active" as const),
+      updatedAt: i,
+    }));
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private nodes = new Set<Element>();
+        private callback: IntersectionObserverCallback;
+        constructor(callback: IntersectionObserverCallback) {
+          this.callback = callback;
+        }
+        observe(node: Element) {
+          this.nodes.add(node);
+          observers.set(node, () =>
+            this.callback(
+              [{ target: node, isIntersecting: true } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            ),
+          );
+        }
+        unobserve(node: Element) {
+          observers.delete(node);
+        }
+        disconnect() {
+          for (const node of this.nodes) this.unobserve(node);
+        }
+      },
+    );
+    disposers.push(() => vi.unstubAllGlobals());
+    const { fixture, container } = mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue(matters);
+        vi.spyOn(client.companion!, "workers").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    const list = within(await screen.findByRole("list", { name: "Work" }));
+    await list.findByText("Entry 42");
+    expect(list.getAllByRole("listitem")).toHaveLength(20);
+    expect(container.querySelector(".companion-sec-toggle")).toBeNull();
+    expect(screen.queryByText("Entry 0")).toBeNull();
+    const showMore = screen.getByRole("button", { name: "Show more" });
+    const intersect = observers.get(showMore.parentElement!)!;
+    act(() => {
+      intersect();
+      intersect();
+    });
+    expect(list.getAllByRole("listitem")).toHaveLength(40);
+    fireEvent.click(showMore);
+    const all = list.getAllByRole("listitem");
+    expect(all).toHaveLength(43);
+    expect(within(all[42]!).getByText("Resolved")).toBeTruthy();
+    expect(within(all[42]!).queryByRole("button", { name: "Resolve matter" })).toBeNull();
+    expect(showMore.isConnected).toBe(false);
+    expect(fixture.companion!.matters).toHaveBeenCalledTimes(1);
+  });
+
+  it("reveals a standalone worker even when it is beyond the first Work page", async () => {
+    const template = createFixtureState().companionWorkers[companionId]![0]!;
+    const workers = Array.from({ length: 26 }, (_, i) => ({
+      ...template,
+      workerId: `worker-${i}`,
+      matterId: null,
+      title: `Job ${i}`,
+      updatedAt: i,
+    }));
+    const { ui } = mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "workers").mockResolvedValue(workers);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    await screen.findByText("Job 25");
+    expect(screen.queryByText("Job 0")).toBeNull();
+    act(() => ui.getState().set(() => ({ companionWorkerTarget: { companionId, workerId: "worker-0" } })));
+    await waitFor(() => expect(ui.getState().companionWorkerTarget).toBeNull());
+    expect(document.activeElement?.textContent).toContain("Job 0");
+  });
+
+  it("shows just one empty Work message after a failed task read recovers", async () => {
+    mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "workers").mockRejectedValueOnce(new Error("offline")).mockResolvedValue([]);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("None yet")).toBeNull();
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("None yet")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("opens the form from the Work panel in one click and keeps cancel free of side effects", async () => {
     const { host } = mountWithShell(() => <CompanionPanel tab="work" />, "en");
     const command = vi.spyOn(host, "command");
@@ -2249,9 +2358,9 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     await screen.findByText("审阅发布前中英文文档对齐");
     expect(await screen.findByText("E2E 日志分诊")).toBeTruthy();
 
-    // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
+    // The flat Work list retains delegation attachments as draggable file targets.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
-    await screen.findByText("发出的委派");
+    await screen.findByRole("list", { name: "事项与委派" });
     const attachment = await screen.findByRole("button", { name: "scroll-bench.json" });
     const transfer = new DataTransfer();
     fireEvent.dragStart(attachment, { dataTransfer: transfer });
@@ -4600,6 +4709,68 @@ describe("CompanionStream live updates", () => {
     }
   });
 
+  it("fits a full photo into a growing reply and leaves the caption, dots and history in order", () => {
+    let now = 100;
+    let tick!: FrameRequestCallback;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      tick = cb;
+      return 1;
+    });
+    const viewport = document.createElement("div");
+    viewport.innerHTML = `
+      <div style="--motion-surface:180ms">
+        <div>
+          <div class="companion-vrow" style="padding-bottom:7px"></div>
+          <div class="companion-vrow" style="padding-top:7px">
+            <article class="companion-msg is-companion">Photo<div class="companion-artifacts-grid"></div></article>
+          </div>
+        </div>
+        <div class="companion-reply-status" style="top:26px"></div>
+      </div>`;
+    const inner = viewport.firstElementChild as HTMLElement;
+    const list = inner.firstElementChild as HTMLElement;
+    const previous = list.firstElementChild as HTMLElement;
+    const incoming = list.lastElementChild as HTMLElement;
+    const photo = incoming.firstElementChild as HTMLElement;
+    Object.defineProperty(viewport, "clientHeight", { value: 760 });
+    Object.defineProperty(photo, "offsetHeight", { value: 340 });
+    document.body.append(viewport);
+    const motion = createTailMotion();
+    try {
+      motion.move(inner, 344, incoming, list);
+      const shift = () => Number.parseFloat(previous.style.translate.split(" ")[1] ?? "0");
+      expect(Number(photo.style.scale)).toBeCloseTo(0.25);
+      expect(shift()).toBeCloseTo(263);
+      expect(motion.offsetFor(list)).toBe(36);
+      expect(inner.lastElementChild?.getAttribute("style")).toContain("-26px");
+      let travel = motion.offset + shift();
+      for (let i = 1; i <= 11; i++) {
+        now += 1000 / 60;
+        tick(now);
+        const current = motion.offset + shift();
+        expect(current).toBeLessThan(travel);
+        expect(travel - current).toBeLessThan(45);
+        travel = current;
+      }
+      expect(travel).toBe(0);
+      expect(photo.style.scale).toBe("");
+      expect(photo.style.transformOrigin).toBe("");
+      motion.move(inner, -170, null, list, true);
+      expect(motion.offset).toBe(-170);
+      now += 90;
+      tick(now);
+      expect(motion.offset).toBeCloseTo(-85);
+      motion.move(inner, 190, null, list, true);
+      expect(shift() + motion.offset).toBeCloseTo(105);
+      motion.cancel();
+      expect([previous.style.translate, photo.style.scale, inner.style.translate]).toEqual(["", "", ""]);
+    } finally {
+      motion.cancel();
+      viewport.remove();
+    }
+  });
+
   it("uses only the available gap above a new bubble and releases prior virtual rows on interruption", () => {
     const inner = document.createElement("div");
     const previous = document.createElement("div");
@@ -4666,7 +4837,7 @@ describe("CompanionStream live updates", () => {
     const row = entry.firstElementChild!;
     const bubble = row.firstElementChild!;
     const dots = inner.lastElementChild!.firstElementChild!;
-    Object.defineProperty(row, "clientWidth", { value: 420 });
+    Object.defineProperty(row, "clientWidth", { value: 420, configurable: true });
     Object.defineProperty(bubble, "offsetHeight", { value: 36 });
     Object.defineProperty(dots, "offsetHeight", { value: 38 });
     Object.defineProperty(dots, "offsetWidth", { value: 100 });
@@ -4675,7 +4846,13 @@ describe("CompanionStream live updates", () => {
     const motion = createTailMotion();
     try {
       motion.move(inner, 76, entry);
-      expect(entry.style.translate).toBe("0 29px");
+      expect(entry.style.translate).toBe("0 40px");
+      motion.cancel();
+      // On a touch phone display: contents flattens the row and removes the footer.
+      Object.defineProperty(entry, "clientWidth", { value: 360 });
+      Object.defineProperty(row, "clientWidth", { value: 0 });
+      motion.move(inner, 76, entry);
+      expect(entry.style.translate).toBe("0 40px");
       motion.cancel();
       Object.defineProperty(bubble, "offsetWidth", { value: 280 });
       motion.move(inner, 76, entry);
@@ -4821,10 +4998,37 @@ describe("CompanionStream live updates", () => {
     }
   });
 
+  it("excludes a virtual spacer correction when an existing row gains a new reply", async () => {
+    let height = 4200;
+    let spacer = 3600;
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => height);
+    vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset.rowKey === "cmsg-2" ? spacer : 0;
+    });
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector('[data-row-key="cmsg-2"]')).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    const row = inner.querySelector<HTMLElement>('[data-row-key="cmsg-2"]')!;
+    expect(row.parentElement?.style.position).toBe("relative");
+    expect(scroll.scrollTop).toBe(3800);
+    spacer -= 2222;
+    height += 25 - 2222;
+    scroll.scrollTop = height - 400;
+    act(() => pushNextMessage(makeCompanionMessage(3, "New line")));
+    expect(row.isConnected).toBe(true);
+    expect(scroll.dataset.pin).toBe("latest");
+    expect(scroll.scrollTop).toBe(1603);
+    expect(inner.style.translate).toBe("0 25px");
+  });
+
   it("keeps a shrinking virtual tail pinned but releases an upward scroll of the same size", async () => {
     const { Harness, pushNextMessage } = liveStream();
     const { container } = mountWithShell(() => <Harness />, "en");
     await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    await waitFor(() => expect(container.querySelector(".companion-vrow")).toBeTruthy());
     const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
     let height = 1200;
     Object.defineProperties(scroll, {

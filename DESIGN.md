@@ -6,6 +6,12 @@
 
 Connect external Agents natively, orchestrate them, and manage and use them in one place. [Product overview](docs/en/product/overview.md)
 
+### Keep accounts out of the way
+
+Let people start with a task. Use the existing sign-in on the machine running the Agent. Discover and verify eligible additional accounts in the background. Keep the composer clear of account controls and routine status messages. Slow discovery, an unavailable account list or a missing quota reading must never hold up an otherwise valid send.
+
+Show names people recognize, such as the service, email, organization or a chosen nickname. Keep folders, credential formats and storage details in setup and recovery. Put account management in Settings and switching in the Agent or conversation menu. Keep discovery separate from changing defaults, spending money and sharing history. When a real change requires a decision, preserve the draft, explain the effect and offer the next action where it matters. [Accounts and conversations](docs/en/product/ai-account-center.md)
+
 ## Visual language and craft
 
 Ramulus is a daily creative and engineering companion, not a cold control console. Its interface pairs a **generous-radius, approachable visual language** with **graceful composure and playful warmth** — soft without looking childish, calm without feeling sterile, and lively enough to make everyday work genuinely enjoyable.

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Conversation, Item } from "@ramulus/core";
@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   type CompactConversationWorkerPlan,
   type CompactConversationWorkerResult,
+  closeCompactConversationReader,
   compactConversationPageInWorker,
 } from "./conversation-page.ts";
 import type { HostInstance } from "./host.ts";
@@ -81,14 +82,30 @@ function fixture() {
     run,
     insert,
     db,
-    close() {
-      db.close();
+    async close() {
+      await closeCompactConversationReader(db);
+      if (db.open) db.close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
 }
 
 describe("read-only compact conversation worker", () => {
+  it("drains reads at shutdown, releases the WAL and keeps other Hosts usable", async ({ onTestFinished }) => {
+    const first = fixture();
+    const second = fixture();
+    onTestFinished(second.close);
+    onTestFinished(first.close);
+    const reading = first.run();
+    const closing = closeCompactConversationReader(first.db);
+    expect(decode(await reading).turns).toHaveLength(4);
+    await closing;
+    await expect(first.run()).rejects.toThrow("Conversation reader closed");
+    first.db.close();
+    expect(existsSync(`${first.db.name}-wal`)).toBe(false);
+    expect(decode(await second.run()).turns).toHaveLength(4);
+  });
+
   it("orders both sides of an anchor with and without budgets and appends pending items once", async ({
     onTestFinished,
   }) => {

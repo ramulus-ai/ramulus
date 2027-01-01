@@ -123,6 +123,7 @@ import { PeerHostManager, type PeerHostManagerOptions } from "./connections/peer
 import { buildRedactedNotificationCopy, PushNotificationService } from "./connections/push.ts";
 import { RemoteAccessService, type RemoteAccessServiceOptions } from "./connections/remote-access.ts";
 import { allowsPeerDispatchWorkspace, workspaceInRepoFamily } from "./connections/scope.ts";
+import { closeCompactConversationReader } from "./conversation-page.ts";
 import { HostExtensions } from "./extensions/registry.ts";
 import { type MagpieBridgeOptions, MagpieBridgeService } from "./magpie-bridge.ts";
 import { createPluginMeasurements } from "./plugins/measurements.ts";
@@ -431,6 +432,8 @@ export interface HostOptions extends PrivatePluginAdapters {
   siteIconResolveHost?: ResolveHostFn;
   /** Skip the initial executor probe (tests drive it explicitly). */
   probeOnStart?: boolean;
+  /** Only the installed Host should adopt local logins without a client request. */
+  discoverLocalAccounts?: boolean;
   instanceId?: string;
   expectedHostId?: string;
   routes?: readonly HostRoute[];
@@ -2861,6 +2864,33 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   };
   // Keep retention and orphan cleanup independent of the background FTS scan.
   let startupGcTimer: ReturnType<typeof setTimeout> | null = null;
+  const maintenanceAbort = new AbortController();
+  let accountScan: Promise<void> | undefined;
+  const discoverLocalAccounts = () => {
+    if (
+      !options.discoverLocalAccounts ||
+      options.probeOnStart === false ||
+      accountScan ||
+      maintenanceAbort.signal.aborted ||
+      lastMemoryPressure !== "normal"
+    )
+      return;
+    const signal = AbortSignal.any([maintenanceAbort.signal, AbortSignal.timeout(60_000)]);
+    accountScan = profileImport
+      .addLocalAccounts(signal)
+      .then((added) => {
+        if (added && !maintenanceAbort.signal.aborted) {
+          caches.nativeSessions.clear();
+          usage.invalidateQuotas();
+        }
+      })
+      .catch(() => {
+        // Local accounts are optional. Retry on maintenance without logging account data.
+      })
+      .finally(() => {
+        accountScan = undefined;
+      });
+  };
   const startupSteps: Array<() => void> = [
     () => {
       void historyIndexer.checkIntegrity("maintenance");
@@ -2881,6 +2911,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       });
       pruneToolOutputs();
     },
+    discoverLocalAccounts,
   ];
   let startupStepIdx = 0;
   const runNextStartupStep = () => {
@@ -2911,7 +2942,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   // incremental vacuum, and WAL checkpoints never stack into a single blocking burst that trips liveness probes.
   let maintenanceStepTimer: ReturnType<typeof setTimeout> | null = null;
   let maintenanceRunning = false;
-  const maintenanceAbort = new AbortController();
   const runStaggeredMaintenance = () => {
     if (maintenanceRunning) return;
     maintenanceRunning = true;
@@ -2996,6 +3026,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         }
         pruneToolOutputs();
       },
+      discoverLocalAccounts,
     ];
     let idx = 0;
     const next = () => {
@@ -3707,6 +3738,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       scheduler.close();
       mcpOAuth.closeAll();
       await mcpRouter.closeAll();
+      await accountScan;
       await executors.close();
       peers.close();
       repo.setHistoryIndexerHook(null);
@@ -3719,6 +3751,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const results = [
         ...mediaShutdown,
         ...(await Promise.allSettled([
+          closeCompactConversationReader(db),
           voice.close(),
           companion.close(),
           authService.close(),

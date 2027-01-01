@@ -924,9 +924,22 @@ export const DiscoveredAccountCandidate = z.object({
   expiresAt: z.number().int().nullable(),
   hasRefreshToken: z.boolean(),
   alreadyManagedProfileId: Id.nullable(),
+  /** Only an explicit import can restore a removed source. Older Hosts omit this guard. */
+  previouslyRemoved: z.boolean().optional(),
   warnings: z.array(AccountImportWarning).default([]),
 });
 export type DiscoveredAccountCandidate = z.infer<typeof DiscoveredAccountCandidate>;
+
+/** Only add fresh file-backed logins. The Host still verifies the source and identity. */
+export function canAutoAddAccount(candidate: DiscoveredAccountCandidate): boolean {
+  return (
+    !candidate.alreadyManagedProfileId &&
+    candidate.previouslyRemoved === false &&
+    candidate.hasRefreshToken &&
+    candidate.sourceKind !== "agy_current_keychain" &&
+    candidate.warnings.every((warning) => warning === "single_use_rt_shared")
+  );
+}
 
 export const ProfileDiscoverResponse = z.object({
   candidates: z.array(DiscoveredAccountCandidate),
@@ -996,6 +1009,8 @@ export const ProfileImportRequest = z.discriminatedUnion("kind", [
     kind: z.literal("discovered"),
     candidateId: z.string().min(1).max(160),
     mode: z.enum(["external", "managed"]).optional(),
+    /** Add a newly found source only. Never replace, restore or request Keychain access. */
+    automatic: z.boolean().optional(),
     name: z.string().trim().min(1).max(80).optional(),
     targetProfileId: Id.nullable().optional(),
     overwriteVersion: z.string().optional(),
@@ -1019,6 +1034,24 @@ export const ProfileImportRequest = z.discriminatedUnion("kind", [
   }),
 ]);
 export type ProfileImportRequest = z.infer<typeof ProfileImportRequest>;
+
+/** Only use guarded, additive imports on Hosts that track explicit removals. */
+export function automaticProfileImport(
+  candidate: DiscoveredAccountCandidate,
+): Extract<ProfileImportRequest, { kind: "discovered" }> | null {
+  if (!canAutoAddAccount(candidate)) return null;
+  return {
+    kind: "discovered",
+    candidateId: candidate.id,
+    automatic: true,
+    mode: candidate.recommendedMode,
+    name: candidate.suggestedName,
+    forceOverwrite: false,
+    allowKeychainRead: false,
+    cloneBaseConfig: true,
+    skipProbe: false,
+  };
+}
 
 export const ProfileImportResult = z.object({
   profile: AgentProfile,

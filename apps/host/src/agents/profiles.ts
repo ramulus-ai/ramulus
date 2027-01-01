@@ -1,8 +1,9 @@
 // Opt-in isolated multi-account Agent profiles:
 // - Managed mode: <dataDir>/agent-profiles/<executor>/<profileId>/ (0o700), with optional non-secret base config clone.
 // - External mode: mounts an existing user directory (deletion NEVER touches files on disk).
+import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-import { cp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -10,10 +11,11 @@ import {
   agyHome,
   binaryOverrideVar,
   getAgentManifest,
+  hermesHome,
+  linkHermesInstall,
   parseAgyDirArgs,
-  stripJsonProviderSecrets,
-  stripYamlInlineApiKeys,
 } from "@ramulus/agents";
+import { normalizeWindowsEnv } from "@ramulus/agents/launch";
 import {
   type AccountSummary,
   type AgentProfile,
@@ -33,6 +35,7 @@ import type { SecretVault } from "../security/vault.ts";
 import type { Repo } from "../storage/repo.ts";
 import { CachedFetcher } from "../util/cached-fetcher.ts";
 import { newId } from "../util/ids.ts";
+import { copyProfilePreferences } from "./profile-config.ts";
 
 export const PROFILE_OAUTH_VAULT_NAMESPACE = "profile_oauth";
 
@@ -58,6 +61,11 @@ export function currentProbeQuota(
   const prior = previous.rateLimits;
   if (prior && quotaSubjectMatches(prior, previous) && limits.updatedAt < prior.updatedAt) return false;
   return !unconfirmedQuotaRecovery(previous, limits);
+}
+
+// Remember a removed source without retaining its path, email or credential.
+export function removedProfileSourceKey(executor: string, source: string) {
+  return `profile.removed:${createHash("sha256").update(executor).update("\0").update(source).digest("hex")}`;
 }
 
 export class ProfileError extends Error {
@@ -97,8 +105,16 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
     throw new ProfileError(409, "import_recovery", "Recover the interrupted account import first");
   }
   const manifest = getAgentManifest(profile.executor);
-  const env: Record<string, string> = { ...profile.envOverrides };
+  const env: Record<string, string> = {};
+  const overrides =
+    process.platform === "win32" ? normalizeWindowsEnv(profile.envOverrides ?? {}) : (profile.envOverrides ?? {});
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value !== undefined) env[key] = value;
+  }
   const extraArgs: string[] = [];
+  // The same overlay is used for sign-in, probes, quota reads and turns. A
+  // shared shell key must not win over a selected profile's native store.
+  for (const key of manifest?.nativeEnv.apiKeyEnvVars ?? []) env[key] ??= "";
   if (profile.isolatedHome) {
     env.HOME = profile.directory;
     env.USERPROFILE = profile.directory;
@@ -119,34 +135,27 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
       // Use the CLI's per-directory store consistently for login, probes, quotas and turns.
       env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
       env.ANTIGRAVITY_APP_DATA_DIR = join(profile.directory, "antigravity-cli");
-      env.GEMINI_API_KEY ??= "";
-      env.GOOGLE_API_KEY ??= "";
       env.AGY_ADC_AUTH ??= "false";
     }
     if (profile.executor === "factory-droid") {
       env.USERPROFILE = profile.directory;
-      env.FACTORY_API_KEY ??= "";
     }
     if (profile.executor === "kilo") {
       // Explicit environment paths take precedence over XDG. Do not carry the native account into a profile.
       env.KILO_CONFIG_DIR = join(profile.directory, "config", "kilo");
       env.KILO_DB ??= join(profile.directory, "data", "kilo", "kilo.db");
-      for (const key of [
-        "KILO_CONFIG",
-        "KILO_CONFIG_CONTENT",
-        "KILO_AUTH_CONTENT",
-        "KILO_API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GEMINI_API_KEY",
-        "DEEPSEEK_API_KEY",
-      ])
+      for (const key of ["KILO_CONFIG", "KILO_CONFIG_CONTENT", "KILO_AUTH_CONTENT", "DEEPSEEK_API_KEY"])
         env[key] ??= "";
     }
     if (profile.executor === "minimax-code") {
       env.MCODE_PROVIDER_API_KEY ??= "";
       env.MINIMAX_API_KEY ??= "";
+    }
+    if (profile.executor === "copilot") {
+      env.COPILOT_HOME = join(profile.directory, "config", "copilot");
+    }
+    if (profile.executor === "kiro") {
+      env.KIRO_DATA_DIR = join(profile.directory, "data");
     }
     if (profile.executor === "omp") {
       env.PI_CODING_AGENT_DIR = profile.directory;
@@ -164,34 +173,23 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
   // The caller merges this map over the Host environment. Never inherit the
   // shared CLI's token or an explicit path that bypasses the selected store.
   if (profile.executor === "codex") {
-    env.OPENAI_API_KEY ??= "";
     env.CODEX_API_KEY ??= "";
   }
   if (profile.executor === "claude") {
-    env.ANTHROPIC_API_KEY ??= "";
-    env.ANTHROPIC_AUTH_TOKEN ??= "";
     env.CLAUDE_CODE_OAUTH_TOKEN ??= "";
+    env.ANTHROPIC_CUSTOM_HEADERS ??= "";
+  }
+  if (profile.executor === "claude" || profile.executor === "grok" || profile.executor === "gemini") {
+    for (const flag of manifest?.nativeEnv.cloudAuthEnvVars ?? []) env[flag.envVar] ??= "";
+  }
+  if (profile.executor === "gemini") env.GOOGLE_APPLICATION_CREDENTIALS ??= "";
+  if (profile.executor === "hermes") {
+    env.HERMES_TUI_GATEWAY_URL ??= "";
+    env.HERMES_PROFILE ??= "";
   }
   if (profile.executor === "opencode") {
     env.OPENCODE_CONFIG_DIR = join(profile.directory, "config", "opencode");
-    for (const key of [
-      "OPENCODE_CONFIG",
-      "OPENCODE_CONFIG_CONTENT",
-      "OPENCODE_AUTH_CONTENT",
-      "OPENAI_API_KEY",
-      "ANTHROPIC_API_KEY",
-      "OPENROUTER_API_KEY",
-      "GOOGLE_API_KEY",
-      "GEMINI_API_KEY",
-      "GOOGLE_GENERATIVE_AI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "XAI_API_KEY",
-      "GROQ_API_KEY",
-      "MISTRAL_API_KEY",
-      "AZURE_OPENAI_API_KEY",
-      "AWS_PROFILE",
-      "AWS_ACCESS_KEY_ID",
-    ]) {
+    for (const key of ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT"]) {
       env[key] ??= "";
     }
   }
@@ -274,6 +272,7 @@ export class ProfileService {
   #location(executor: string, profile: AgentProfile | null) {
     const env = this.#getBaseEnv();
     if (executor === "agy" && !profile) return storagePath(parseAgyDirArgs(env).appDataPath);
+    if (executor === "hermes" && !profile) return storagePath(hermesHome(env));
     const manifest = getAgentManifest(executor)?.profile;
     const home = env.HOME || env.USERPROFILE || homedir();
     const shared = manifest?.usesXdg
@@ -368,9 +367,18 @@ export class ProfileService {
     return this.#repo.agentProfile(id);
   }
 
+  // A managed login can predate the CLI installation. Retry only during an
+  // explicit sign-in, without adding filesystem work to ordinary dispatch.
+  async prepareHermesLogin(profile: AgentProfile) {
+    if (profile.executor !== "hermes" || profile.mode !== "managed") return;
+    const expected = join(this.#root, "hermes", profile.id);
+    if (profile.directory !== expected) return;
+    await linkHermesInstall(this.#getBaseEnv(), expected).catch(() => {});
+  }
+
   async create(
     input: AgentProfileCreateInput,
-    opts: { emit?: boolean; stage?: boolean; pending?: boolean } = {},
+    opts: { emit?: boolean; stage?: boolean; pending?: boolean; signal?: AbortSignal | undefined } = {},
   ): Promise<AgentProfile> {
     const active = this.#executors.info(input.executor)?.manifest;
     const custom = active?.tier === "custom";
@@ -426,8 +434,18 @@ export class ProfileService {
           mkdir(join(directory, "cache"), { recursive: true, mode: 0o700 }),
         ]);
       }
+      const env = this.#getBaseEnv();
+      if (manifest?.id === "hermes") {
+        // An installed runtime is independent of the optional preference copy.
+        // Older and standalone Hermes installations have no dependency store.
+        await linkHermesInstall(env, directory).catch(() => {});
+      }
       if (manifest && input.cloneBaseConfig !== false) {
-        clonedFromDefault = await this.#cloneBaseConfig(manifest.id, directory);
+        const home = manifest.id === "agy" ? agyHome(env) : env.HOME || env.USERPROFILE || homedir();
+        const source = manifest.id === "hermes" ? hermesHome(env) : undefined;
+        clonedFromDefault = await copyProfilePreferences(manifest, home, directory, opts.signal, source).catch(
+          () => false,
+        );
       }
     }
 
@@ -448,83 +466,6 @@ export class ProfileService {
     };
     if (!opts.stage) this.#repo.write(() => this.#repo.saveAgentProfile(profile, opts));
     return profile;
-  }
-
-  async #cloneBaseConfig(executor: AgentProfile["executor"], targetRoot: string): Promise<boolean> {
-    const manifest = getAgentManifest(executor);
-    if (!manifest) return false;
-    const baseEnv = this.#getBaseEnv();
-    const home = executor === "agy" ? agyHome(baseEnv) : baseEnv.HOME || baseEnv.USERPROFILE || homedir();
-    const excludeSet = new Set(manifest.profile.cloneExclude.map((x) => x.replaceAll("\\", "/").toLowerCase()));
-
-    let sourceDir: string | null = null;
-    for (const rel of manifest.profile.defaultHomeRelPaths) {
-      const candidate = join(home, ...rel.split("/"));
-      try {
-        if ((await stat(candidate)).isDirectory()) {
-          sourceDir = candidate;
-          break;
-        }
-      } catch {
-        // try next
-      }
-    }
-    if (!sourceDir) return false;
-
-    const destBase = manifest.profile.configSubpath
-      ? join(targetRoot, ...manifest.profile.configSubpath.split("/"))
-      : targetRoot;
-    await mkdir(destBase, { recursive: true, mode: 0o700 });
-
-    let copiedAny = false;
-    for (const item of manifest.profile.cloneInclude) {
-      const normalized = item.replaceAll("\\", "/").toLowerCase();
-      if (excludeSet.has(normalized)) continue;
-      const itemParts = item.split("/");
-      const src = join(sourceDir, ...itemParts);
-      const dst = join(destBase, ...itemParts);
-      try {
-        if (executor === "agy" && normalized === "settings.json") {
-          // A cloned Gemini API key mode prevents a new Google account from signing in.
-          const settings = JSON.parse(stripJsonProviderSecrets(await readFile(src, "utf8")));
-          if (!settings || typeof settings !== "object" || Array.isArray(settings)) continue;
-          delete settings.modelProvider;
-          delete settings.apiKey;
-          delete settings.token;
-          await writeFile(dst, JSON.stringify(settings, null, 2), { mode: 0o600 });
-          copiedAny = true;
-          continue;
-        }
-        await stat(src);
-        await cp(src, dst, {
-          recursive: true,
-          force: true,
-          filter: (p) => {
-            const rel = relative(sourceDir, p).replaceAll("\\", "/").toLowerCase();
-            if (!rel) return true;
-            const segments = rel.split("/");
-            let prefix = "";
-            for (const seg of segments) {
-              if (excludeSet.has(seg)) return false;
-              prefix = prefix ? `${prefix}/${seg}` : seg;
-              if (excludeSet.has(prefix)) return false;
-            }
-            return true;
-          },
-        });
-        if (normalized === "models.yml" || normalized === "models.yaml") {
-          const raw = await readFile(dst, "utf8").catch(() => null);
-          if (raw) await writeFile(dst, stripYamlInlineApiKeys(raw), "utf8");
-        } else if (normalized === "models.json") {
-          const raw = await readFile(dst, "utf8").catch(() => null);
-          if (raw) await writeFile(dst, stripJsonProviderSecrets(raw), "utf8");
-        }
-        copiedAny = true;
-      } catch {
-        // optional config item absent — skip silently
-      }
-    }
-    return copiedAny;
   }
 
   update(id: string, patch: AgentProfileUpdateInput): AgentProfile {
@@ -642,7 +583,7 @@ export class ProfileService {
     };
   }
 
-  async remove(id: string, opts: { emit?: boolean } = {}): Promise<boolean> {
+  async remove(id: string, opts: { emit?: boolean; rollback?: boolean } = {}): Promise<boolean> {
     const existing = this.#repo.agentProfile(id);
     if (!existing) return false;
     this.#checkAccess(existing);
@@ -661,7 +602,18 @@ export class ProfileService {
         "Review conversations, defaults and pools before removing this login.",
       );
     }
-    const remove = () => this.#repo.deleteAgentProfile(id, opts);
+    const remove = () => {
+      if (!opts.rollback) {
+        const source =
+          existing.mode === "external"
+            ? existing.directory
+            : existing.origin === "discovered"
+              ? existing.sourceHint
+              : null;
+        if (source) this.#repo.setKv(removedProfileSourceKey(existing.executor, source), true);
+      }
+      this.#repo.deleteAgentProfile(id, opts);
+    };
     if (existing.vaultSecretBacked) {
       const vault = this.#vault;
       if (!vault) throw new ProfileError(409, "credential_unavailable", "Credential store unavailable");
@@ -742,7 +694,19 @@ export class ProfileService {
           result = await probeProfile.call(auth, env, launch.extraArgs, probeSignal);
         } catch (error) {
           if (opts.quotaStartedAt !== undefined && quotaCurrent?.() === false) throw superseded();
-          throw error;
+          // A user rechecking an auto-discovered folder can race an unavailable CLI.
+          // Leave it unverified and run the usual revision and access checks below.
+          if (
+            !opts.force ||
+            opts.lease ||
+            profile.origin !== "discovered" ||
+            !profile.loginUnconfirmed ||
+            profile.lastAccountSummary ||
+            profile.importRecovery ||
+            error instanceof ProfileError
+          )
+            throw error;
+          result = { state: "unknown", account: null };
         }
         probeSignal.throwIfAborted();
         const current = this.get(id);

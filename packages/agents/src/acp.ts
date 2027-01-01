@@ -119,6 +119,7 @@ import { composeTurnText, isImageAttachment, readImageBase64 } from "./internal/
 import { buildElicitationContent, type ElicitationFieldMeta, parseElicitationForm } from "./internal/elicitation.ts";
 import { AgentError, buildAgentError, classifyFailure, errorMessage, transportLost } from "./internal/errors.ts";
 import { GrokTasks } from "./internal/grok-tasks.ts";
+import { hermesHome } from "./internal/hermes-home.ts";
 import { hermesTasks } from "./internal/hermes-tasks.ts";
 import { IsolationError, isolationFailure } from "./internal/isolation-links.ts";
 import { arr, type JsonObject, num, obj, parseLine, redact, str } from "./internal/json.ts";
@@ -830,7 +831,7 @@ export const geminiConfig: AcpAgentConfig = {
         id: "gemini-oauth",
         stableIdentity: false,
         provider: "google",
-        source: env.GEMINI_CLI_HOME ? "isolated_profile" : "native_store",
+        source: "native_store",
         authKind: endpoint ? "custom_gateway" : "subscription_oauth",
         status: "active",
         email: activeEmail,
@@ -2915,8 +2916,7 @@ class AcpSession implements AgentSession {
         return;
       }
       if (this.#hermesGateway && this.#sessionId) {
-        const home =
-          this.#env.HERMES_HOME?.trim() || join(this.#env.HOME || this.#env.USERPROFILE || homedir(), ".hermes");
+        const home = hermesHome(this.#env);
         this.#taskFiles = new TaskFiles(hermesTasks(home, this.#sessionId), this.#sessionId, (event) =>
           this.#core.emit(event),
         );

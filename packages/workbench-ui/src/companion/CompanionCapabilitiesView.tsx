@@ -8,7 +8,7 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { openExternalUrl } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
-import { ServiceBrandIcon } from "../ui/ServiceBrandIcon.tsx";
+import { ServiceBrandIcon, ServiceBrandSvg } from "../ui/ServiceBrandIcon.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionSkillList } from "./CompanionSkillList.tsx";
 import { sameCompanionRef } from "./companion-ref.ts";
@@ -249,15 +249,14 @@ function CompanionCapabilitiesSection({
 
       <section className="companion-card companion-cfg-section companion-capability-connector">
         <div className="companion-capability-item">
-          <ServiceBrandIcon name="composio" size={30} />
-          <div className="companion-capability-item-copy">
-            <strong>{t("library.connectors.composioTitle")}</strong>
+          <ServiceBrandSvg slug="composio" className="companion-composio-mark" />
+          <div className="companion-composio-copy">
+            <strong>
+              {t("library.connectors.composioTitle")}
+              {reason ? <span>{t(reason)}</span> : null}
+            </strong>
             <span>
-              {reason
-                ? t(reason)
-                : composio?.connected
-                  ? t("library.connectors.connected")
-                  : t("companion.cfg.composioDisconnected")}
+              {composio?.connected ? t("library.connectors.connected") : t("companion.cfg.composioDisconnected")}
             </span>
             {composio?.connected && linkedApps.length > 0 ? (
               <div className="companion-cap-app-chips">

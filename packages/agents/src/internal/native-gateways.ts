@@ -11,6 +11,7 @@ import { type ExecutorId, isLocalMagpieEndpoint } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import { parse as parseYaml } from "yaml";
 import { miniMaxConfigDir } from "./acp-discovery.ts";
+import { hermesHome } from "./hermes-home.ts";
 import { type JsonObject, obj, parseLine, str } from "./json.ts";
 
 const PLACEHOLDER_SECRET_RE =
@@ -80,7 +81,8 @@ function resolveEnvVarRef(raw: string, env: NodeJS.ProcessEnv): boolean {
 
 async function readTextSafe(path: string): Promise<string | null> {
   try {
-    return await readFile(path, "utf8");
+    // Windows editors may prefix JSON or TOML with a UTF-8 byte order mark.
+    return (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
   } catch {
     return null;
   }
@@ -266,53 +268,6 @@ export function parseOmpDefaultProvider(configYaml: string): string | null {
     }
   }
   return null;
-}
-
-/** Strips inline `apiKey` / `api_key` / auth header lines when cloning `models.yml` into an isolated profile. */
-export function stripYamlInlineApiKeys(raw: string): string {
-  return raw
-    .split(/\r?\n/)
-    .filter((line) => {
-      const trimmed = line.trim();
-      if (/^(?:apiKey|api_key|token|authToken)\s*:/i.test(trimmed)) return false;
-      if (/^(?:"?(?:authorization|x-api-key|api-key)"?)\s*:/i.test(trimmed)) return false;
-      return true;
-    })
-    .join("\n");
-}
-
-/** Strips inline `apiKey` / `headers` credentials when cloning Pi `models.json` into an isolated profile. */
-export function stripJsonProviderSecrets(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return raw;
-    const providers = parsed.providers;
-    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
-      const sanitizedProviders: Record<string, unknown> = {};
-      for (const [id, value] of Object.entries(providers as Record<string, unknown>)) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-          const copy = { ...(value as Record<string, unknown>) };
-          delete copy.apiKey;
-          delete copy.api_key;
-          delete copy.token;
-          if (copy.headers && typeof copy.headers === "object" && !Array.isArray(copy.headers)) {
-            const cleanHeaders: Record<string, unknown> = {};
-            for (const [hk, hv] of Object.entries(copy.headers as Record<string, unknown>)) {
-              if (!/^(?:authorization|x-api-key|api-key)$/i.test(hk)) cleanHeaders[hk] = hv;
-            }
-            copy.headers = cleanHeaders;
-          }
-          sanitizedProviders[id] = copy;
-        } else {
-          sanitizedProviders[id] = value;
-        }
-      }
-      return `${JSON.stringify({ ...parsed, providers: sanitizedProviders }, null, 2)}\n`;
-    }
-    return raw;
-  } catch {
-    return raw;
-  }
 }
 
 // ── Claude Code settings.json env block ──
@@ -977,9 +932,8 @@ export async function detectNativeGatewayForExecutor(
       return null;
     }
     case "hermes": {
-      const hermesHome = env.HERMES_HOME?.trim() || join(home, ".hermes");
-      const cfg =
-        (await readTextSafe(join(hermesHome, "config.yaml"))) ?? (await readTextSafe(join(hermesHome, "config.yml")));
+      const dir = hermesHome(env, home);
+      const cfg = (await readTextSafe(join(dir, "config.yaml"))) ?? (await readTextSafe(join(dir, "config.yml")));
       const m = cfg?.match(/^\s*base_url\s*:\s*["']?(https?:\/\/[^"'\s#]+)["']?/m);
       if (m?.[1]) {
         return { baseUrl: m[1], label: safeGatewayOriginLabel(m[1]), provider: "hermes" };

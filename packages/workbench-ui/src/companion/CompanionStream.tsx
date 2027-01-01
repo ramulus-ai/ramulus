@@ -1273,7 +1273,7 @@ function MessageQuote({
 
 /** Keep short pauses quiet. A new public message remounts this indicator,
  * while brief tool calls leave the dots and the last steady label in place. */
-function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
+const CompanionTypingBubble = memo(function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
   const t = useT();
   const [labelPhase, setLabelPhase] = useState<ReplyPhase | null>(null);
   useEffect(() => {
@@ -1295,7 +1295,7 @@ function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
       {!label ? <span className="sr-only">{t("companion.typing.label")}</span> : null}
     </>
   );
-}
+});
 
 export interface CompanionStreamProps {
   hostId: string | null;
@@ -1721,11 +1721,31 @@ export const CompanionStream = memo(function CompanionStream({
     return Math.max(0, total - ch);
   }, [estimateCompanionRow, initialRect.height, items.length]);
 
+  const readingWindow = useRef<{ count: number; rows: number[] } | null>(null);
   // On first load or a send from history the offset still describes the old
   // viewport. Estimate one screen from the tail, then add overscan only once.
   const extractRange = useCallback<typeof defaultRangeExtractor>(
     (range) => {
-      if (!following) return defaultRangeExtractor(range);
+      if (!following) {
+        if (mobile) return defaultRangeExtractor(range);
+        // Mounting a row also invalidates styles in its siblings. Refill
+        // both buffers together, while at least half the overscan remains.
+        const previous = readingWindow.current;
+        const buffer = Math.floor(range.overscan / 2);
+        const first = previous?.rows[0];
+        const last = previous?.rows.at(-1);
+        if (
+          previous?.count === range.count &&
+          first !== undefined &&
+          last !== undefined &&
+          first <= Math.max(0, range.startIndex - buffer) &&
+          last >= Math.min(range.count - 1, range.endIndex + buffer)
+        )
+          return previous.rows;
+        const rows = defaultRangeExtractor(range);
+        readingWindow.current = { count: range.count, rows };
+        return rows;
+      }
       const endIndex = range.count - 1;
       if (range.endIndex === endIndex && (!mobile || viewportHeight.current)) return defaultRangeExtractor(range);
       let startIndex = endIndex;
@@ -1792,7 +1812,7 @@ export const CompanionStream = memo(function CompanionStream({
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     const scroller = scrollRef.current;
-    if (!scroller || tabHidden || scroller.clientHeight <= 0 || atBottomRef.current) return false;
+    if (!scroller || tabHidden || atBottomRef.current || scroller.clientHeight <= 0) return false;
     const scrollOffset = instance.scrollOffset ?? 0;
     const isFirstMeasure = !measuredKeysRef.current.keys.has(item.key);
     measuredKeysRef.current.keys.add(item.key);
@@ -1896,7 +1916,13 @@ export const CompanionStream = memo(function CompanionStream({
   // The tail flows in normal layout. Never use a stale estimate as a height
   // floor after a receipt replaces the outbox or a tall row gets shorter.
   const mountedTail = lastRow?.index === items.length - 1;
-  const lastPin = useRef<{ top: number; height: number; width: number } | null>(null);
+  const lastPin = useRef<{
+    top: number;
+    height: number;
+    width: number;
+    row: HTMLElement | null;
+    rowTop: number;
+  } | null>(null);
   const pinCommittedTail = useCallback(
     (change?: "line" | "outbox" | "reply" | "typing" | "resize") => {
       const el = scrollRef.current;
@@ -1919,8 +1945,17 @@ export const CompanionStream = memo(function CompanionStream({
       // The browser may already have clamped scrollTop after a shrink or
       // a composer fold. Count the net travel once, including that clamp.
       const pinned = el.scrollTop;
-      const distance = pinned - (prev?.top ?? prevScrollTopRef.current);
-      lastPin.current = { top: pinned, height, width };
+      // Re-estimating unmounted history after a pane resize can shift both
+      // the virtual spacer and scrollTop by thousands of pixels. Follow the
+      // previous tail row in layout coordinates, unaffected by its animation.
+      const list = listRef.current;
+      const last = list?.lastElementChild;
+      const row = last instanceof HTMLElement ? last : null;
+      const rowTop = row?.offsetTop ?? 0;
+      const rebase =
+        list && prev?.row?.parentElement === list ? (prev.row === row ? rowTop : prev.row.offsetTop) - prev.rowTop : 0;
+      const distance = pinned - (prev?.top ?? prevScrollTopRef.current) - rebase;
+      lastPin.current = { top: pinned, height, width, row, rowTop };
       prevScrollTopRef.current = pinned;
       const inner = innerRef.current;
       if (!change || !inner || !distance || isKeyboardAnimating() || prefersReducedMotion()) return;
@@ -1935,7 +1970,13 @@ export const CompanionStream = memo(function CompanionStream({
             : change === "typing"
               ? inner.querySelector(".companion-reply-status")
               : null;
-      tailMotion.move(inner, distance, inserted instanceof HTMLElement ? inserted : null, listRef.current);
+      tailMotion.move(
+        inner,
+        distance,
+        inserted instanceof HTMLElement ? inserted : null,
+        listRef.current,
+        change === "resize",
+      );
     },
     [hasNewer, scrollAnchorSeq, tabHidden, tailMotion],
   );
@@ -1981,7 +2022,16 @@ export const CompanionStream = memo(function CompanionStream({
       message.messageId === prev?.message?.messageId &&
       pending === prev.pending &&
       typing === prev.typing;
-    if (observing && !(sameTail && resizeReady.current)) pinCommittedTail(growth);
+    // Matching the outbox with its receipt keeps the bubble in flow. The
+    // observer pins any real height change before paint, including rewraps.
+    // Still pin synchronously for a newly visible typing indicator.
+    const receipt =
+      prev?.pending &&
+      message?.role === "user" &&
+      message.clientCommandId === prev.pending &&
+      pending === undefined &&
+      (typing === undefined) === (prev.typing === undefined);
+    if (observing && !(resizeReady.current && (sameTail || receipt))) pinCommittedTail(growth);
     // The new local bubble owns the send. A receipt replaces it at rest.
     if ((growth === "outbox" || growth === "reply") && following && !tabHidden && !hasNewer && canAnimateStage()) {
       if (growth === "outbox") {
@@ -2303,9 +2353,9 @@ export const CompanionStream = memo(function CompanionStream({
     syncScrollEdges(el);
 
     // Debounce localStorage scroll anchor writes so scrolling never blocks frames on synchronous I/O.
-    const vList = virtualizer.getVirtualItems();
-    const midVirtual = vList[Math.floor(vList.length / 2)];
-    const midItem = midVirtual ? itemsRef.current[midVirtual.index] : null;
+    // The mounted buffers can be asymmetric. Save the visible midpoint.
+    const visible = nearBottom ? null : virtualizer.calculateRange();
+    const midItem = visible ? itemsRef.current[Math.floor((visible.startIndex + visible.endIndex) / 2)] : null;
     const anchorSeq = midItem?.kind === "message" ? midItem.message.seq : null;
     pendingScrollAnchorRef.current = {
       companionId: companion.companionId,
@@ -2636,6 +2686,8 @@ export const CompanionStream = memo(function CompanionStream({
             <div
               ref={listRef}
               style={{
+                // Keep row offsets relative to the list even when it translates.
+                position: "relative",
                 minHeight: mountedTail ? undefined : totalVirtualSize,
                 paddingTop: Math.max(0, before),
                 paddingBottom: after,

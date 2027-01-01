@@ -265,12 +265,16 @@ export interface ComposerProps {
   newDraft?: boolean;
   startLabel?: string;
   contextUsage?: Agent["lastContextUsage"];
-  isolatedProfileName?: string | null;
-  accountNotice?: ReactNode;
   draftAccountPreview?: string | null;
   draftAuth?: import("@ramulus/core").AgentAuthOverride | null | undefined;
+  /** Open the destination picker on submit, keeping the editable draft intact. */
+  onSendReviewRequired?: (() => void) | undefined;
+  onOpenDraftAccounts?: ((anchor: HTMLElement) => void) | undefined;
+  defaultForExecutorPick?: (executor: ExecutorInfo) => string | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
+  /** The welcome card already offers sign-in for this executor. */
+  loginActionVisible?: boolean;
   reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
   reviewAccountSend?: SubmitMeta["reviewAccountSend"];
   onCompact?: (instructions?: string) => Promise<void> | void;
@@ -578,7 +582,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     gates.send.enabled || (exec?.readiness.status === "needs-login" && p.independentCredential === true);
   const probing = exec?.readiness.status === "probing";
   const showProbe = useDelayedPending(probing);
-  const showReadiness = !sendReady && !!exec && (!probing || showProbe);
+  const showReadiness =
+    !sendReady &&
+    !!exec &&
+    (!probing || showProbe) &&
+    !(p.loginActionVisible && exec.readiness.status === "needs-login");
   // Preserve the stored selection (including native nulls). Catalog values are presentation only.
   const selection = p.current ?? prefs;
   const model = resolveModel(exec, selection.model, selection.effort);
@@ -652,6 +660,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const detail = controls.detail;
   const editorTokensRef = useRef<Mention[]>([]);
   const execChipRef = useRef<HTMLButtonElement>(null);
+  // A picker can stay open across a catalog refresh. Use the current draft on activation.
+  const draftAccounts = useRef(p.onOpenDraftAccounts);
+  draftAccounts.current = p.onOpenDraftAccounts;
   const modelChipRef = useRef<ModelChipHandle>(null);
   const permBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -1149,6 +1160,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       return;
     }
     if (!canSend || !execId || preparingTarget.current) return;
+    if (p.onSendReviewRequired && armedCommand?.execution !== "ui_control") {
+      p.onSendReviewRequired();
+      return;
+    }
     const draft = ui.getState().drafts[p.target] ?? "";
     const trimmedSlash = draft.trim();
     // Native command-only runtimes accept different stop verbs. Staging never sends
@@ -1880,13 +1895,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       });
       return;
     }
+    const reviewedDefault = p.defaultForExecutorPick?.(e);
     setPrefs({
+      ...(reviewedDefault && { reviewedDefault }),
       executor: e.id,
       model: preferred.model,
       effort: preferred.effort,
       fast: preferred.fast,
       executorTouched: true,
     });
+    if (p.newDraft && hasSendablePayload && !isVirtualKb && !env.keyboardAware) {
+      requestAnimationFrame(() => editorRef.current?.focus());
+    }
     if (permSurface !== "companion") {
       void updateComposerMemory((prev) =>
         recordExecutorChoice(prev, {
@@ -2131,11 +2151,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             <AutoResumeBar
               bar={p.autoResumeBar}
               live={submission.live}
-              blocked={!!p.blocked}
+              blocked={!!p.blocked || !!p.onSendReviewRequired}
               canSend={gates.send.enabled}
             />
           ) : null}
-          {p.accountNotice}
         </>
       }
       input={{
@@ -2248,15 +2267,16 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             }
           />
         ) : null;
-        const isolatedNode = p.isolatedProfileName ? (
-          <span className="profile-warn-pill" title={t("flow.isolatedBadge", { name: p.isolatedProfileName })}>
-            <Icon name="shield" cls="xs" />
-            <span>{p.isolatedProfileName}</span>
-          </span>
-        ) : null;
         const execNode = (
           <ExecChip
             buttonRef={execChipRef}
+            onOpenAccounts={
+              p.onOpenDraftAccounts
+                ? () => {
+                    if (execChipRef.current) draftAccounts.current?.(execChipRef.current);
+                  }
+                : undefined
+            }
             workspaceId={p.workspaceId}
             executors={executors}
             exec={exec}
@@ -2350,12 +2370,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           onFind: p.onFind,
           permission: permNode,
           mode: goalModeNode,
-          controls: (
-            <>
-              {orchNode}
-              {isolatedNode}
-            </>
-          ),
+          controls: orchNode,
           executor: (
             <>
               {execNode}

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -34,7 +35,8 @@ const fixed = (profile: AgentProfile) => ({
 });
 
 async function fixture(status: "ready" | "needs-login" | "not-installed" = "ready", shared = false) {
-  const home = mkdtempSync(join(tmpdir(), "handoff-"));
+  // Device grants recheck the canonical workspace path. macOS temp roots can be aliases.
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "handoff-")));
   const codex = createControlledAdapter("codex", { ...fullCaps, fork: true });
   if (shared) codex.auth = { pinAccount: (target) => ({ env: { FIXTURE_PIN: target.accountId }, extraArgs: [] }) };
   const probe = codex.probe;
@@ -70,7 +72,7 @@ async function fixture(status: "ready" | "needs-login" | "not-installed" = "read
   );
   cleanup.push(async () => {
     await host.close();
-    rmSync(home, { force: true, recursive: true });
+    await rm(home, { force: true, recursive: true, maxRetries: 5 });
   });
   await host.executors.refresh();
   const repo = host.repo;
@@ -1395,7 +1397,8 @@ describe("carried first message", () => {
     expect(target.steered).toHaveLength(0);
     expect(repo.pendingFollowUps(targetAgentId)).toEqual([item]);
     repo.write(() => host.scheduler.rememberFollowUp(item.id, grant.id));
-    expect((await steer()).status).toBe("accepted");
+    const restored = await steer();
+    expect(restored.status, restored.error?.message).toBe("accepted");
     expect(target.steered).toEqual([
       expect.objectContaining({ text: expect.stringContaining("Device-scoped summary") }),
     ]);

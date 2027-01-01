@@ -7,12 +7,10 @@ import { additionalAcpAgents } from "./acp-agents.ts";
 import { claudeAuthMethods, createClaudeAdapter } from "./claude.ts";
 import { codexAuthMethods, createCodexAdapter } from "./codex.ts";
 import { AGY_API_KEY_MODE_ENV } from "./internal/acp-discovery.ts";
-import {
-  discoverNativeLoopbackGateways,
-  stripJsonProviderSecrets,
-  stripYamlInlineApiKeys,
-} from "./internal/native-gateways.ts";
+import { hermesHome } from "./internal/hermes-home.ts";
+import { discoverNativeLoopbackGateways } from "./internal/native-gateways.ts";
 import { binaryOverrideVar } from "./internal/process.ts";
+import { profileConfigText, stripJsonProviderSecrets, stripYamlInlineApiKeys } from "./internal/profile-config.ts";
 import { createPiAdapter, piAuthMethods } from "./pi.ts";
 import { inspectNativeEnvironment } from "./software/provenance.ts";
 import { fixtureEnv } from "./testing/harness.ts";
@@ -27,6 +25,95 @@ function makeTempDir(prefix: string): string {
   temps.push(dir);
   return dir;
 }
+
+describe("account preferences", () => {
+  it("resolves Hermes platform defaults, release suffixes and explicit homes consistently", () => {
+    const env = { HOME: "home", LocalAppData: "local", HERMES_DATA_DIR_SUFFIX: "-beta" };
+    expect(hermesHome(env, undefined, "win32")).toBe(join("local", "hermes-beta"));
+    expect(hermesHome({ USERPROFILE: "user" }, undefined, "win32")).toBe(join("user", "AppData", "Local", "hermes"));
+    expect(hermesHome(env, undefined, "darwin")).toBe(join("home", ".hermes-beta"));
+    expect(hermesHome({ ...env, HERMES_HOME: "selected" }, undefined, "win32")).toBe("selected");
+  });
+
+  it("does not claim login from a different Hermes data directory", async () => {
+    const root = makeTempDir("hermes-login-");
+    const env = { HOME: root, LOCALAPPDATA: join(root, "local"), XDG_CONFIG_HOME: join(root, "xdg") };
+    const stale = join(env.XDG_CONFIG_HOME, "hermes");
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, ".env"), "NOUS_API_KEY=other-account");
+    const probe = additionalAcpAgents.find((agent) => agent.id === "hermes")!.probeLogin!;
+    expect((await probe("hermes", env)).state).toBe("needs-login");
+    const active = hermesHome(env);
+    mkdirSync(active, { recursive: true });
+    writeFileSync(join(active, ".env"), "OPENROUTER_API_KEY=active-account");
+    const result = await probe("hermes", env);
+    expect(result.auth?.accounts.map((entry) => entry.provider)).toEqual(["openrouter"]);
+  });
+
+  it("retains provider and model names without carrying over auth helpers or embedded credentials", () => {
+    const sanitized = profileConfigText(
+      "settings.json",
+      JSON.stringify({
+        theme: "light",
+        apiKeyHelper: "shared-command",
+        env: { CUSTOM_LOGIN: "shared-login" },
+        providers: [{ name: "demo", options: { api_key: "shared-login", headers: { "X-Service": "shared-login" } } }],
+        models: [{ id: "model", max_tokens: 1024, accessToken: "shared-login" }],
+      }),
+      "claude",
+    );
+    expect(JSON.parse(sanitized!)).toEqual({
+      theme: "light",
+      providers: [{ name: "demo", options: {} }],
+      models: [{ id: "model", max_tokens: 1024 }],
+    });
+  });
+
+  it("preserves Codex login restrictions while stripping inline maps, command credentials and comments", () => {
+    const raw = [
+      'model = "demo" # old-login',
+      'forced_chatgpt_workspace_id = "required-workspace"',
+      "[shell_environment_policy]",
+      'inherit = "none"',
+      'set = { CUSTOM = "old-login" }',
+      "[model_providers.work]",
+      'experimental_bearer_token = "old-login"',
+      'http_headers = { Authorization = "old-login" }',
+      "[mcp_servers.docs]",
+      'command = "docs"',
+      'env = { CUSTOM = "old-login" }',
+    ].join("\n");
+    const result = profileConfigText("config.toml", raw, "codex");
+    expect(result).toContain('model = "demo"');
+    expect(result).toContain('forced_chatgpt_workspace_id = "required-workspace"');
+    expect(result).toContain('inherit = "none"');
+    expect(result).toContain('command = "docs"');
+    expect(result).not.toContain("old-login");
+  });
+
+  it("accepts JSONC comments and multiline YAML and strips nested key values before serialization", () => {
+    expect(JSON.parse(stripJsonProviderSecrets('\uFEFF[{"id":"demo",/* private */"apiKey":"old-login",}]'))).toEqual([
+      { id: "demo" },
+    ]);
+    const yaml = stripYamlInlineApiKeys(
+      "providers:\n  demo:\n    api_key: |\n      old-login\n    headers: {custom: old-login}\n    model: default\n",
+    );
+    expect(yaml).toContain("model: default");
+    expect(yaml).not.toContain("old-login");
+  });
+
+  it.each([
+    ["models.json", '{"apiKey":"old-login"'],
+    ["mcp.json", '{"args":["--token","old-login"]}'],
+    ["opencode.jsonc", '{"url":"https://user:old-login@example.test"}'],
+    ["config.toml", 'api_key = "old-login'],
+    ["models.yml", "token: [old-login"],
+    ["settings.yaml", "theme: blue\n---\napi_key: old-login"],
+    ["settings.yaml", "api_key: &login old-login\nmodel: *login"],
+  ])("omits unsafe or malformed %s instead of copying raw text", (name, raw) => {
+    expect(profileConfigText(name, raw)).toBeNull();
+  });
+});
 
 describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
   it("exposes complete auth method metadata across Codex, Claude, Pi, Gemini, OpenCode, and additional ACP agents", () => {
@@ -98,6 +185,35 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     const adapter = id === "claude" ? createClaudeAdapter({ env }) : createCodexAdapter({ env });
     return adapter.probe();
   }
+
+  it("keeps Claude's configured CLI directory on the shared login and identifies shell keys separately", async () => {
+    const shared = await probeStatus("claude", {});
+    expect(shared.auth?.accounts).toMatchObject([{ source: "native_store", isActive: true }]);
+    const shell = await probeStatus("claude", { ANTHROPIC_API_KEY: "fixture-key" });
+    expect(shell.auth?.accounts).toMatchObject([{ source: "host_env", isActive: true }]);
+  }, 20_000);
+
+  it("keeps Pi's configured CLI directory on the shared login", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs");
+    temps.push(fx.dir);
+    const dir = fx.env.PI_CODING_AGENT_DIR!;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ prov: { type: "api_key", key: "fixture-key" } }));
+    const result = await createPiAdapter({ env: fx.env }).probe();
+    expect(result.auth?.accounts).toContainEqual(
+      expect.objectContaining({ provider: "prov", source: "native_store", isActive: true }),
+    );
+  }, 20_000);
+
+  it("keeps Gemini OAuth in a configured CLI home on the shared login", async () => {
+    const home = makeTempDir("gemini-shared-");
+    mkdirSync(join(home, ".gemini"));
+    writeFileSync(join(home, ".gemini", "oauth_creds.json"), "{}");
+    const result = await geminiConfig.probeLogin!("gemini", { GEMINI_CLI_HOME: home });
+    expect(result.auth?.accounts).toMatchObject([
+      { source: "native_store", authKind: "subscription_oauth", isActive: true },
+    ]);
+  });
 
   it.each(["claude", "codex"] as const)(
     "treats Windows logged-out exit 1 as a sign-in request for %s",
@@ -515,15 +631,15 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     const qoderCfg = additionalAcpAgents.find((c) => c.id === "qoder")!;
     const devinCfg = additionalAcpAgents.find((c) => c.id === "devin")!;
 
-    const qoderApiKey = await qoderCfg.probeLogin!("/bin/true", { QODER_API_KEY: "qdr_test" });
+    const qoderApiKey = await qoderCfg.probeLogin!(process.execPath, { QODER_API_KEY: "qdr_test" });
     expect(qoderApiKey.state).toBe("ready");
     expect(qoderApiKey.auth?.canLogout).toBe(false);
 
-    const devinApiKey = await devinCfg.probeLogin!("/bin/true", { DEVIN_API_KEY: "apk_test" });
+    const devinApiKey = await devinCfg.probeLogin!(process.execPath, { DEVIN_API_KEY: "apk_test" });
     expect(devinApiKey.state).toBe("ready");
     expect(devinApiKey.auth?.canLogout).toBe(false);
 
-    const fakeQoder = join(dir, "qodercli");
+    const fakeQoder = join(dir, "qodercli.mjs");
     writeFileSync(
       fakeQoder,
       `#!/usr/bin/env node
@@ -547,7 +663,7 @@ console.log(JSON.stringify({ logged_in: true, email: "qoder@example.com", plan: 
     expect(qoderReport.auth?.canLogout).toBe(true);
     expect(qoderReport.auth?.accounts[0]).toMatchObject({ email: "qoder@example.com", plan: "Pro" });
 
-    const fakeDevin = join(dir, "devin");
+    const fakeDevin = join(dir, "devin.mjs");
     writeFileSync(
       fakeDevin,
       `#!/usr/bin/env node
@@ -680,7 +796,7 @@ console.log("Logged in (via Devin).\\n  Email: devin@example.com\\n  Tier: Devin
       join(isoKimi, "config.toml"),
       '[providers."managed:kimi-code"]\ntype = "kimi"\napi_key = ""\n\n[providers."managed:kimi-code".oauth]\nstorage = "file"\nkey = "oauth/kimi-code"\n',
     );
-    const fakeKimi = join(dir, "kimi");
+    const fakeKimi = join(dir, "kimi.mjs");
     writeFileSync(
       fakeKimi,
       `#!/usr/bin/env node
@@ -863,7 +979,7 @@ console.log("managed:kimi-code  type=kimi  models=0  source=oauth");
     mkdirSync(join(home, ".claude"), { recursive: true });
     writeFileSync(
       join(home, ".claude", "settings.json"),
-      JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", ANTHROPIC_AUTH_TOKEN: "mp_tok" } }),
+      `\uFEFF${JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", ANTHROPIC_AUTH_TOKEN: "mp_tok" } })}`,
     );
     mkdirSync(join(home, ".codex"), { recursive: true });
     writeFileSync(join(home, ".codex", "config.toml"), 'openai_base_url = "http://127.0.0.1:3425/backend-api/codex"\n');

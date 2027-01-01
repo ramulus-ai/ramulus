@@ -300,6 +300,9 @@ catalogs:
     sherpa-onnx-win-x64:
       specifier: 2.0.4
       version: 2.0.4
+    smol-toml:
+      specifier: 1.9.1
+      version: 1.9.1
     strip-json-comments:
       specifier: 5.1.0
       version: 5.1.0
@@ -758,6 +761,9 @@ importers:
       '@ramulus/core':
         specifier: workspace:*
         version: link:../core
+      smol-toml:
+        specifier: 'catalog:'
+        version: 1.9.1
       strip-json-comments:
         specifier: 'catalog:'
         version: 5.1.0

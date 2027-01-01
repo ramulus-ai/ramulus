@@ -1,5 +1,4 @@
 import { type ConnectionStatus, HostRequestError, type HostState, type HostStore } from "@ramulus/client";
-import type { AccountSummary } from "@ramulus/core";
 import { useCallback, useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useVisibleHostTree } from "../../host.tsx";
@@ -9,7 +8,6 @@ import {
   EMPTY_AGENT_PROFILES,
   EMPTY_EXECUTOR_BINDINGS,
   EMPTY_VAULT_CREDENTIALS,
-  nativeAccountSubject,
 } from "./agent-auth.ts";
 
 type ReadStatus = "loading" | "failed" | "forbidden" | "ready";
@@ -108,30 +106,4 @@ export function useConversationAccounts(
       pools: EMPTY_ACCOUNT_POOLS,
     };
   return { ...data, status, retry };
-}
-
-/** A late digest must never unlock a different Host, executor, or login. */
-export function useNativeSubject(scope: string, executor: string, account: AccountSummary | null, pinned: boolean) {
-  const [proof, setProof] = useState<{
-    scope: string;
-    executor: string;
-    account: AccountSummary;
-    pinned: boolean;
-    subject: string | null;
-  }>();
-  useEffect(() => {
-    if (!account) return;
-    let current = true;
-    void nativeAccountSubject(executor, account, pinned)
-      .catch(() => null)
-      .then((subject) => {
-        if (current) setProof({ scope, executor, account, pinned, subject });
-      });
-    return () => {
-      current = false;
-    };
-  }, [scope, executor, account, pinned]);
-  return proof?.scope === scope && proof.executor === executor && proof.account === account && proof.pinned === pinned
-    ? proof.subject
-    : undefined;
 }

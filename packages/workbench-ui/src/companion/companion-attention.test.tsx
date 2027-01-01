@@ -145,6 +145,7 @@ describe("visible Companion attention", () => {
     vi.stubGlobal("cancelAnimationFrame", (key: number) => queue.delete(key));
     const { container, unmount } = render(
       <div data-companion-space="shared">
+        <div className="companion-stream-scroll" />
         <div className="companion-activity-label" data-phase="working" />
         {[52, 40].map((size) => (
           <CompanionAvatar
@@ -178,7 +179,12 @@ describe("visible Companion attention", () => {
     expect(measure).toHaveBeenCalledTimes(2);
     for (let i = 0; i < 60; i++) advance();
     expect(queue.size).toBe(0);
-    expect(measure).toHaveBeenCalledTimes(2);
+    fireEvent.scroll(container.querySelector(".companion-stream-scroll")!);
+    expect(queue.size).toBe(0);
+    fireEvent.scroll(container.firstElementChild!);
+    expect(queue.size).toBe(1);
+    advance();
+    expect(measure).toHaveBeenCalledTimes(3);
     unmount();
   });
 

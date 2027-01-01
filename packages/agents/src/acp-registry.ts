@@ -421,9 +421,13 @@ export async function installAcpRegistryBinary(options: {
     }
 
     const env = options.env ?? process.env;
+    // Git Bash's GNU tar treats drive letters as remote hosts and cannot read ZIP.
+    // Use Windows' bundled bsdtar regardless of the Agent's PATH.
+    const tar =
+      process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
     if (isZip) {
       if (process.platform === "win32") {
-        const listRes = await runCommand("tar", ["-tf", archivePath], {
+        const listRes = await runCommand(tar, ["-tf", archivePath], {
           env,
           timeoutMs: 30_000,
           ...(options.signal ? { signal: options.signal } : {}),
@@ -436,7 +440,7 @@ export async function installAcpRegistryBinary(options: {
         for (const line of listRes.stdout.split(/\r?\n/)) {
           if (line.trim()) assertSafeArchiveEntry(line);
         }
-        const res = await runCommand("tar", ["-xf", archivePath, "-C", extractDir], {
+        const res = await runCommand(tar, ["-xf", archivePath, "-C", extractDir], {
           env,
           timeoutMs: 60_000,
           ...(options.signal ? { signal: options.signal } : {}),
@@ -465,7 +469,7 @@ export async function installAcpRegistryBinary(options: {
       }
     } else {
       const listFlag = isTarGz ? "-tzf" : isTarXz ? "-tJf" : "-tf";
-      const listRes = await runCommand("tar", [listFlag, archivePath], {
+      const listRes = await runCommand(tar, [listFlag, archivePath], {
         env,
         timeoutMs: 30_000,
         ...(options.signal ? { signal: options.signal } : {}),
@@ -475,7 +479,7 @@ export async function installAcpRegistryBinary(options: {
         if (line.trim()) assertSafeArchiveEntry(line);
       }
       const extractFlag = isTarGz ? "-xzf" : isTarXz ? "-xJf" : "-xf";
-      const exRes = await runCommand("tar", [extractFlag, archivePath, "-C", extractDir], {
+      const exRes = await runCommand(tar, [extractFlag, archivePath, "-C", extractDir], {
         env,
         timeoutMs: 60_000,
         ...(options.signal ? { signal: options.signal } : {}),

@@ -52,7 +52,7 @@ const SHA256_K = new Uint32Array([
   0xc67178f2,
 ]);
 
-function sha256PureJs(data: ArrayBuffer): string {
+export function sha256HexSync(data: ArrayBuffer): string {
   const bytes = new Uint8Array(data);
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
@@ -126,7 +126,7 @@ export async function sha256Hex(data: ArrayBuffer): Promise<string> {
     const hash = await globalThis.crypto.subtle.digest("SHA-256", data);
     return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
   }
-  return sha256PureJs(data);
+  return sha256HexSync(data);
 }
 
 function inferImageMime(file: File | Blob, name: string): string {

@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import type { ExecutorId, LibrarySyncKind } from "@ramulus/core";
 import { miniMaxConfigDir } from "./internal/acp-discovery.ts";
+import { hermesHome } from "./internal/hermes-home.ts";
 import { collectExtraUserBinDirs, readPathEnv } from "./internal/process.ts";
 import { isWindowsLauncher, windowsCandidates, windowsDirectories, windowsEnv } from "./internal/windows-launch.ts";
 
@@ -122,6 +123,8 @@ export const NATIVE_SYNC_PATH_ENV_VARS = [
   "KIMI_CODE_HOME",
   "CODEBUDDY_CONFIG_DIR",
   "HERMES_HOME",
+  "HERMES_DATA_DIR_SUFFIX",
+  "LOCALAPPDATA",
   "DSH_HOME",
   "OMP_AGENT_DIR",
 ] as const;
@@ -129,8 +132,9 @@ export const NATIVE_SYNC_PATH_ENV_VARS = [
 /** Returns a shallow copy of `env` with native Agent path override variables removed so a custom `home` stays isolated. */
 export function stripNativeSyncPathEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = { ...env };
-  for (const key of NATIVE_SYNC_PATH_ENV_VARS) {
-    delete next[key];
+  const overrides = new Set<string>(NATIVE_SYNC_PATH_ENV_VARS);
+  for (const key of Object.keys(next)) {
+    if (overrides.has(process.platform === "win32" ? key.toUpperCase() : key)) delete next[key];
   }
   return next;
 }
@@ -209,7 +213,7 @@ function kiloDir(home: string, env: NodeJS.ProcessEnv) {
   return env.KILO_CONFIG_DIR?.trim() || join(xdgConfig(home, env), "kilo");
 }
 function hermesDir(home: string, env: NodeJS.ProcessEnv): string {
-  return env.HERMES_HOME?.trim() || join(home, ".hermes");
+  return hermesHome(env, home);
 }
 
 function dshDir(home: string, env: NodeJS.ProcessEnv): string {

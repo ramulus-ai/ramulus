@@ -24,7 +24,6 @@ export function DraftPage({
   opening,
   welcome,
   composer,
-  notice,
   wrapRef,
   className,
   children,
@@ -32,7 +31,6 @@ export function DraftPage({
   opening?: React.ComponentProps<typeof OpeningPrompt> | undefined;
   welcome: React.ReactNode;
   composer: React.ReactNode;
-  notice?: React.ReactNode;
   wrapRef?: React.RefObject<HTMLDivElement | null>;
   className?: string;
 }>) {
@@ -40,7 +38,6 @@ export function DraftPage({
     <div className={opening ? "conv" : `scroll new-agent-scroll${className ? ` ${className}` : ""}`}>
       <div ref={wrapRef} data-shell-swipe="reading" className={opening ? "conv" : "newwrap"}>
         {opening ? <OpeningPrompt {...opening} /> : welcome}
-        {notice}
         {composer}
         {children}
       </div>

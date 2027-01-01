@@ -94,7 +94,9 @@ Host 发现兼容的本地 SDK 镜像后，用 `avdmanager` 创建全新设备�
 
 默认池的普通额度用尽时，模型目录探测仍可使用经核实、且指定模型或模型系列当前确有余量的订阅。此次检查不创建租约，也不借其他模型的许可使用按量备用。精确型号的限制仅对该型号生效。实际派发时重新核对所请求的模型。直接指定账号时，同样核对归属于该账号的全局拒绝、消费限制和所选模型已耗尽的窗口。待复查的额度即使没有已知的重置时间，仍按限流处理。
 
-在隔离档案内探测时，Host 将该目录的账号标为 `isolated_profile`，通过档案展示额度。工作区或账号池指定共享登录时，须先取得对应的共享登录探测结果。仍可显式选择档案启动。
+单独检查某个账号时，Host 将对应目录中的登录标为 `isolated_profile`，并单独展示额度。工作区或账号池指定共享登录时，须先取得对应的共享登录探测结果。用户仍可明确指定单独保存的账号启动。
+
+新建由 Host 管理的 Hermes 账号或重新登录时，Host 可链接原有的 `installs` 目录，让命令行加载已安装的依赖。已有文件会保留，指向别处的依赖目录会跳过。Host 不会在外部账号目录中创建链接。发送消息无需等待这一步。
 
 新建对话时，主机会计入已接纳但尚未派发的新建和续发请求。主机在内存中暂存分配结果，事务回滚、取消或开始派发时释放，固定租约前再次核对成员及修订。只有派发才推进轮转。手动解除冷却后保留上次派发时间，成员进入待复查状态，重新确认可用后才参与分配。活动租约占用的成员不能移除或替换，等待用户决定和轮次结果未知时也适用。仍可改名或调整顺序。已分配的成员停用、被移除或替换、按量凭据发生变更或失去验证、缺少按量许可、超出许可范围或许可附带主机无法执行的费用上限时，空闲对话须先核对账号。凭据变更后，即使重新核实为同一计费主体，原许可也不会自动续用。主机在写入消息和启动轮次前拒绝此次续发。
 
@@ -679,7 +681,7 @@ Host 启动后和每十分钟维护时，都会检查搜索索引的表结构和
 - **统一对话分叉、复制上下文与会话中途切换执行器（`src/application/agents/fork.ts`、`src/application/agents/executor-switch.ts`、`src/application/agents/context-bundle.ts`）**：在支持的执行器上提供头部与指定轮次的原生分叉（含针对 Claude Code 免疫父会话漂移的延迟原生落盘方案）；当原生分叉不可用时确定性回退至 `context_carry` 分叉（支持发送前切换执行器、`agent.carriedContext.update` 以及首轮一次性 `<carried_context>` 注入）；支持就地会话中途切换执行器（`agent.switchExecutor`、按执行器持久化 `agent_native_sessions` 与历史去重、按需暂存、支持过期会话自动回退的 `fresh`/`resume_delta`/`resume_exact` 模式、`skipContext` 以及零成本 `item.removed` 撤销），并提供零 LLM 消耗的 `GET /api/agents/:id/context-bundle`（`compact`/`standard`/`full`）。详见[对话分叉与复制上下文架构设计](../../docs/zh-CN/architecture/fork-and-context-carry.md)。
   - Host 等待独立分叉会话关闭后才提交子 Agent。Codex 使用独立的 `thread/fork` 进程，父会话保持可用。关闭失败或超时会拒绝命令。详见[分叉交接与恢复](../../docs/zh-CN/architecture/fork-and-context-carry.md)。
 - **上下文透视与同步压缩（`src/application/agents/context-detail.ts`、`src/application/agents/runtime.ts`）**：`GET /api/agents/:id/context-detail` 汇总启动冻结的 `LibraryAdoption`、工作区与全局规则（含 `.claude/rules/*.md` 与 `.clinerules/*.md`）、MCP/Hook 状态、SQLite `turn_usage`，并诚实标注各外部执行器的 `instructionDelivery` 注入通道。`agent.compact` 拦截 0 轮空会话；在空闲时标记 `Agent.compacting`、等待适配器压缩完成与事件泵事务落盘（`context.compacted` 记录与更新后的 `usage`）并在命令回执中返回结构化的 `{ compacted, tokensBefore?, tokensAfter?, summary? }` 指标；在运行中调用时则原子追加持久化 `follow_up`（`action: "compact"`）并返回 `{ queued: "true", followUpId }`，在当前回合正常结束后自动优先于后续排队消息执行压缩（停止、失败或重启时安全暂挂，可通过 `agent.followUp.continue` 继续）。
-- **多账号发现、RT/长效令牌安全导入与账号池自动切号（`src/agents/profile-discovery.ts`、`src/agents/profile-import.ts`、`src/agents/account-pools.ts`、`src/application/agents/auth-resolver.ts`、`src/application/agents/runtime.ts`）**：本机发现仅扫描白名单内的 Codex、Claude Code、CodexBar 与 Antigravity 目录且绝不静默弹出系统钥匙串授权（仅在显式 `allowKeychainRead: true` 时读取）。凭据导入校验 Refresh Token 存在性（拒绝无 RT 的纯短效 Access Token），将 Claude `sk-ant-oat…` 长效令牌加密存入 Host `SecretVault`（`profile_oauth` 命名空间，运行时仅经 `CLAUDE_CODE_OAUTH_TOKEN` 注入），内置防旧覆新校验（`409 older_credential`）与验活失败原子回滚（`422 credential_invalid`）。`AccountPoolService` 托管异构账号池（`isolated_profile`、`native_default`、`host_credential`），支持会话级粘性 `Agent.poolLease`（保护 Prompt Cache）、跨重启持久化冷却、无副作用同轮无感重试、轮次中途撞限流/鉴权失效时的 `carried_context` 自动携带上下文续跑（严格不因全局 `overloaded` 切号）、Claude `rate_limit_event` 被动写回，以及管理员/人类操作者独占边界（`Ramulus-Agent` 返回 `403`）。
+- **多账号发现、RT/长效令牌安全导入与账号池自动切号（`src/agents/profile-discovery.ts`、`src/agents/profile-import.ts`、`src/agents/account-pools.ts`、`src/application/agents/auth-resolver.ts`、`src/application/agents/runtime.ts`）**：主机入口在启动后和每十分钟的维护任务中安排独立的文件扫描。目录名支持连字符和下划线，例如 `~/.codex-work` 和 `~/.claude_personal`。不同组织可能共用邮箱，主机按规范路径对目录去重。符合条件的 Codex 和 Claude Code 独立目录直接挂载，支持的 CodexBar、cswap 和 Antigravity 导出文件导入托管档案。每轮预算一分钟，单次身份检查限时八秒。首次检查未得到结果时，后续只重试未被修改的原档案，重启后仍然有效。用户主动移除来源时将其摘要写入 `host_kv`。新增登录保留原有默认账号、账号池和会话。发现接口仍然只读。后台扫描跳过钥匙串，读取其中的凭据需要显式传入 `allowKeychainRead: true`。凭据导入校验 Refresh Token 存在性（拒绝无 RT 的纯短效 Access Token），将 Claude `sk-ant-oat…` 长效令牌加密存入 Host `SecretVault`（`profile_oauth` 命名空间，运行时仅经 `CLAUDE_CODE_OAUTH_TOKEN` 注入），内置防旧覆新校验（`409 older_credential`）与验活失败原子回滚（`422 credential_invalid`）。`AccountPoolService` 托管异构账号池（`isolated_profile`、`native_default`、`host_credential`），支持会话级粘性 `Agent.poolLease`（保护 Prompt Cache）、跨重启持久化冷却、无副作用同轮无感重试、轮次中途撞限流/鉴权失效时的 `carried_context` 自动携带上下文续跑（严格不因全局 `overloaded` 切号）、Claude `rate_limit_event` 被动写回，以及管理员/人类操作者独占边界（`Ramulus-Agent` 返回 `403`）。
 - **Peer Host 与跨机调度（`src/connections/peers.ts`）**：注册已配对 Peer Host（复用设备邀请/授权验证体系），缓存实时容量快照（`/api/capacity`），默认禁止未经显式启用的跨 Host 令牌转发，并以诚实的离线/不可达状态持久化记录远程委派引用。详见[Skill + CLI 能力注入架构](../../docs/zh-CN/architecture/skill-cli-system.md)。
 
 - Host 将压缩边界与 Agent 的上下文用量一起保存，清除尚待写入的压缩前用量，并在计算当前窗口时排除同一轮中压缩前的内容。历史轮次仍保留原始用量。
@@ -802,6 +804,10 @@ Host 在投影额度时记录 `x-ramulus-seq`，适用于额度列表和含额�
 导入 Antigravity 需要适配器能独立核实活动的隔离账号。不满足条件时，主机会在读取钥匙串密钥或写入档案前返回 `profile_identity_unsupported`。已有的待确认导入仍会阻止派发，并保留回滚入口。
 
 针对同一隔离账号配置档的并发探测会共享同一次原生探测；Host 在保存账号摘要前会复核该配置档依然存在且与被探测配置一致。
+
+后台检查中断后，运行中的主机下次会从尚未检查的来源继续，重试前会重新核实条件。某个账号检查失败时，其他账号和当前对话仍可继续使用。
+
+创建账号并沿用偏好时，主机会跳过链接、私有登录存储和无法解析的配置。写入新文件前会移除 JSON、JSONC、YAML 和 TOML 中已知的登录字段。每个文件最多 1 MiB，共计最多 16 MiB、2,048 个条目、16 层路径。指令和技能脚本属于用户内容，主机无法识别任意文本或代码中的所有秘密信息。
 
 隔离账号登录结束后，Host 会让旧检测失效，重新检查选定档案。检测失败或结果不确定时，不会确认登录成功。默认 CLI 账号未登录时，已验证且可用的隔离账号仍可发起对话。指定档案缺失或与 Agent 不匹配时，Host 会停止派发，避免使用其他账号。
 

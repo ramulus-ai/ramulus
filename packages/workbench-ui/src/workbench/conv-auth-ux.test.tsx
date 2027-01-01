@@ -1079,19 +1079,22 @@ describe("Conversation billing and account assignments", () => {
       organizationId: account.organizationId,
       workspaceAccountId: account.workspaceAccountId,
     };
-    const subject = (await nativeAccountSubject(agent.executor, account, true))!;
+    const subject = nativeAccountSubject(agent.executor, account, true)!;
     agent.accountHistory = { ...agent.accountHistory!, subject, lease: null, reference: null, revision: null };
-    const check = (nativeSubject: string | null) => resolveAgentAuthFromApi(api, agent, { nativeSubject });
-    expect(check(subject)).toMatchObject({ independentCredential: true, reviewRequired: false });
-    expect(check("other")).toMatchObject({ independentCredential: false, reviewRequired: true });
-    expect(check(null).independentCredential).toBe(false);
+    const check = () => resolveAgentAuthFromApi(api, agent);
+    expect(check()).toMatchObject({ independentCredential: true, reviewRequired: false });
+    agent.accountHistory.subject = "other";
+    expect(check()).toMatchObject({ independentCredential: false, reviewRequired: true });
+    agent.accountHistory.subject = subject;
+    exec.auth.accounts = [{ ...account, stableIdentity: false }];
+    expect(check().independentCredential).toBe(false);
     exec.auth.accounts = [{ ...account, status: "rate_limited" }];
-    expect(check(subject).independentCredential).toBe(false);
+    expect(check().independentCredential).toBe(false);
     exec.auth.accounts = [account, account];
-    expect(check(subject).independentCredential).toBe(false);
+    expect(check().independentCredential).toBe(false);
     exec.auth.accounts = [account];
     exec.auth.canPinAccount = false;
-    expect(check(subject).independentCredential).toBe(false);
+    expect(check().independentCredential).toBe(false);
   });
 
   it("checks the shared Host subject before sending, including same-name replacement, organization and workspace drift", async () => {
@@ -1113,32 +1116,75 @@ describe("Conversation billing and account assignments", () => {
     const tuple = [original.provider, original.id, original.workspaceAccountId, original.organizationId];
     const subject = hash([agent.executor, "native_default", null, hash(tuple)]);
     agent.accountHistory = { ...agent.accountHistory!, subject, lease: null, reference: null, revision: null };
-    expect(await nativeAccountSubject(agent.executor, original, true)).toBe(
+    expect(nativeAccountSubject(agent.executor, original, true)).toBe(
       hash([agent.executor, `native:${JSON.stringify(tuple)}`, null, null]),
     );
-    const evaluate = async (accounts: (typeof original)[]) => {
-      exec.auth = { ...exec.auth!, accounts, activeAccountId: accounts[0]!.id };
-      const auth = resolveAgentAuthFromApi(api, agent);
-      const nativeSubject = await nativeAccountSubject(auth.execRawId, auth.nativeSelection, auth.pinnedNative);
-      return resolveAgentAuthFromApi(api, agent, { nativeSubject });
+    const evaluate = (accounts: (typeof original)[]) => {
+      exec.auth = { ...exec.auth!, accounts, activeAccountId: accounts[0]?.id ?? null };
+      return resolveAgentAuthFromApi(api, agent);
     };
-    expect((await evaluate([original])).handoffRequired).toBe(false);
-    expect(resolveAgentAuthFromApi(api, agent).handoffRequired).toBe(false);
+    expect(evaluate([original]).handoffRequired).toBe(false);
+    expect(evaluate([]).handoffRequired).toBe(true);
     for (const changes of [
       { id: "b" },
       { organizationId: "org-b" },
       { workspaceAccountId: "workspace-b" },
       { stableIdentity: false },
     ]) {
-      expect((await evaluate([{ ...original, ...changes }])).handoffRequired).toBe(true);
+      expect(evaluate([{ ...original, ...changes }]).handoffRequired).toBe(true);
     }
-    expect((await evaluate([original, original])).handoffRequired).toBe(true);
+    expect(evaluate([original, original]).handoffRequired).toBe(true);
     const newAgent = vi.fn();
     Object.assign(api, { actions: { newAgent } });
     confirm.mockResolvedValue(true);
     expect(await applyAgentAuthOverride(api, agent, null, null)).toBe(false);
     expect(newAgent).toHaveBeenCalledWith(agent.workspaceId, { blank: true });
     expect(command).not.toHaveBeenCalled();
+  });
+
+  it("matches shared routes without promoting an unverified identity to handoff permission", async () => {
+    const { agent, api, binding, confirm, executors, profile, resolve } = await setup();
+    const exec = executors.find((row) => row.id === agent.executor)!;
+    const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
+    const shared = hash([exec.id, "native_default", null, null]);
+    const login = { ...profile.lastAccountSummary!, source: "native_store" as const, isActive: true };
+    agent.poolLease = null;
+    binding.target = { kind: "native_default" };
+    agent.accountHistory = {
+      executor: exec.id,
+      subject: shared,
+      lease: null,
+      reference: null,
+      organization: null,
+      revision: null,
+    };
+    exec.auth = { ...exec.auth!, state: "authenticated", accounts: [], activeAccountId: null };
+    expect(resolve().reviewRequired).toBe(false);
+    // Re-selecting the same default in the recovery menu is not a transfer.
+    expect(await applyAgentAuthOverride(api, agent, null, null)).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    exec.auth.accounts = [{ ...login, stableIdentity: false }];
+    expect(resolve().reviewRequired).toBe(false);
+    expect(nativeAccountSubject(exec.id, exec.auth.accounts[0]!, true)).toBeNull();
+    for (const state of ["partial", "unknown"] as const) {
+      exec.auth.state = state;
+      expect(resolve().reviewRequired).toBe(false);
+    }
+    exec.auth.activeAccountId = "other";
+    expect(resolve().reviewRequired).toBe(true);
+    exec.auth.activeAccountId = null;
+    exec.auth.state = "authenticated";
+    exec.auth.accounts.push({ ...login, stableIdentity: false });
+    expect(resolve().reviewRequired).toBe(true);
+    const legacy = { ...login };
+    delete legacy.stableIdentity;
+    exec.auth.accounts = [legacy];
+    expect(resolve().reviewRequired).toBe(true);
+    const identity = hash([login.provider, login.id, login.workspaceAccountId, login.organizationId]);
+    agent.accountHistory.subject = hash([exec.id, "native_default", null, identity]);
+    expect(resolve().reviewRequired).toBe(false);
+    exec.auth.accounts = [{ ...legacy, id: "another" }];
+    expect(resolve().reviewRequired).toBe(true);
   });
 
   it("shows a short notice only for an actual limit on the chosen model or a possible charge", async () => {
@@ -1529,6 +1575,92 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
     fireEvent.click(structTab);
   }
 
+  it.each(["ready", "delayed", "failed", "metered", "changed"] as const)(
+    "only interrupts a shared-login reply for a changed destination (%s)",
+    async (scenario) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await client.snapshot();
+      const agent = snapshot.agents.find((row) => row.id === "a-theme")!;
+      const exec = snapshot.executors.find((row) => row.id === agent.executor)!;
+      const metered = scenario === "metered";
+      const account = { ...exec.auth!.accounts[0]!, authKind: "api_key" as const, stableIdentity: false };
+      exec.auth = {
+        ...exec.auth!,
+        state: "authenticated",
+        accounts: metered ? [account] : [],
+        activeAccountId: metered ? account.id : null,
+      };
+      exec.accountLifecycle = { reviewedBindings: true };
+      const subject = createHash("sha256")
+        .update(JSON.stringify([exec.id, "native_default", null, null]))
+        .digest("hex")
+        .slice(0, 24);
+      agent.accountHistory = {
+        subject: scenario === "changed" ? "previous-login" : subject,
+        executor: exec.id,
+        reference: null,
+        revision: null,
+        organization: null,
+        lease: null,
+      };
+      snapshot.agentProfiles = [];
+      snapshot.vaultCredentials = [];
+      snapshot.executorBindings = [];
+      snapshot.accountPools = [];
+      snapshot.deferredSlices = scenario === "failed" || scenario === "delayed" || metered;
+      vi.spyOn(client, "snapshot").mockResolvedValue(snapshot);
+      const command = vi.spyOn(client, "command");
+      const store = createHostStore(client, { reconnectDelayMs: 50 });
+      const load = vi.spyOn(store, "ensureDeferredSnapshot");
+      if (scenario === "delayed" || metered) load.mockReturnValue(new Promise<void>(() => {}));
+      if (scenario === "failed") load.mockRejectedValue(new Error("Account details unavailable"));
+      const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        fireEvent.click(await screen.findByText(agent.title, { selector: ".row.agent .t" }));
+        const editor = await screen.findByRole("textbox", { name: "消息输入" });
+        const dock = editor.closest(".dock")!;
+        const send = () => dock.querySelector<HTMLButtonElement>("button.send")!;
+        const text = "Check the contrast again.";
+        fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: text }));
+        const sends = () => command.mock.calls.filter(([type]) => type === "agent.send");
+        if (snapshot.deferredSlices) await waitFor(() => expect(load).toHaveBeenCalledWith(undefined, ["accounts"]));
+        const conv = dock.closest(".conv")!;
+        expect(
+          conv.querySelector(".conv-lineage, .conv-account-risk, .conv-auth-pill, .account-context-btn"),
+        ).toBeNull();
+        expect(conv.textContent).not.toContain(createTestT()("accountAction.loadFailed"));
+        expect(conv.textContent).not.toContain(createTestT()("accountChoice.cost"));
+        expect(dock.querySelector(".blocked-note")).toBeNull();
+        await waitFor(() => expect(send().disabled).toBe(false));
+        if (scenario === "changed") {
+          fireEvent.keyDown(editor, { key: "Enter", code: "Enter", keyCode: 13 });
+          const menu = await screen.findByRole("menu");
+          expect(within(menu).getByText(createTestT()("accountAction.reviewAccount"))).toBeTruthy();
+          expect(menu.querySelector("button")?.getAttribute("role")).toBe("menuitemradio");
+          expect(menu.querySelector("button")?.textContent).toContain("默认账号");
+          expect(menu.querySelector("button")?.textContent).not.toContain(createTestT()("accountChoice.unknownQuota"));
+          expect(within(menu).getByText(createTestT()("accountChoice.newChat"))).toBeTruthy();
+          fireEvent.keyDown(document, { key: "Escape" });
+          await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+          fireEvent.click(send());
+          expect(await screen.findByRole("menu")).toBeTruthy();
+          expect(editor.textContent).toBe(text);
+          expect(sends()).toHaveLength(0);
+          return;
+        }
+        if (scenario === "ready") fireEvent.keyDown(editor, { key: "Enter", code: "Enter", keyCode: 13 });
+        else fireEvent.click(send());
+        await waitFor(() => expect(sends()).toHaveLength(1));
+        expect(sends()[0]?.[1]).toMatchObject({ agentId: agent.id, text });
+      } finally {
+        view.unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("opens read-only history without treating a single shared login as the execution identity", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const snapshot = await client.snapshot();
@@ -1540,8 +1672,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
     exec.accountLifecycle = { reviewedBindings: true };
     snapshot.agentProfiles = [];
     snapshot.vaultCredentials = [];
-    // The fixture must not pre-verify the account object used by the Workbench.
-    const subject = (await nativeAccountSubject(exec.id, { ...login }, false))!;
+    const subject = nativeAccountSubject(exec.id, login, false)!;
     agent.accountHistory = {
       subject,
       executor: exec.id,
@@ -1611,10 +1742,8 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
       await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 
       await openStructure(container);
-      await waitFor(() =>
-        expect(container.querySelector(".struct-account-val")?.textContent).toContain(login.displayName),
-      );
-      expect(container.querySelector(".right-auth-pill")).toBeNull();
+      await waitFor(() => expect(container.querySelector(".struct-hero-more")).not.toBeNull());
+      expect(container.querySelector(".struct-account-val, .right-auth-pill")).toBeNull();
       fireEvent.click(container.querySelector(".struct-hero-more")!);
       const inspector = await screen.findByRole("menu");
       expect(within(inspector).queryByText("账号")).toBeNull();
@@ -1686,7 +1815,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
     await waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
     const menuEl = document.querySelector<HTMLElement>('[role="menu"]')!;
     const overrideOption = Array.from(menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')).find(
-      (btn) => btn.textContent?.includes("凭据 ·") || btn.textContent?.includes("档案 ·"),
+      (btn) => btn.textContent?.includes("凭据 ·") || btn.textContent?.includes("账号 ·"),
     );
     expect(overrideOption).toBeDefined();
     fireEvent.click(overrideOption!);
@@ -1704,8 +1833,10 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
       ),
     );
 
-    // Explicit non-default override renders a quiet warning pill in the thread header
-    await waitFor(() => expect(convEl.querySelector(".conv-lineage .profile-warn-pill.conv-auth-pill")).not.toBeNull());
+    await waitFor(() =>
+      expect(store.getState().agents.find((a) => a.id === normalAgent.id)?.authBindingOverride).toBeTruthy(),
+    );
+    expect(convEl.querySelector(".conv-lineage, .conv-auth-pill, .profile-warn-pill")).toBeNull();
 
     // Switch back to Default via the topbar overflow menu (`agent.actions` -> `账号` submenu)
     const topbarEl = container.querySelector<HTMLElement>(".topbar");
@@ -1735,7 +1866,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
       ),
     );
 
-    // Returning to default removes the override pill and the `.conv-lineage` hairline from the conversation stream
+    // Switching back also leaves the conversation stream untouched.
     await waitFor(() => expect(convEl.querySelector(".conv-lineage")).toBeNull());
     expect(convEl.querySelector(".conv-auth-pill")).toBeNull();
 
@@ -1934,11 +2065,16 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
       if (!pooledAgent) return;
 
       fireEvent.click(await screen.findByText(pooledAgent.title, { selector: ".row.agent .t" }));
-      const poolPill = await screen.findByTestId("conv-pool-pill");
-      expect(poolPill.textContent).toContain(pending ? "待交接 · Backup Work" : "Primary OAuth · Codex Team Pool");
-
-      fireEvent.click(poolPill);
-      await waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+      const editor = await screen.findByRole("textbox", { name: "消息输入" });
+      const thread = editor.closest(".conv")!;
+      expect(thread.querySelector(".conv-auth-pill, .conv-account-context, .conv-account-label")).toBeNull();
+      expect(thread.textContent).not.toContain("Codex Team Pool");
+      const bar = document.querySelector<HTMLElement>(".topbar")!;
+      fireEvent.click(within(bar).getByRole("button", { name: "Agent 操作" }));
+      const menu = await screen.findByRole("menu");
+      fireEvent.click(within(menu).getByRole("menuitem", { name: /账号/ }));
+      const current = await screen.findByRole("menuitemradio", { checked: true });
+      expect(current.textContent).toContain(pending ? "待交接 · Backup Work" : "Primary OAuth");
       expect(document.querySelectorAll('[role="menuitemradio"][aria-checked="true"]')).toHaveLength(1);
       if (pending) {
         const selected = document.querySelector('[role="menuitemradio"][aria-checked="true"]');

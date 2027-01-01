@@ -1,4 +1,11 @@
 export const profileActionMessages = {
+  "accounts.profileNickname": "Nickname (optional)",
+  "accounts.profileOptions": "More options",
+  "accounts.profileFolder": "Sign-in folder on the Host",
+  "accounts.profileAddFolder": "Add and check sign-in",
+  "accounts.profileRemove": "Remove account",
+  "accounts.profileDeleteLocal":
+    "This deletes the sign-in saved by Ramulus and local data in the folder below. It keeps your account with the provider.",
   "accounts.profileAction.checkOriginal":
     "A login change is still unconfirmed. Check receipt {id} in Accounts & models.",
   "accounts.profileAction.awaitingReceipt": "Result pending",
@@ -15,11 +22,11 @@ export const profileActionMessages = {
   "accounts.profileAction.sharedLogout":
     "Sign out {account} on {host}? This also signs out other CLI tools using the shared login.",
   "accounts.profileAction.profileLogout":
-    "Sign out {account} in “{profile}” on {host}? This affects everyone using that profile. The shared CLI login stays signed in.",
+    "Sign out {account} for “{profile}” on {host}? This affects all chats and tools using this sign-in.",
   "accounts.profileAction.sharedLogin":
     "Changing accounts may affect other chats and CLI tools using this Host’s shared login.",
   "accounts.profileAction.replaceProfile":
-    "Changing accounts affects chats and pools using this profile. The profile is unavailable until verified.",
+    "Changing the sign-in affects chats and pools using this account. The account will be available once verified.",
   "accounts.profileAction.boundLogin":
     "A native sign-in can replace the default credential and change the shared login for other chats and CLI tools on this Host.",
   "accounts.profileAction.pool": "Account pool · {name}",
@@ -33,9 +40,9 @@ export const profileActionMessages = {
     "Restore the previous login files in “{profile}”? Review the account before sending again.",
   "accounts.profileAction.overwrite": "Replace the login in “{profile}”?",
   "accounts.profileAction.impact":
-    "Bindings {bindings, number} · Pools {pools, number} · Conversations {conversations, number}. This profile will pause until the new login is verified.",
+    "Bindings {bindings, number} · Pools {pools, number} · Conversations {conversations, number}. This account will pause until the new sign-in is verified.",
   "accounts.profileAction.switchProfile":
-    "Switch “{profile}” from {from} to {to}? This affects all uses of that profile.",
+    "Switch “{profile}” from {from} to {to}? This affects all chats using this sign-in.",
   "accounts.profileAction.switched": "Switched to {account}",
   "accounts.profileAction.disconnected": "Disconnected Magpie for {name} on this Host. The CLI is still signed in.",
   "accounts.profileAction.changed": "The selected login changed. Review the current account before trying again.",

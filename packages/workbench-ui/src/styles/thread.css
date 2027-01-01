@@ -221,7 +221,7 @@
     opacity: 1;
   }
 }
-/* Quiet inline lineage pills shown only for delegated, forked, remote-Host, or explicitly overridden Agents; scrolls with the thread. */
+/* Quiet inline lineage pills shown only for delegated, forked, or remote-Host Agents; scrolls with the thread. */
 .conv-lineage {
   display: flex;
   align-items: center;
@@ -6278,10 +6278,6 @@ section[data-activity] {
   flex: 1 1 auto;
   justify-content: flex-end;
   min-width: 0;
-}
-/* Let the isolated account label truncate before the running controls cross into it. */
-.cbar:not([data-mobile="true"]):has(.send-split) > .l:has(.profile-warn-pill) + .r {
-  min-width: min-content;
 }
 :where(.cbar .r) .chip:not(.icon) {
   flex: 0 1 auto;
@@ -12937,53 +12933,53 @@ button.switch-divider-pill:active {
   overflow-wrap: anywhere;
   color: var(--status-attention);
 }
-.conv-account-notice,
 .right-auth-pill:has(.conv-account-risk) {
   height: auto;
   border-radius: var(--radius-menu);
   line-height: 1.4;
   padding-block: 4px;
 }
-.conv-account-notice {
-  display: flex;
-  width: fit-content;
-  margin-bottom: var(--shelf-gap);
-  min-height: var(--shelf-action);
-  font-size: var(--text-meta);
-  color: var(--text);
-  background: var(--raised);
-  border-color: var(--border);
-}
-.conv-account-notice .conv-auth-logo {
-  flex: none;
-}
 .zero-agent-card {
+  container: agent-setup / inline-size;
   width: min(100%, 540px);
   margin: 8px auto 16px;
-  padding: 18px 20px;
+  padding: 12px;
   border-radius: var(--radius-card);
   border: 1px solid color-mix(in oklab, var(--brand-accent) 24%, var(--border));
   background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
   display: flex;
   flex-direction: column;
   gap: 10px;
-  text-align: left;
+  text-align: center;
 }
 .zero-agent-card b {
   font-size: var(--text-control);
   color: var(--text);
 }
-.zero-agent-card p {
-  margin: 0;
-  font-size: var(--text-meta);
-  line-height: 1.55;
-  color: var(--secondary);
-}
+.zero-agent-logins,
 .zero-agent-acts {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
-  margin-top: 2px;
+}
+.zero-agent-card .btn {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+.zero-agent-logins .set-logo {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+@container agent-setup (width < 420px) {
+  .zero-agent-logins .btn {
+    width: 100%;
+  }
+  .zero-agent-acts .btn {
+    padding-inline: 6px;
+  }
 }
 .zero-agent-quick {
   display: flex;

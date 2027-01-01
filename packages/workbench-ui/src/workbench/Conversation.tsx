@@ -59,7 +59,6 @@ import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { LoadingDots } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
-import { AccountLabel } from "./AccountLabel.tsx";
 import { ActivitySlot } from "./ActivitySection.tsx";
 import {
   agentContextAndExportMenuItems,
@@ -91,6 +90,7 @@ import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
 
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
 import { appendQuote } from "./message-draft.ts";
+import { openAccountReview } from "./model/account-choice.ts";
 import {
   type AccountSendDetails,
   type AccountSendReview,
@@ -126,7 +126,7 @@ import { fileMentions } from "./model/mentions.ts";
 import { sameThreadTasks, threadTasks } from "./model/native-tasks.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
 import { deriveTurnBranches, getTurn1Siblings, recordTurn1Sibling } from "./model/turn-branches.ts";
-import { useConversationAccounts, useNativeSubject } from "./model/use-conversation-accounts.ts";
+import { useConversationAccounts } from "./model/use-conversation-accounts.ts";
 import { PlanDock } from "./PlanDock.tsx";
 import { copyRichMarkdown } from "./rich-copy.ts";
 import {
@@ -1174,7 +1174,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   });
 
   const { scroll, threadRef, enterAtLatest } = readerState;
-  const { scrollRef, pinned, showJump, pinToLatest, jumpToLatest, detachForNavigation, beginPrependAnchor } = scroll;
+  const { stageRef, scrollRef, pinned, showJump, pinToLatest, jumpToLatest, detachForNavigation, beginPrependAnchor } =
+    scroll;
   const readingTail = pinned && threadReady && !threadConv?.hasNewer;
   const entries = useReadingWork(agentId, timeline, projected, readingTail, scrollRef);
   const rows = useThreadRows(agentId, threadConv, entries, scroll);
@@ -2111,14 +2112,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     }),
     [agent, ws, exec, hostProfiles, credentials, bindings, pools, hostKey, canRun, accounts.status, t],
   );
-  const previewAuth = useMemo(() => resolveAgentAuth(authInput), [authInput]);
-  const verifyNative = agent?.accountHistory && accounts.status === "ready" ? previewAuth.nativeSelection : null;
-  const nativeSubject = useNativeSubject(accounts.scope, previewAuth.execRawId, verifyNative, previewAuth.pinnedNative);
-  const convAuth = useMemo(
-    () => (nativeSubject ? resolveAgentAuth({ ...authInput, nativeSubject }) : previewAuth),
-    [authInput, nativeSubject, previewAuth],
-  );
-  const accountStatus = verifyNative && nativeSubject === undefined ? "loading" : accounts.status;
+  const convAuth = useMemo(() => resolveAgentAuth(authInput), [authInput]);
+  const accountStatus = accounts.status;
+  // A deferred catalog is optional for an ordinary shared login. The Host
+  // checks the actual destination at dispatch, even if the read never resolves.
+  const canUseSharedLogin = convAuth.usesSharedLogin && !convAuth.reviewRequired;
   const accountMessage =
     !needsAccounts || accountStatus === "ready"
       ? null
@@ -2129,13 +2127,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           : accountStatus === "offline"
             ? t("accountAction.offline")
             : t("accountAction.loading");
-  const {
-    isolatedProfileName,
-    billingNotice,
-    effectivePool,
-    canSwitch: canSwitchConvAuth,
-    billingUrl: authBillingUrl,
-  } = convAuth;
+  const { effectivePool, canSwitch: canSwitchConvAuth, billingUrl: authBillingUrl } = convAuth;
 
   const convAuthRef = useRef(convAuth);
   convAuthRef.current = convAuth;
@@ -2163,8 +2155,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     if (pendingRecovery && pendingRecovery.commandId === transferCommandId) setPendingRecovery(null);
   }, [pendingRecovery, transferCommandId]);
   const resendAllowed = canReviewSend && !submission && !deliveryPending && !awaitingRecovery;
-  const reviewContext = useRef({ canReviewSend, nativeSubject, agentId });
-  reviewContext.current = { canReviewSend, nativeSubject, agentId };
+  const reviewContext = useRef({ canReviewSend, agentId });
+  reviewContext.current = { canReviewSend, agentId };
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -2191,7 +2183,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       convAuthRef.current.destinationKey !== convAuth.destinationKey
     )
       return false;
-    const latest = resolveAgentAuthFromApi(api, current, { nativeSubject: context.nativeSubject ?? null });
+    const latest = resolveAgentAuthFromApi(api, current);
     return (
       latest.exec?.accountLifecycle?.reviewedBindings === true &&
       !latest.reviewRequired &&
@@ -2374,7 +2366,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [api]);
 
   const openConvAuthMenu = useCallback(
-    (anchor: HTMLElement, recoveryTurnId?: string) => {
+    (anchor: HTMLElement, recoveryTurnId?: string, onSubmit = false) => {
       const curAgent = agentRef.current;
       const curAuth = convAuthRef.current;
       if (!curAgent || !curAuth.execRawId) return;
@@ -2395,7 +2387,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             }
           : {}),
       });
-      api.overlays.menu(anchor, items, { align: "start", cls: "wide" });
+      if (onSubmit) openAccountReview(api, anchor, items);
+      else api.overlays.menu(anchor, items, { align: "start", cls: "wide" });
     },
     [api, openAccountsSettings, accountMessage],
   );
@@ -3534,14 +3527,20 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentEffort, agentExecutor, agentFast, agentModel, agentPerm, observed, effortDelivery],
   );
 
-  const transferBlocked =
+  const transferBlocked = Boolean(
     agent?.accountTransfer &&
-    (!supported ||
-      !agent.accountHistory ||
-      !reviewAccountSend ||
-      agent.accountTransfer.toRevision === undefined ||
-      accountMessage);
-  const handoffRequired = !agent?.nativeSubagent && !accountMessage && convAuth.reviewRequired;
+      (!supported ||
+        !agent.accountHistory ||
+        !reviewAccountSend ||
+        agent.accountTransfer.toRevision === undefined ||
+        accountMessage),
+  );
+  const accountSendBlocked =
+    !agent?.nativeSubagent &&
+    (transferBlocked ||
+      (accountMessage
+        ? !canUseSharedLogin && (accountStatus === "failed" || accountStatus === "loading")
+        : convAuth.reviewRequired));
   const blocked = useMemo(
     () =>
       ws?.archived
@@ -3582,31 +3581,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               }
             : !canRun
               ? { text: t("host.readOnly") }
-              : transferBlocked
-                ? {
-                    text: !supported ? t("accountChoice.upgrade") : (accountMessage ?? t("accountChoice.drift")),
-                    allowEditing: true,
-                  }
-                : handoffRequired || (accountMessage && accountStatus !== "forbidden" && accountStatus !== "offline")
-                  ? { text: accountMessage ?? t("accountChoice.drift"), allowEditing: true }
-                  : null,
-    [
-      agentArchived,
-      accountMessage,
-      accountStatus,
-      api,
-      canRun,
-      handoffRequired,
-      isRemoteWs,
-      live,
-      localCtrl.canStart,
-      localCtrl.startNow,
-      localCtrl.starting,
-      supported,
-      t,
-      transferBlocked,
-      ws,
-    ],
+              : null,
+    [agentArchived, api, canRun, isRemoteWs, live, localCtrl.canStart, localCtrl.startNow, localCtrl.starting, t, ws],
   );
 
   const isNativeSubagent = Boolean(agent?.nativeSubagent);
@@ -3709,7 +3685,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   const autoResumeBar = useMemo(() => {
     if (!showAutoResumeBar || !arState) return null;
-    const canManualResume = !running && agent?.state === "interrupted" && canRun && !blocked;
+    const canManualResume = !running && agent?.state === "interrupted" && canRun && !blocked && !accountSendBlocked;
     return {
       state: arState,
       busy: autoResumeBusy,
@@ -3744,6 +3720,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     arDismissKey,
     arState,
     autoResumeBusy,
+    accountSendBlocked,
     blocked,
     canRun,
     running,
@@ -4675,40 +4652,20 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
   }
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
-  const nearComposer =
-    !isNativeSubagent && Boolean(accountMessage || billingNotice || agent.accountTransfer || convAuth.reviewRequired);
-  const accountButton = accountMessage ? (
-    <button
-      type="button"
-      className="profile-warn-pill conv-auth-pill conv-account-notice"
-      disabled={accountStatus !== "failed"}
-      aria-busy={accountStatus === "loading"}
-      onClick={accounts.retry}
-    >
-      <Icon name={accountStatus === "failed" ? "reset" : "info"} cls="xs" />
-      <span aria-live="polite">
-        {[
-          accountMessage,
-          accountStatus === "offline" && !convAuth.reviewRequired && convAuth.activeLabel,
-          billingNotice,
-        ]
-          .filter(Boolean)
-          .join(" · ")}
-      </span>
-    </button>
-  ) : nearComposer || convAuth.hasExplicitOverride || effectivePool ? (
-    <button
-      type="button"
-      className={`profile-warn-pill conv-auth-pill${nearComposer ? " conv-account-notice" : ""}`}
-      data-testid={effectivePool ? "conv-pool-pill" : undefined}
-      aria-label={[t("conv.authSwitcherAria"), convAuth.activeLabel, billingNotice].filter(Boolean).join(" · ")}
-      title={[convAuth.activeLabel, billingNotice, t("conv.authSwitchTitle")].filter(Boolean).join(" · ")}
-      onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
-    >
-      <AccountLabel auth={convAuth} pending={Boolean(agent.accountTransfer)} />
-      {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
-    </button>
-  ) : null;
+  const reviewBeforeSend = () => {
+    if (transferBlocked && !supported) {
+      api.overlays.toast(t("accountChoice.upgrade"), { kind: "info" });
+    } else if (accountStatus === "failed") {
+      accounts.retry();
+      api.overlays.toast(t("accountAction.loading"), { kind: "info" });
+    } else if (accountMessage) {
+      api.overlays.toast(accountMessage, { kind: "info" });
+    } else if (canSwitchConvAuth && stageRef.current) {
+      openConvAuthMenu(stageRef.current, undefined, true);
+    } else {
+      openAccountsSettings();
+    }
+  };
   const readNoticeClass = findOpen ? "conv-findbar-status" : "thread-cache-banner";
   const readNotice = jumpRead ? (
     <div className={readNoticeClass} role="status" aria-label={jumpRead.error ? undefined : t("conv.loading")}>
@@ -5089,8 +5046,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             orch={composerOrch}
             builtinSkills={composerBuiltinSkills}
             contextUsage={agent.lastContextUsage ?? null}
-            isolatedProfileName={isolatedProfileName}
-            accountNotice={nearComposer && accountButton}
+            onSendReviewRequired={accountSendBlocked ? reviewBeforeSend : undefined}
             accountProfile={hostProfiles.find((p) => p.id === isolatedProfileId)}
             independentCredential={accountStatus === "ready" && convAuth.independentCredential}
             onCompact={onCompact}
@@ -5176,13 +5132,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           </div>
         </div>
       ) : null}
-      {showThreadHost ||
-      parent ||
-      isNativeSubagent ||
-      navSiblingIdx >= 0 ||
-      forkSrc ||
-      transfers.length > 0 ||
-      (!nearComposer && accountButton) ? (
+      {showThreadHost || parent || isNativeSubagent || navSiblingIdx >= 0 || forkSrc || transfers.length > 0 ? (
         <div className="conv-lineage" data-native-subagent={isNativeSubagent || undefined}>
           {showThreadHost ? <HostChip source={wsSource} fallbackName={ws?.hostId} showLocal compact /> : null}
           {parent ? (
@@ -5308,7 +5258,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               </button>
             );
           })}
-          {!nearComposer && accountButton}
         </div>
       ) : null}
       {nativeTasks?.unlinked.length ? (

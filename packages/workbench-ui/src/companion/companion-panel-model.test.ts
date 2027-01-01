@@ -1,10 +1,10 @@
-import type { CompanionMatter, CompanionTurn } from "@ramulus/core";
+import type { CompanionDelegation, CompanionMatter, CompanionTurn, CompanionWorkerSession } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import {
   COMPANION_RECENT_TURN_DAYS,
   companionTurnTimestamp,
+  companionWorkItems,
   recentCompanionTurns,
-  unarchivedCompanionMatters,
 } from "./companion-panel-model.ts";
 
 const NOW = Date.UTC(2026, 11, 21, 12, 0, 0);
@@ -40,14 +40,45 @@ function turn(turnId: string, at: number, overrides: Partial<CompanionTurn> = {}
 }
 
 describe("Companion panel view models", () => {
-  it("excludes archived matters while keeping resolved, unarchived matters addressable", () => {
+  it("mixes work by urgency and recency and keeps resolved matters available", () => {
+    const self = { companionId: "source~me", hostId: "one", dataEpoch: "current" };
+    const me = { ...self, companionId: "me" };
+    const peer = { ...me, hostId: "two" };
     const matters = [
-      { matterId: "active", status: "active" },
-      { matterId: "resolved", status: "resolved" },
-      { matterId: "archived", status: "archived" },
+      { matterId: "open", status: "active", updatedAt: 2 },
+      { matterId: "resolved", status: "resolved", updatedAt: 9 },
+      { matterId: "blocked", status: "blocked", updatedAt: 1 },
+      { matterId: "archived", status: "archived", updatedAt: 20 },
     ] as CompanionMatter[];
-
-    expect(unarchivedCompanionMatters(matters).map((matter) => matter.matterId)).toEqual(["active", "resolved"]);
+    const workers = [
+      { workerId: "running", status: "running", updatedAt: 3 },
+      { workerId: "idle", status: "idle", updatedAt: 7 },
+      { workerId: "archived", status: "archived", updatedAt: 5 },
+      { workerId: "stopped", status: "stopped", updatedAt: 8 },
+    ] as CompanionWorkerSession[];
+    const delegations = [
+      { delegationId: "in", fromCompanion: peer, toCompanion: me, status: "needs_input", updatedAt: 4 },
+      { delegationId: "out", fromCompanion: me, toCompanion: peer, status: "running", updatedAt: 6 },
+      {
+        delegationId: "other",
+        fromCompanion: { ...me, dataEpoch: "old" },
+        toCompanion: peer,
+        status: "running",
+        updatedAt: 10,
+      },
+      { delegationId: "self", fromCompanion: me, toCompanion: me, status: "completed", updatedAt: 8 },
+    ] as CompanionDelegation[];
+    const rows = companionWorkItems(self, matters, workers, delegations);
+    expect(rows.map((row) => row.item)).toEqual([
+      delegations[0],
+      matters[2],
+      delegations[1],
+      workers[0],
+      matters[0],
+      matters[1],
+      delegations[3],
+      workers[1],
+    ]);
   });
 
   it("uses the latest available turn timestamp and keeps a rolling seven-day window", () => {

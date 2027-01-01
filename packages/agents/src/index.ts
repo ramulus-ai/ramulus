@@ -84,6 +84,7 @@ export {
   streamJsonlLines,
 } from "./internal/bounded-jsonl.ts";
 export { AgentError } from "./internal/errors.ts";
+export { hermesHome, linkHermesInstall } from "./internal/hermes-home.ts";
 export { redact, registerSecretRedactor } from "./internal/json.ts";
 export { vaultEnvVarName } from "./internal/library.ts";
 export { formatPromptText, imageAttachmentsOf, readImageBase64 } from "./internal/mentions.ts";
@@ -93,8 +94,6 @@ export {
   isLocalMagpieEndpoint,
   isLoopbackUrl,
   type NativeDetectedGateway,
-  stripJsonProviderSecrets,
-  stripYamlInlineApiKeys,
 } from "./internal/native-gateways.ts";
 export { parseVersion } from "./internal/probe.ts";
 export {
@@ -107,6 +106,7 @@ export {
   setAgentSessionLauncher,
   withDiscoveryPriority,
 } from "./internal/process.ts";
+export { profileConfigText, stripJsonProviderSecrets, stripYamlInlineApiKeys } from "./internal/profile-config.ts";
 export {
   buildSkillRouterDescription,
   buildSystemSkillRouterDescription,

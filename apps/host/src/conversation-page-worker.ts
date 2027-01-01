@@ -3,7 +3,11 @@ import type { Item } from "@ramulus/core";
 import { projectReadItem } from "@ramulus/core/diff-compact";
 import Database from "better-sqlite3";
 import { projectAccountTurn, turnWithoutAccounts } from "./application/agents/turn-projection.ts";
-import type { CompactConversationWorkerRequest, CompactConversationWorkerResult } from "./conversation-page.ts";
+import type {
+  CompactConversationWorkerRequest,
+  CompactConversationWorkerResult,
+  CompactReaderClose,
+} from "./conversation-page.ts";
 import {
   compactConversationPageFromSources,
   conversationPageAnchor,
@@ -132,12 +136,23 @@ let closeTimer: ReturnType<typeof setTimeout> | undefined;
 const port = parentPort;
 if (!port) throw new Error("Conversation compact worker requires parentPort");
 
-port.on("message", (request: CompactConversationWorkerRequest) => {
+function closeReader() {
   clearTimeout(closeTimer);
+  reader?.db.close();
+  reader = undefined;
+}
+
+port.on("message", (request: CompactConversationWorkerRequest | CompactReaderClose) => {
   try {
+    if ("close" in request) {
+      // A different Host may already own the cached reader and its idle timer.
+      if (reader?.db.name === request.dbPath) closeReader();
+      port.postMessage({ id: request.id, result: null });
+      return;
+    }
+    clearTimeout(closeTimer);
     if (reader?.db.name !== request.dbPath) {
-      reader?.db.close();
-      reader = undefined;
+      closeReader();
       reader = openReader(request.dbPath);
     }
     const result = reader.read(request);
@@ -145,10 +160,9 @@ port.on("message", (request: CompactConversationWorkerRequest) => {
   } catch (error) {
     port.postMessage({ id: request.id, error: error instanceof Error ? error.message : String(error) });
   } finally {
-    closeTimer = setTimeout(() => {
-      reader?.db.close();
-      reader = undefined;
-    }, IDLE_MS);
-    closeTimer.unref();
+    if (!("close" in request)) {
+      closeTimer = setTimeout(closeReader, IDLE_MS);
+      closeTimer.unref();
+    }
   }
 });

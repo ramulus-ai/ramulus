@@ -4,6 +4,12 @@
 
 For the [AI account center](../../docs/en/product/ai-account-center.md), adapters distinguish stable identities, native login changes and isolated launches. Only implement `pinAccount` if the adapter can select the exact identity independently of the shared login.
 
+A custom CLI directory such as `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME` or `PI_CODING_AGENT_DIR` may hold the user’s default login. Adapters report the native store or shell credential they observed. The Host marks a native login as isolated only when probing a selected profile.
+
+Each built-in adapter declares the shell credentials and login selectors its probe accepts. When a user selects a separate account, the Host clears those variables unless the account supplies its own value. Pi shares its provider list between discovery and launch. A token from the shell alone cannot establish a stable identity for a saved account.
+
+Hermes uses the selected `HERMES_HOME`, or its platform default under `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` elsewhere. Probes read one login directory at a time. New managed accounts can reuse the installed dependency store even with preference copying disabled. A separate login keeps its own credentials, gateway, history and memories.
+
 For a Host-bound Codex Agent, Ramulus passes the CLI path, session identity, Agent credential, Host connection and scope through per-thread shell settings. This keeps the CLI bound when Codex inherits only core variables. The adapter leaves the user's configuration file and general inheritance policy unchanged.
 
 Library targets follow registered external executors. Factory Droid accepts native subagent Profiles in global and project `.factory/droids` directories. Native Sync retains source-specific frontmatter at the original destination when updating imported Profiles.

@@ -27,7 +27,7 @@ import type { ShellApi } from "../../shell/api.ts";
 import { rawExecutorKey } from "../../state/permissions.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { handoffDescription } from "../AccountLabel.tsx";
-import { sha256Hex } from "../rich/image-processor.ts";
+import { sha256HexSync } from "../rich/image-processor.ts";
 import {
   accountChoiceExecutor,
   accountDraftScope,
@@ -44,6 +44,7 @@ import {
   matchesNativeTarget,
   memberBlockReason,
   memberDetails,
+  nativeAccountChoices,
   nativeAccountLabel,
   nativeTarget,
   poolChargeWarning,
@@ -70,7 +71,6 @@ export interface ResolveAgentAuthInput {
   pools?: readonly AccountPool[];
   hostKey: string;
   canRun: boolean;
-  nativeSubject?: string | null | undefined;
   t: T;
 }
 
@@ -89,8 +89,7 @@ export interface ResolvedAgentAuth {
   sendDestination: string;
   /** Only in memory. Recheck the reviewed destination when a resend confirmation closes. */
   destinationKey: string;
-  nativeSelection: AccountSummary | null;
-  pinnedNative: boolean;
+  usesSharedLogin: boolean;
   independentCredential: boolean;
   reviewRequired: boolean;
   handoffRequired: boolean;
@@ -120,31 +119,50 @@ export interface ResolvedAgentAuth {
   billingUrl: string | null;
 }
 
-async function accountDigest(value: unknown) {
-  return (await sha256Hex(new TextEncoder().encode(JSON.stringify(value)).buffer)).slice(0, 24);
+// Compare the small routing tuples synchronously. A projection refresh must not
+// temporarily turn a matching account into a blocked composer.
+function accountDigest(value: unknown) {
+  return sha256HexSync(new TextEncoder().encode(JSON.stringify(value)).buffer).slice(0, 24);
 }
 
-// The Inspector and context menus resolve synchronously from the same immutable projection.
-const verifiedNative = new WeakMap<
-  AccountSummary,
-  { executor: string; pinned: boolean; identity: string; subject: string }
->();
 function nativeIdentity(account: AccountSummary) {
   return [account.provider, account.id, account.workspaceAccountId, account.organizationId];
 }
 
-/** Match the Host's opaque subject. A shared login has neither a profile reference nor a revision. */
-export async function nativeAccountSubject(executor: string, account: AccountSummary | null, pinned: boolean) {
-  if (!account?.stableIdentity || !account.id || account.source !== "native_store") return null;
-  const identity = nativeIdentity(account);
-  const subject = await accountDigest([
+/** Match the Host's sharedSubjectIdentity, including legacy and unreported identities.
+ * A matching shared route is only evidence of continuity, never permission to transfer. */
+function sharedSubject(executor: string, account: AccountSummary | null) {
+  const identified =
+    account?.stableIdentity === undefined
+      ? account?.id
+      : account.stableIdentity && account.id.trim() && account.provider.trim();
+  return accountDigest([
     executor,
-    pinned ? `native:${JSON.stringify(identity)}` : "native_default",
+    "native_default",
     null,
-    pinned ? null : await accountDigest(identity),
+    identified && account ? accountDigest(nativeIdentity(account)) : null,
   ]);
-  verifiedNative.set(account, { executor, pinned, identity: JSON.stringify(identity), subject });
-  return subject;
+}
+
+// Routing can still match while a provider's account probe is partial.
+function currentSharedSubject(executor: string, exec: ExecutorInfo | null | undefined) {
+  const auth = exec?.auth;
+  const active = sharedAccount(auth?.accounts);
+  if (
+    (!active && auth?.accounts.some((account) => account.source === "native_store")) ||
+    (auth?.activeAccountId != null && auth.activeAccountId !== active?.id) ||
+    (active && auth?.state === "unauthenticated")
+  )
+    return null;
+  return sharedSubject(executor, active);
+}
+
+export function nativeAccountSubject(executor: string, account: AccountSummary | null, pinned: boolean) {
+  if (!account?.stableIdentity || !account.id.trim() || !account.provider.trim() || account.source !== "native_store")
+    return null;
+  return pinned
+    ? accountDigest([executor, `native:${JSON.stringify(nativeIdentity(account))}`, null, null])
+    : sharedSubject(executor, account);
 }
 
 function nativeSelection(exec: ExecutorInfo | null | undefined, target: ExecutorBinding["target"] | undefined) {
@@ -183,15 +201,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
     : EMPTY_VAULT_CREDENTIALS;
 
   const nativeAccounts = exec?.auth?.accounts ?? EMPTY_AUTH_ACCOUNTS;
-  const switchableNativeAccounts =
-    exec?.auth?.canPinAccount || (exec?.auth?.canSwitchAccount && nativeAccounts.length > 1)
-      ? nativeAccounts.filter(
-          (account) =>
-            account.source === "native_store" &&
-            account.id &&
-            (exec.auth?.canPinAccount ? account.stableIdentity : account.stableIdentity !== false),
-        )
-      : EMPTY_AUTH_ACCOUNTS;
+  const switchableNativeAccounts = nativeAccountChoices(exec);
   const activeNativeAccount = nativeSelection(exec, undefined);
 
   const rawWsId = workspace ? unscopeIdentifier(workspace.id) : null;
@@ -280,22 +290,26 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
   const history = agent?.accountHistory;
   const native = nativeSelection(exec, target);
   const pinnedNative = target?.kind === "native_account";
-  const proof = native && verifiedNative.get(native);
-  const nativeSubject =
-    input.nativeSubject === undefined &&
-    native &&
-    proof?.executor === execRawId &&
-    proof.pinned === pinnedNative &&
-    proof.identity === JSON.stringify(nativeIdentity(native))
-      ? proof.subject
-      : input.nativeSubject;
   const nativeRoute = !target || target.kind === "native_default" || pinnedNative;
+  const pending = agent?.accountTransfer;
+  const usesSharedLogin =
+    (!rule || rule.kind === "native_default") &&
+    !pending &&
+    !agent?.poolLease &&
+    !history?.reference &&
+    !history?.revision &&
+    !history?.lease;
+  const nativeSubject =
+    history && nativeRoute
+      ? usesSharedLogin
+        ? currentSharedSubject(execRawId, exec)
+        : nativeAccountSubject(execRawId, native, pinnedNative)
+      : null;
   const destination =
     target?.kind === "isolated_profile"
       ? matchingProfiles.find((profile) => profile.id === target.profileId)
       : customCredential;
   const samePool = effectivePool && history?.lease?.poolId === effectivePool.id;
-  const pending = agent?.accountTransfer;
   const handoffRequired = Boolean(
     history &&
       !reviewRequired &&
@@ -307,9 +321,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
             pending.poolRevision !== (effectivePool?.configRevision ?? null) ||
             pending.toRevision !== (destination?.configRevision ?? null))) ||
         (nativeRoute && (pending || !samePool || history.lease?.targetKey === "native_default")
-          ? !native?.stableIdentity ||
-            !nativeSubject ||
-            (agent?.accountTransfer?.to ?? history.subject) !== nativeSubject
+          ? !nativeSubject || (pending?.to ?? history.subject) !== nativeSubject
           : !agent?.accountTransfer && !samePool && destinationChanged(history, destination))),
   );
   const activePoolMemberLabel = selected ? memberDetails(t, selected.member, context).label : null;
@@ -356,10 +368,10 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
       (matchingPools.length > 0 ||
         matchingProfiles.length > 0 ||
         matchingCredentials.length > 0 ||
-        switchableNativeAccounts.length > 0 ||
+        switchableNativeAccounts.length > 1 ||
         handoffRequired ||
         Boolean(agent.authBindingOverride) ||
-        Boolean(effBinding)),
+        (effBinding && effBinding.target.kind !== "native_default")),
   );
 
   const links = getProviderLinks(customCredential?.provider ?? execRawId);
@@ -429,8 +441,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
       agent?.accountHistory?.subject,
       agent?.accountHistory?.revision,
     ]),
-    nativeSelection: nativeRoute ? native : null,
-    pinnedNative,
+    usesSharedLogin,
     independentCredential:
       !reviewRequired && !handoffRequired && hasIndependentCredential(exec, target, matchingCredentials, agent?.model),
     reviewRequired: reviewRequired || handoffRequired,
@@ -459,11 +470,7 @@ export function hasAccountSwitchAccess(capabilities: readonly DeviceCapability[]
   return !capabilities || (capabilities.includes("operate") && capabilities.includes("admin"));
 }
 
-export function resolveAgentAuthFromApi(
-  api: ShellApi,
-  agent: Agent,
-  opts?: { canRun?: boolean; nativeSubject?: string | null },
-): ResolvedAgentAuth {
+export function resolveAgentAuthFromApi(api: ShellApi, agent: Agent, opts?: { canRun?: boolean }): ResolvedAgentAuth {
   const rootState = api.host.getState();
   const workspace = rootState.workspaces.find((w) => w.id === agent.workspaceId);
   const source = workspace ? api.host.directory?.sourceForWorkspace(workspace.id) : undefined;
@@ -483,7 +490,6 @@ export function resolveAgentAuthFromApi(
     credentials: hostState?.vaultCredentials ?? EMPTY_VAULT_CREDENTIALS,
     bindings: hostState?.executorBindings ?? EMPTY_EXECUTOR_BINDINGS,
     pools: hostState?.accountPools ?? EMPTY_ACCOUNT_POOLS,
-    nativeSubject: opts?.nativeSubject,
     hostKey,
     canRun,
     t: api.t,
@@ -550,11 +556,9 @@ export async function applyAgentAuthOverride(
         : null;
   const nativeSubject =
     history && !destination
-      ? await nativeAccountSubject(
-          auth.execRawId,
-          nativeSelection(auth.exec, target),
-          target?.kind === "native_account",
-        )
+      ? !nextOverride && auth.usesSharedLogin
+        ? currentSharedSubject(auth.execRawId, auth.exec)
+        : nativeAccountSubject(auth.execRawId, nativeSelection(auth.exec, target), target?.kind === "native_account")
       : null;
   const transfer =
     history &&
@@ -567,8 +571,7 @@ export async function applyAgentAuthOverride(
       ("lastAccountSummary" in destination
         ? destination.lastAccountSummary?.stableIdentity
         : destination.kind !== "custom_gateway" && destination.provider !== "magpie");
-    const organization =
-      verified && login?.organizationId && (await accountDigest([login.provider, login.organizationId]));
+    const organization = verified && login?.organizationId && accountDigest([login.provider, login.organizationId]);
     if (
       !history.organization ||
       !destination?.configRevision ||
@@ -876,7 +879,6 @@ export function buildAgentAuthMenuItems(
     nativeAccounts: auth.nativeAccounts,
   };
   const history = accountHistoryMenuItem(api, agent, auth);
-  if (history) items.push(history, { sep: true });
   if (!supported) items.push({ label: t("accountChoice.upgrade"), disabled: true });
   else if (busy) items.push({ label: t("accountChoice.waitForTurn"), disabled: true });
 
@@ -995,9 +997,13 @@ export function buildAgentAuthMenuItems(
         ...context,
         conversation: curOverride ? null : agent,
       });
+  const anonymousDefault = !auth.hasKnownDefaultAccount && !auth.invalidDefault;
   items.push({
-    label: t("newAgent.authEffectiveDefault", { detail: auth.defaultDetail }),
-    sub: defaultOption.summary,
+    label: anonymousDefault
+      ? t("newAgent.authOverrideDefault")
+      : t("newAgent.authEffectiveDefault", { detail: auth.defaultDetail }),
+    icon: "key",
+    sub: anonymousDefault ? auth.defaultScope : defaultOption.summary,
     checked: valid && !curOverride,
     disabled: !available || !defaultOption.available,
     run: () => {
@@ -1146,14 +1152,15 @@ export function buildAgentAuthMenuItems(
     }
   }
 
-  items.push({ sep: true });
-  if (agent.accountHistory)
-    items.push({
+  const actions: MenuItem[] = [];
+  if (history?.submenu) actions.push({ label: t("accountChoice.history"), icon: "clock", submenu: history.submenu });
+  if (agent.accountHistory && (auth.reviewRequired || agent.accountTransfer || forRecovery))
+    actions.push({
       label: t("accountChoice.newChat"),
       icon: "plus",
       run: newBlank,
     });
   const current = items.find((item) => item.checked);
   if (current && !forRecovery) delete current.run;
-  return accountMenuItems(t, openAccounts, items);
+  return accountMenuItems(t, openAccounts, items, actions);
 }

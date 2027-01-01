@@ -26,9 +26,9 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useLocale, useT } from "../../i18n.tsx";
-import { Icon } from "../../icons.tsx";
+import { ExecLogo, Icon } from "../../icons.tsx";
 import { openExternalUrl } from "../../platform-io.ts";
-import type { MenuItem } from "../../ui/overlays.tsx";
+import { foldSubmenu, type MenuItem } from "../../ui/overlays.tsx";
 import { nativeTarget } from "../../workbench/model/account-choice.ts";
 import { type AccountPoolsSectionProps, openAccountPoolWizard } from "./AccountPoolsSection.tsx";
 import { type AccountRow, accountRows, accountSearchProps } from "./account-center.ts";
@@ -58,6 +58,31 @@ function AccountMeter({ id, remaining, text }: { id: string; remaining: number; 
       <meter className="sr-only" aria-labelledby={id} min={0} max={100} value={remaining} aria-valuetext={text} />
       <span style={{ width: `${remaining}%` }} />
     </div>
+  );
+}
+
+// Narrow panes keep the limiting window and its reset in view. Additional
+// fresh windows are optional. Stale readings and recovery instructions stay visible.
+function QuotaDetails({ children }: { children: ReactNode }) {
+  const t = useT();
+  const id = useId();
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        className="ibtn acct-quota-toggle"
+        aria-label={t("accounts.quotaLabel")}
+        aria-controls={id}
+        aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <Icon name="chev" cls="sm" />
+      </button>
+      <div id={id} className="acct-quota-details">
+        {children}
+      </div>
+    </>
   );
 }
 
@@ -97,8 +122,11 @@ interface AccountCenterProps extends AccountPoolsSectionProps {
   canRefresh: boolean;
   probingProfileId: string | null;
   onProbe: (profile: AgentProfile) => void;
-  onAddProfile: (executor?: string) => void;
+  onAddProfile: (executor: string) => void;
   onAddCredential: () => void;
+  /** Manual discovery and import stay under Add even after accounts appear. */
+  setupActions: MenuItem[];
+  profileSetupInMenu: boolean;
   onChat: (executor: ExecutorInfo, target: AgentAuthOverride, chooseWorkspace: boolean) => void;
   children: (sections: AccountSections) => ReactNode;
 }
@@ -394,23 +422,69 @@ export function AccountCenter(props: AccountCenterProps) {
   const addOptions: MenuItem[] = executors
     .filter(
       (item) =>
+        !!targetClient.profiles &&
         item.kind === "external" &&
         item.readiness.status !== "not-installed" &&
         (item.auth?.supportsIsolatedProfiles || item.manifest?.supportsIsolatedProfiles),
     )
     .map((item) => ({
       label: item.name,
-      sub: t("accounts.poolMemberProfile"),
+      mark: (
+        <span className="mi-icon-slot acct-add-icon" aria-hidden="true">
+          <ExecLogo executor={item.id} />
+        </span>
+      ),
       run: () => props.onAddProfile(unscopeIdentifier(item.id)),
     }));
   if (targetClient.vault) addOptions.push({ label: t("accounts.vaultAdd"), icon: "key", run: props.onAddCredential });
-  addOptions.push({
-    label: t("agents.store.installSectionTitle"),
-    icon: "plus",
-    run: () => api.openSettings("agents"),
-  });
+  const moreOptions: MenuItem[] = [
+    ...props.setupActions,
+    { sep: true },
+    {
+      label: t("agents.store.installSectionTitle"),
+      icon: "plus",
+      run: () => api.openSettings("agents"),
+    },
+  ];
+  if (addOptions.length) {
+    addOptions.push({ sep: true }, ...foldSubmenu(t("accounts.profileOptions"), "more", moreOptions));
+  } else {
+    addOptions.push(...moreOptions);
+  }
 
   const filtered = Boolean(needle || selected || filter !== "all");
+  const refreshingDisabled = loading || !connected || Boolean(props.probingProfileId);
+  const refreshLabel = t(loading ? "common.loading" : "accountChoice.refresh");
+  const filters = (["active", "attention", "paid"] as const)
+    .filter((key) => filter === key || rows.some((row) => row[key] || (key === "active" && defaults.has(row))))
+    .map((key) => ({
+      key,
+      label: t(
+        key === "active"
+          ? "accountChoice.active"
+          : key === "paid"
+            ? "accountChoice.paidFilter"
+            : "accountChoice.attention",
+      ),
+      checked: filter === key,
+      toggle: (trigger: HTMLElement) => {
+        if (filter === key) restoreInspected(trigger);
+        setFilter(filter === key ? "all" : key);
+      },
+    }));
+  const showFilters =
+    !saved &&
+    (services.size > 1 || !!selected || !!filters.length) &&
+    (rows.length > 1 || filtered || rows.some((row) => row.attention));
+  const serviceOptions = (trigger: HTMLElement): MenuItem[] =>
+    [["", t("accountChoice.serviceAll")] as const, ...services].map(([key, label]) => ({
+      label,
+      checked: key === selected,
+      run: () => {
+        if (!key && selected) restoreInspected(trigger);
+        setService(key);
+      },
+    }));
   const capture = (event: FocusEvent<HTMLDivElement>) => {
     const row = event.target.closest("article");
     if (!row) return;
@@ -513,7 +587,12 @@ export function AccountCenter(props: AccountCenterProps) {
     const issue = () => {
       if (credential?.verifyStatus === "invalid") return t("accounts.vaultInvalid");
       if (credential?.verifyStatus === "unverified") return t("accounts.vaultUnverified");
-      if (profile?.loginUnconfirmed) return t("accounts.profileUnconfirmed");
+      if (profile?.loginUnconfirmed) {
+        // The initial check already has an Unverified badge, an action and inline feedback.
+        if (profile.origin === "discovered" && !account && canAuth && targetClient.profiles && !row.gateway)
+          return null;
+        return t("accounts.profileUnconfirmed");
+      }
       if (limits === quota && quota?.status === "error") return t("usage.quotasStatusError");
       if (incorrect && !profile && !account?.isActive) {
         if (loginStatus === "invalid") return t("accounts.profileAction.invalid");
@@ -523,11 +602,13 @@ export function AccountCenter(props: AccountCenterProps) {
       return null;
     };
     const probe = profile && canAuth && targetClient.profiles && !row.gateway ? profile : null;
-    const checking = loading || props.probingProfileId === profile?.id;
-    const checkBusy = loading || Boolean(props.probingProfileId);
     const pendingLogin = Boolean(
-      probe?.loginUnconfirmed && (account || probe.importRecovery || probe.vaultSecretBacked),
+      probe?.loginUnconfirmed &&
+        (account || probe.importRecovery || probe.vaultSecretBacked || probe.origin === "discovered"),
     );
+    // A login check can proceed even when the quota service has not answered.
+    const checking = (!pendingLogin && loading) || props.probingProfileId === profile?.id;
+    const checkBusy = (!pendingLogin && loading) || Boolean(props.probingProfileId);
     const readNote = quotas === null ? t("quotaObservation.denied") : quotaReadNote(t, quota);
     const missingReading =
       account?.authKind === "subscription_oauth" &&
@@ -542,12 +623,12 @@ export function AccountCenter(props: AccountCenterProps) {
       (summary.expired || exhausted) &&
       !incorrect &&
       credential?.verifyStatus !== "invalid";
-    const statusCheck = probe && (pendingLogin || missingReading) && (
+    const statusCheck = probe && pendingLogin && (
       <button
         key="profile-status"
         ref={checkTarget}
         type="button"
-        className="btn sm"
+        className="btn sm acct-check-login"
         aria-describedby={`${identityId} ${balanceId} ${noteId}`}
         aria-busy={checking}
         disabled={!available}
@@ -583,15 +664,18 @@ export function AccountCenter(props: AccountCenterProps) {
         <>
           <button
             type="button"
-            className="btn sm"
+            className="btn sm acct-start-chat"
+            aria-label={t("accounts.quotaActionChat")}
+            title={t("accounts.quotaActionChat")}
             disabled={!canChat || !workspace}
             aria-haspopup={compatible.length > 1 ? "menu" : undefined}
-            aria-describedby={[identityId, limits && balanceId, needsUpgrade && sections.upgradeId]
+            aria-describedby={[identityId, limits && !missingReading && balanceId, needsUpgrade && sections.upgradeId]
               .filter(Boolean)
               .join(" ")}
             onClick={(event) => start(event.currentTarget, target)}
           >
-            {t("accounts.quotaActionChat")}
+            <Icon name="newChat" cls="sm" />
+            <span>{t("accounts.quotaActionChat")}</span>
           </button>
           {!workspace && canChat && (
             <button
@@ -611,9 +695,61 @@ export function AccountCenter(props: AccountCenterProps) {
     const problem = issue();
     const cost = credential && row.gateway ? t("accountChoice.gateway") : row.paid ? t("accountChoice.cost") : null;
     const showBalance = !summary.missing || !(cost || missingReading || readNote || incorrect || problem);
+    const windows = limits?.windows
+      .map((window) => {
+        const passed = window.resetsAt != null && window.resetsAt <= now;
+        const unread = window.notReadSince != null || limits.stale || passed;
+        const value = quotaWindowValue(t, locale, window);
+        const percentage = isPercentageWindow(window);
+        // The headline already carries the tightest window and its reset.
+        // Never merge windows across groups or billing scopes.
+        if (
+          !window.group &&
+          !quotaWindowScope(t, window) &&
+          !unread &&
+          !summary.expired &&
+          ((limits.windows.length === 1 && !limits.balanceDisplay) ||
+            (percentage &&
+              100 - window.usedPercent === summary.remaining &&
+              summary.text.startsWith(`${quotaWindowLabel(t, window.label)} · `)))
+        )
+          return null;
+        const windowSummary = [
+          window.group,
+          quotaWindowLabel(t, window.label),
+          quotaWindowScope(t, window),
+          percentage && !unread ? remainingQuota(t, locale, 100 - window.usedPercent) : null,
+          unread
+            ? !passed && t("usage.quotasStatusStale")
+            : percentage
+              ? t("accountChoice.used", { value: quotaPercent(window.usedPercent, locale) })
+              : value,
+          window.resetsAt == null
+            ? null
+            : passed
+              ? t("usage.quotasResetPassed")
+              : t("accountChoice.reset", { time: quotaResetTime(locale, window.resetsAt) }),
+        ];
+        return <span key={window.id}>{windowSummary.filter(Boolean).join(" · ")}</span>;
+      })
+      .filter(Boolean);
+    const details =
+      windows?.length &&
+      connected &&
+      !problem &&
+      !exhausted &&
+      !readNote &&
+      !summary.expired &&
+      summary.remaining !== null &&
+      !limits?.stale &&
+      limits?.windows.every((w) => w.notReadSince == null && (w.resetsAt == null || w.resetsAt > now)) ? (
+        <QuotaDetails>{windows}</QuotaDetails>
+      ) : (
+        windows
+      );
     const reading = (
       <>
-        {((!!limits && showBalance) || readNote || (missingReading && !loading) || problem || exhausted || cost) && (
+        {((!!limits && showBalance) || readNote || problem || exhausted || cost) && (
           <div className="acct-reading">
             <div className="account-center-balance">
               <strong id={balanceId} aria-hidden={summary.remaining !== null}>
@@ -631,7 +767,6 @@ export function AccountCenter(props: AccountCenterProps) {
                     : null,
                   problem,
                   readNote,
-                  missingReading && !loading && t("quotaObservation.noReading"),
                   sharedBalanceLabel(t, quota),
                   summary.reset && t("accountChoice.reset", { time: summary.reset }),
                 ]
@@ -639,42 +774,7 @@ export function AccountCenter(props: AccountCenterProps) {
                   .join(" · ")}
               </span>
             </div>
-            {limits?.windows.map((window) => {
-              const passed = window.resetsAt != null && window.resetsAt <= now;
-              const unread = window.notReadSince != null || limits.stale || passed;
-              const value = quotaWindowValue(t, locale, window);
-              const percentage = isPercentageWindow(window);
-              // The headline already carries the tightest window and its reset.
-              // Never merge windows across groups or billing scopes.
-              if (
-                !window.group &&
-                !quotaWindowScope(t, window) &&
-                !unread &&
-                !summary.expired &&
-                ((limits.windows.length === 1 && !limits.balanceDisplay) ||
-                  (percentage &&
-                    100 - window.usedPercent === summary.remaining &&
-                    summary.text.startsWith(`${quotaWindowLabel(t, window.label)} · `)))
-              )
-                return null;
-              const windowSummary = [
-                window.group,
-                quotaWindowLabel(t, window.label),
-                quotaWindowScope(t, window),
-                percentage && !unread ? remainingQuota(t, locale, 100 - window.usedPercent) : null,
-                unread
-                  ? !passed && t("usage.quotasStatusStale")
-                  : percentage
-                    ? t("accountChoice.used", { value: quotaPercent(window.usedPercent, locale) })
-                    : value,
-                window.resetsAt == null
-                  ? null
-                  : passed
-                    ? t("usage.quotasResetPassed")
-                    : t("accountChoice.reset", { time: quotaResetTime(locale, window.resetsAt) }),
-              ];
-              return <span key={window.id}>{windowSummary.filter(Boolean).join(" · ")}</span>;
-            })}
+            {details}
             {limits?.balanceDisplay && limits.balanceDisplay !== summary.text && <span>{limits.balanceDisplay}</span>}
           </div>
         )}
@@ -760,16 +860,46 @@ export function AccountCenter(props: AccountCenterProps) {
               else if (!query) inspected.current = null;
               setQuery(value);
             })}
-            placeholder={t("accountChoice.find")}
+            title={t("accountChoice.find")}
+            placeholder={t("shell.search")}
           />
         </label>
+        {showFilters && (
+          <button
+            type="button"
+            className="ibtn acct-filter"
+            aria-label={t("accountChoice.filter")}
+            title={t("accountChoice.filter")}
+            aria-haspopup="menu"
+            onClick={(event) => {
+              const trigger = event.currentTarget;
+              api.overlays.menu(trigger, [
+                ...filters.map(({ label, checked, toggle }) => ({ label, checked, run: () => toggle(trigger) })),
+                ...(services.size > 1 || selected ? [{ sep: true }, ...serviceOptions(trigger)] : []),
+                ...(props.canRefresh
+                  ? [
+                      { sep: true },
+                      {
+                        icon: "reload" as const,
+                        label: refreshLabel,
+                        disabled: refreshingDisabled,
+                        run: props.onRefresh,
+                      },
+                    ]
+                  : []),
+              ]);
+            }}
+          >
+            <Icon name="sliders" cls="sm" />
+          </button>
+        )}
         {props.canRefresh && (
           <button
             type="button"
             className="ibtn account-center-refresh"
-            aria-label={t(loading ? "common.loading" : "accountChoice.refresh")}
-            title={t(loading ? "common.loading" : "accountChoice.refresh")}
-            disabled={loading || !connected || Boolean(props.probingProfileId)}
+            aria-label={refreshLabel}
+            title={refreshLabel}
+            disabled={refreshingDisabled}
             onClick={props.onRefresh}
           >
             {loading ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="sm" />}
@@ -777,19 +907,25 @@ export function AccountCenter(props: AccountCenterProps) {
         )}
         <button
           type="button"
-          className="btn sm primary"
+          className="btn sm primary account-center-add"
+          aria-label={t("accountChoice.add")}
+          title={t("accountChoice.add")}
           aria-haspopup="menu"
           disabled={!canAuth || !connected}
+          data-setting={props.profileSetupInMenu ? "accounts.profilesSection" : undefined}
           onClick={(event) => api.overlays.menu(event.currentTarget, addOptions, { align: "end" })}
         >
           <Icon name="plus" cls="xs" />
-          {t("accountChoice.add")}
+          <span>{t("accountChoice.add")}</span>
         </button>
       </div>
-      <div className="account-center-tools account-center-filters">
-        {!saved && (rows.length > 1 || filtered || rows.some((row) => row.attention)) && (
+      <div
+        className="account-center-tools account-center-filters"
+        data-active={selected || filter !== "all" ? true : undefined}
+      >
+        {showFilters && (
           <>
-            {services.size > 1 && (
+            {(services.size > 1 || selected) && (
               <button
                 type="button"
                 className="btn xs account-center-service"
@@ -799,17 +935,7 @@ export function AccountCenter(props: AccountCenterProps) {
                 aria-haspopup="menu"
                 onClick={(event) => {
                   const trigger = event.currentTarget;
-                  api.overlays.menu(
-                    trigger,
-                    [["", t("accountChoice.serviceAll")] as const, ...services].map(([key, label]) => ({
-                      label,
-                      checked: key === selected,
-                      run: () => {
-                        if (!key && selected) restoreInspected(trigger);
-                        setService(key);
-                      },
-                    })),
-                  );
+                  api.overlays.menu(trigger, serviceOptions(trigger));
                 }}
               >
                 <Icon name="sliders" cls="sm" />
@@ -817,31 +943,18 @@ export function AccountCenter(props: AccountCenterProps) {
               </button>
             )}
             <div className="account-center-tabs">
-              {(["active", "attention", "paid"] as const).map((key) => {
-                const pressed = filter === key;
-                if (!pressed && !rows.some((row) => row[key] || (key === "active" && defaults.has(row)))) return null;
-                return (
-                  <button
-                    type="button"
-                    className={`btn xs ${pressed ? "" : "ghost"}`}
-                    key={key}
-                    aria-pressed={pressed}
-                    onClick={(event) => {
-                      if (pressed) restoreInspected(event.currentTarget);
-                      setFilter(pressed ? "all" : key);
-                    }}
-                  >
-                    {t(
-                      key === "active"
-                        ? "accountChoice.active"
-                        : key === "paid"
-                          ? "accountChoice.paidFilter"
-                          : "accountChoice.attention",
-                    )}
-                    {pressed && <Icon name="x" cls="xs" />}
-                  </button>
-                );
-              })}
+              {filters.map(({ key, checked, label, toggle }) => (
+                <button
+                  type="button"
+                  className={checked ? "btn xs" : "btn xs ghost"}
+                  key={key}
+                  aria-pressed={checked}
+                  onClick={(event) => toggle(event.currentTarget)}
+                >
+                  {label}
+                  {checked && <Icon name="x" cls="xs" />}
+                </button>
+              ))}
             </div>
           </>
         )}

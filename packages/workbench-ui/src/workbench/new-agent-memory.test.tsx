@@ -18,13 +18,22 @@ function activeNewWrap(): HTMLElement | null {
   return document.querySelector<HTMLElement>('[data-tab-panel]:not([aria-hidden="true"]) .newwrap');
 }
 
-function accountButton(name: RegExp) {
-  return within(activeNewWrap()!).findByRole("button", { name });
+async function openAccountMenu(name: RegExp) {
+  const draft = activeNewWrap()!;
+  expect(
+    draft.querySelector(".draft-account-context, .new-account-notice, .account-context-btn, .is-account"),
+  ).toBeNull();
+  fireEvent.click(draft.querySelector(".chip.prof")!);
+  const picker = await screen.findByRole("menu");
+  fireEvent.click(await within(picker).findByRole("button", { name: "账号" }));
+  const selected = await screen.findByRole("menuitemradio", { checked: true, name });
+  return selected;
 }
 
-async function openAccountMenu(name: RegExp) {
-  fireEvent.click(await accountButton(name));
-  return screen.findByRole("menuitemradio", { checked: true });
+async function checkAccount(name: RegExp) {
+  await openAccountMenu(name);
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 }
 
 async function openNewAgentTab(label = "开始新对话") {
@@ -91,11 +100,10 @@ async function enterAccountDraft(storageKey: string, fixed: boolean) {
     await pickExecutorInActiveNew("Codex");
   }
   const draft = activeNewWrap()!;
-  const account = await accountButton(/01 · Acme Engineering/);
   if (fixed) {
-    fireEvent.click(account);
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^档案 · 02 · Acme Engineering/ }));
-    await accountButton(/02 · Acme Engineering/);
+    await openAccountMenu(/01 · Acme Engineering/);
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^账号 · 02 · Acme Engineering/ }));
+    await checkAccount(/02 · Acme Engineering/);
   }
   fireEvent(draft.querySelector(".ProseMirror")!, new CustomEvent("ramulus:set-value", { detail: "保留原收件账号" }));
   return session;
@@ -108,6 +116,181 @@ function closeDraftSession(session: ReturnType<typeof createStudyDraft>) {
 }
 
 describe("New Agent memory, draft persistence, and recovery", () => {
+  it.each(["needs-login", "locked", "missing-profile", "error"] as const)(
+    "keeps the selected sign-in on the welcome card and preserves unrelated failures (%s)",
+    async (status) => {
+      await Promise.all([
+        preloadSettings(),
+        import("../settings/accounts/AccountsPage.tsx"),
+        import("../settings/agents/AuthWizard.tsx"),
+      ]);
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await client.snapshot();
+      snapshot.agentProfiles = [];
+      snapshot.vaultCredentials = [];
+      snapshot.accountPools = [];
+      snapshot.executorBindings = [];
+      const codex = snapshot.executors.find((e) => e.id === "codex")!;
+      codex.accountLifecycle = { ...codex.accountLifecycle, targetedLogin: true };
+      if (status === "missing-profile") {
+        snapshot.executorBindings.push({
+          id: "codex-default",
+          executor: "codex",
+          scope: { kind: "executor_default" },
+          target: { kind: "isolated_profile", profileId: "missing" },
+          envOverrides: {},
+          customBinary: null,
+          updatedAt: 10,
+        });
+      }
+      snapshot.executors = [...snapshot.executors.filter((e) => e !== codex), codex];
+      for (const exec of snapshot.executors) {
+        exec.readiness.status = exec === codex && status === "error" ? "error" : "needs-login";
+        exec.readiness.message = exec.readiness.status === "error" ? "Runtime unavailable" : "Sign-in required";
+        exec.readiness.loginCommand = `${exec.id} login`;
+        if (exec.auth && exec.readiness.status === "needs-login") {
+          exec.auth.state = "unauthenticated";
+          exec.auth.accounts = [];
+          exec.auth.activeAccountId = null;
+        }
+      }
+      const start = vi.spyOn(client.agentAuth!, "start");
+      const getStepUpStatus = vi.fn(async () => ({ elevated: status !== "locked", expiresAt: null, loopback: true }));
+      // A catalog retry must read the same failure as the initial inventory.
+      const store = createHostStore(
+        {
+          ...client,
+          baseUrl: "http://127.0.0.1:12345",
+          getStepUpStatus,
+          snapshot: async () => snapshot,
+          refreshExecutor: async (id) => snapshot.executors.find((exec) => exec.id === id) ?? null,
+        },
+        { treeCacheKey: null },
+      );
+      const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        await openNewAgentTab();
+        const draft = activeNewWrap()!;
+        await waitFor(() => expect(draft.querySelector(".chip.prof")?.textContent).toContain("Codex"));
+        const editor = draft.querySelector(".ProseMirror")!;
+        fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Keep this draft" }));
+        const card = draft.querySelector<HTMLElement>(".zero-agent-card")!;
+        expect(card).not.toBeNull();
+        if (status !== "error") {
+          const first = card.querySelector(".zero-agent-logins button");
+          expect(within(card).getByRole("button", { name: "登录 Codex" })).toBe(first);
+          expect(draft.querySelector(".blocked-note")).toBeNull();
+          expect(draft.textContent).not.toContain("codex login");
+        } else {
+          expect(draft.querySelector(".blocked-note")?.textContent).toContain("Runtime unavailable");
+        }
+        expect(editor.textContent).toBe("Keep this draft");
+        expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(true);
+        if (status !== "error") {
+          await waitFor(() => expect(getStepUpStatus).toHaveBeenCalledTimes(1));
+          fireEvent.click(within(card).getByRole("button", { name: "登录 Codex" }));
+          if (status === "needs-login") {
+            const dialog = await screen.findByRole("dialog");
+            expect(await within(dialog).findByText("选择登录方式")).toBeTruthy();
+          } else {
+            await waitFor(() => expect(document.querySelector(".set-veil .account-center")).not.toBeNull());
+            expect(document.querySelector(".auth-wiz")).toBeNull();
+          }
+          expect(start).not.toHaveBeenCalled();
+          expect(editor.textContent).toBe("Keep this draft");
+        }
+      } finally {
+        view.unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
+  it.each(["workspace", "executor", "scoped", "delayed", "failed"] as const)(
+    "keeps a plain native draft quiet after an explicit pick, except for a configured destination (%s)",
+    async (scenario) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await client.snapshot();
+      const codex = snapshot.executors.find((executor) => executor.id === "codex")!;
+      const profile = snapshot.agentProfiles!.find((entry) => entry.executor === "codex")!;
+      codex.auth!.canPinAccount = true;
+      codex.auth!.accounts[0]!.stableIdentity = true;
+      snapshot.vaultCredentials = [];
+      snapshot.accountPools = [];
+      snapshot.agentProfiles = scenario === "scoped" ? [profile] : [];
+      snapshot.executorBindings =
+        scenario === "scoped"
+          ? [
+              {
+                id: "workspace-specific",
+                executor: "codex",
+                scope: { kind: "workspace", workspaceId: "w-renderer" },
+                target: { kind: "isolated_profile", profileId: profile.id },
+                envOverrides: {},
+                customBinary: null,
+                updatedAt: 10,
+              },
+            ]
+          : [];
+      snapshot.deferredSlices = scenario === "delayed" || scenario === "failed";
+      const store = createHostStore({ ...client, snapshot: async () => snapshot }, { treeCacheKey: null });
+      const load = vi.spyOn(store, "ensureDeferredSnapshot");
+      if (scenario === "delayed") load.mockReturnValue(new Promise<void>(() => {}));
+      if (scenario === "failed") load.mockRejectedValue(new Error("Account catalog unavailable"));
+      const command = vi.spyOn(store, "command");
+      const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        await openNewAgentTab();
+        const draft = activeNewWrap()!;
+        if (!draft.querySelector(".chip.prof")?.textContent?.includes("Codex")) await pickExecutorInActiveNew("Codex");
+        if (snapshot.deferredSlices) await waitFor(() => expect(load).toHaveBeenCalledWith(undefined, ["accounts"]));
+        if (scenario !== "scoped") {
+          fireEvent.click(draft.querySelector(".chip.prof")!);
+          const picker = await screen.findByRole("menu");
+          expect(within(picker).queryByRole("button", { name: "账号" })).toBeNull();
+          fireEvent.keyDown(document, { key: "Escape" });
+          await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        }
+        const editor = draft.querySelector(".ProseMirror")!;
+        const text = "Review this change";
+        fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: text }));
+        if (scenario === "executor") await pickExecutorInActiveNew("Claude Code");
+        else {
+          fireEvent.click(draft.querySelector(".new-target-seg.is-workspace")!);
+          await waitFor(() => expect(document.querySelector('[data-ws-id="w-renderer"].tpk-row')).toBeTruthy());
+          fireEvent.click(document.querySelector('[data-ws-id="w-renderer"].tpk-row')!);
+          await waitFor(() =>
+            expect(draft.querySelector(".new-target-seg.is-workspace")?.textContent).toContain("渲染器实验"),
+          );
+        }
+        const send = draft.querySelector<HTMLButtonElement>("button.send")!;
+        await waitFor(() => expect(send.disabled).toBe(false));
+        fireEvent.click(send);
+        const creates = () => command.mock.calls.filter(([type]) => type === "agent.create");
+        if (scenario === "scoped") {
+          await screen.findByText(/请核对后重新选择/);
+          expect(editor.textContent).toBe(text);
+          expect(creates()).toHaveLength(0);
+        } else {
+          await waitFor(() => expect(creates()).toHaveLength(1));
+          expect(creates()[0]?.[1]).toMatchObject({
+            text,
+            executor: scenario === "executor" ? "claude" : "codex",
+            ...(scenario !== "executor" && { workspaceId: "w-renderer" }),
+            expectedDefault: { bindingId: null },
+          });
+        }
+      } finally {
+        view.unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("records the default account in the same update as the first and last character", async () => {
     const ui = uiStore.createUiStore(null);
     const create = vi.spyOn(uiStore, "createUiStore").mockReturnValueOnce(ui);
@@ -115,7 +298,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     try {
       await waitFor(() => expect(session.store.getState().connection).toBe("live"));
       await openNewAgentTab();
-      await accountButton(/01 · Acme Engineering/);
+      await checkAccount(/01 · Acme Engineering/);
       const editor = await within(activeNewWrap()!).findByRole("textbox", { name: "消息输入" });
       const target = editor.closest<HTMLElement>(".composer")!.dataset.target!;
       act(() => editor.focus());
@@ -170,14 +353,15 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         );
         const draft = activeNewWrap()!;
         if (mode === "unchanged") {
-          await accountButton(/01 · Acme Engineering/);
+          await checkAccount(/01 · Acme Engineering/);
         } else {
-          await within(draft).findByText(/请核对后重新选择/);
+          expect(draft.textContent).not.toContain("请核对后重新选择");
           expect(draft.querySelector(".ProseMirror")?.getAttribute("contenteditable")).toBe("true");
-          fireEvent.click(within(draft).getByRole("button", { name: "重新选择账号" }));
+          fireEvent.click(draft.querySelector("button.send")!);
+          await screen.findByText(/请核对后重新选择/);
           expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
           fireEvent.click(await screen.findByRole("menuitemradio", { name: /默认.*02 · Acme Engineering/ }));
-          await accountButton(/02 · Acme Engineering/);
+          await checkAccount(/02 · Acme Engineering/);
         }
         expect(draft.querySelector(".new-account-notice")).toBeNull();
         expect(draft.querySelector(".blocked-note")).toBeNull();
@@ -220,7 +404,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     }
   });
 
-  it("keeps account details in the menu and only shows actionable notices above the draft", async () => {
+  it("shows accounts and billing only inside the Agent menu, including after switching", async () => {
     const { client, store, view } = createStudyDraft({ kind: "isolated_profile", profileId: "example-01" });
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
@@ -229,18 +413,15 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         await pickExecutorInActiveNew("Codex");
       }
       const draft = activeNewWrap()!;
-      const notice = () => draft.querySelector(".new-account-notice")?.textContent;
-      expect((await accountButton(/档案 · 01 · Acme Engineering/)).textContent).toBe("01 · Acme Engineering");
-      expect(notice()).toBeUndefined();
+      expect(draft.textContent).not.toContain("01 · Acme Engineering");
       expect(draft.textContent).not.toMatch(/全局默认|剩余 39%|额度用尽时暂停/);
       const inherited = await openAccountMenu(/01 · Acme Engineering/);
       expect(inherited.textContent).toContain("全局默认");
       expect(inherited.textContent).toContain("剩余 39%");
       expect(inherited.textContent).toContain("额度用尽时暂停");
       expect(inherited.textContent).not.toContain("仅本次对话");
-      fireEvent.click(screen.getByRole("menuitemradio", { name: /^档案 · 02 · Acme Engineering/ }));
-      expect((await accountButton(/档案 · 02 · Acme Engineering/)).textContent).toBe("02 · Acme Engineering");
-      expect(notice()).toBeUndefined();
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /^账号 · 02 · Acme Engineering/ }));
+      expect(draft.textContent).not.toContain("02 · Acme Engineering");
       expect(draft.textContent).not.toMatch(/仅本次对话|剩余 64%|重置|用完暂停/);
       const fixed = await openAccountMenu(/02 · Acme Engineering/);
       expect(fixed.textContent).toContain("team-02@example.invalid");
@@ -248,8 +429,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       expect(fixed.textContent).toContain("5 小时窗口 · 剩余 64%");
       expect(fixed.textContent).toContain("重置");
       fireEvent.click(await screen.findByRole("menuitemradio", { name: /Acme Team/ }));
-      expect((await accountButton(/账号池 · Acme Team/)).textContent).toBe("Acme Team");
-      expect(notice()).toBeUndefined();
+      expect(draft.textContent).not.toContain("Acme Team");
       expect(draft.textContent).not.toMatch(/预计分配|剩余 64%|可自动切换/);
       const pool = await openAccountMenu(/Acme Team/);
       expect(pool.textContent).toContain("预计分配给 02 · Acme Engineering");
@@ -257,15 +437,15 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       expect(pool.textContent).toContain("可自动切换的备用账号 1 个");
       expect(pool.textContent).not.toContain("额度用尽时暂停");
       fireEvent.click(await screen.findByRole("menuitemradio", { name: /Magpie 本地网关/ }));
-      await waitFor(() => expect(notice()).toBe("由网关分配 · 费用未知"));
+      expect(draft.textContent).not.toContain("由网关分配 · 费用未知");
       expect(draft.textContent).not.toMatch(/仅本次对话|额度未知|剩余 64%|剩余 39%|全局默认/);
       const gateway = await openAccountMenu(/Magpie 本地网关/);
+      expect(gateway.textContent).toContain("由网关分配 · 费用未知");
       expect(gateway.textContent).toContain("仅本次对话");
       expect(gateway.textContent).toContain("实际账号不可见");
       expect(gateway.textContent).toContain("额度未知");
       fireEvent.click(screen.getByRole("menuitemradio", { name: /默认.*01 · Acme Engineering/ }));
-      await accountButton(/01 · Acme Engineering/);
-      expect(notice()).toBeUndefined();
+      await checkAccount(/01 · Acme Engineering/);
     } finally {
       view.unmount();
       store.stop();
@@ -290,23 +470,21 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       const send = () => draft.querySelector<HTMLButtonElement>("button.send")!;
       const text = "核实后再发送";
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: text }));
-      const recover = await within(draft).findByRole("button", { name: "重新选择账号" });
-      expect(draft.querySelector(".new-account-notice")?.textContent).toContain("还没确认登录");
-      expect(send().disabled).toBe(true);
+      expect(draft.textContent).not.toContain("还没确认登录");
+      expect(send().disabled).toBe(false);
       expect(editor.getAttribute("contenteditable")).toBe("true");
       fireEvent.keyDown(editor, { key: "Enter", code: "Enter", keyCode: 13 });
-      fireEvent.click(recover);
-      const fixed = await screen.findByRole("menuitemradio", { name: /^档案 · 01 · Acme Engineering/ });
+      const fixed = await screen.findByRole("menuitemradio", { name: /^账号 · 01 · Acme Engineering/ });
       expect(fixed.getAttribute("aria-disabled")).toBe("true");
       expect(fixed.textContent).toContain("还没确认登录");
       expect(screen.getByRole("menuitemradio", { name: /^默认/ }).getAttribute("aria-disabled")).toBe("true");
       expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
       expect(screen.getByRole("menuitem", { name: /管理账号与凭据/ }).getAttribute("aria-disabled")).toBeNull();
-      fireEvent.click(screen.getByRole("menuitemradio", { name: /^档案 · 02 · Acme Engineering/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /^账号 · 02 · Acme Engineering/ }));
       await waitFor(() => expect(send().disabled).toBe(false));
       expect(editor.textContent).toBe(text);
       expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
-      expect((await openAccountMenu(/02 · Acme Engineering/)).textContent).toContain("档案 · 02");
+      expect((await openAccountMenu(/02 · Acme Engineering/)).textContent).toContain("账号 · 02");
     } finally {
       closeDraftSession(session);
     }
@@ -326,8 +504,8 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         await pickExecutorInActiveNew("Codex");
       }
       await openAccountMenu(/03 · Acme Engineering/);
-      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^档案 · 01 · Acme Engineering/ }));
-      await accountButton(/01 · Acme Engineering/);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^账号 · 01 · Acme Engineering/ }));
+      await checkAccount(/01 · Acme Engineering/);
       const draft = activeNewWrap()!;
       const editor = draft.querySelector<HTMLElement>(".ProseMirror")!;
       const send = () => draft.querySelector<HTMLButtonElement>("button.send")!;
@@ -339,24 +517,22 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       await act(async () => {
         await client.profiles!.remove("example-01");
       });
-      await within(draft).findByRole("button", { name: "重新选择账号" });
-      expect(send().disabled).toBe(true);
-      expect(draft.querySelector(".new-account-notice")?.textContent).toContain("请核对后重新选择");
+      expect(send().disabled).toBe(false);
+      expect(draft.textContent).not.toContain("请核对后重新选择");
       await act(async () => {
         await client.profiles!.update("example-02", { name: "01 · Acme Engineering" });
       });
-      expect(draft.querySelector(".new-account-notice")?.textContent).toContain("请核对后重新选择");
-      expect(draft.querySelector(".blocked-note")?.textContent).toContain("尚未发送，内容已保留");
+      expect(draft.textContent).not.toContain("请核对后重新选择");
+      expect(draft.querySelector(".blocked-note")).toBeNull();
       expect(editor.getAttribute("contenteditable")).toBe("true");
       expect(editor.textContent).toBe(text);
       const edited = `${text}，已补充`;
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: edited }));
-      expect(send().disabled).toBe(true);
-      fireEvent.keyDown(editor, { key: "Enter", code: "Enter", keyCode: 13 });
+      expect(send().disabled).toBe(false);
+      fireEvent.click(send());
       expect(creates()).toHaveLength(0);
-
-      fireEvent.click(within(draft).getByRole("button", { name: "重新选择账号" }));
-      const other = await screen.findByRole("menuitemradio", { name: /^档案 · 01 · Acme Engineering/ });
+      await screen.findByText(/请核对后重新选择/);
+      const other = await screen.findByRole("menuitemradio", { name: /^账号 · 01 · Acme Engineering/ });
       expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
       expect(other.textContent).toContain("team-02@example.invalid");
       fireEvent.click(other);
@@ -384,7 +560,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         await pickExecutorInActiveNew("Codex");
       }
       const draft = activeNewWrap()!;
-      await accountButton(/Acme Team/);
+      await checkAccount(/Acme Team/);
       const editor = draft.querySelector<HTMLElement>(".ProseMirror")!;
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "保留这条未发送的草稿" }));
       const pool = store.getState().accountPools![0]!;
@@ -394,13 +570,12 @@ describe("New Agent memory, draft persistence, and recovery", () => {
           members: pool.members.map((member) => ({ ...member, enabled: false })),
         });
       });
-      const recover = await within(draft).findByRole("button", { name: "重新选择账号" });
-      expect(draft.querySelector(".new-account-notice")?.textContent).toBe("已停用");
-      expect(draft.querySelector(".blocked-note")?.textContent).toContain("尚未发送，内容已保留");
+      expect(draft.textContent).not.toContain("已停用");
+      expect(draft.querySelector(".blocked-note")).toBeNull();
       expect(draft.textContent).not.toContain("预计分配");
       expect(editor.getAttribute("contenteditable")).toBe("true");
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "保留这条未发送的草稿，继续编辑" }));
-      fireEvent.click(recover);
+      fireEvent.click(draft.querySelector("button.send")!);
       const options = await screen.findAllByRole("menuitemradio", { name: /Acme Team/ });
       expect(options).toHaveLength(2);
       for (const option of options) {
@@ -409,7 +584,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       }
       expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
       fireEvent.click(screen.getByRole("menuitemradio", { name: /01 · Acme Engineering/ }));
-      await accountButton(/01 · Acme Engineering/);
+      await checkAccount(/01 · Acme Engineering/);
       expect(draft.querySelector(".new-account-notice")).toBeNull();
       expect(draft.querySelector(".ProseMirror")?.textContent).toContain("保留这条未发送的草稿，继续编辑");
       expect(within(draft).queryByRole("button", { name: "重新选择账号" })).toBeNull();

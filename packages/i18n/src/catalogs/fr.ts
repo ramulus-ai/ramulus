@@ -6542,7 +6542,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accounts.localServicesStartChat": "Discuter avec le Moteur intégré",
   "accounts.localServicesLocate": "Afficher les Paramètres",
   "accounts.localServicesDismiss": "Fermer",
-  "accounts.nativeSection": "Connexions CLI natives",
+  "accounts.nativeSection": "Connexion en ligne de commande",
   "accounts.nativeEmpty":
     "Aucun Agent externe connecté détecté pour le moment. Connectez-vous depuis Agents ou ci-dessous.",
   "accounts.nativeBoundBadge": "Identifiant utilisé : {label}",
@@ -6597,33 +6597,40 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accounts.vaultSecretNote":
     "Les secrets restent chiffrés sur le Host sélectionné et ne sont jamais renvoyés ni journalisés.",
   "accounts.profileDuplicate": "Cet agent a déjà un profil de ce nom.",
-  "accounts.profileUnconfirmed": "Connexion non confirmée. Vérifiez le profil.",
+  "accounts.profileUnconfirmed": "La connexion n’est pas encore confirmée. Vérifiez l’état du compte.",
   "accounts.profileMissing": "Aucune session valide. Reconnectez-vous ou importez des identifiants.",
   "accounts.profileGoogle":
     "Choisissez le compte Google à ajouter. Les identifiants seront enregistrés dans le dossier du profil.",
   "accounts.profileSearch": "Rechercher un profil, un agent ou un e-mail",
   "accounts.profileAddAnother": "Ajouter un autre compte",
-  "accounts.profilesSection": "Profiles multicomptes isolés (facultatif)",
+  "accounts.profilesSection": "Autres comptes",
   "accounts.profilesSubtitle":
-    "Créez des Profiles professionnels et personnels distincts pour le même Agent et associez-les par Projet, Espace de travail ou conversation.",
-  "accounts.profilesAdd": "Nouveau Profile isolé",
+    "La nouvelle connexion est enregistrée séparément. La connexion en ligne de commande et le compte par défaut restent inchangés.",
+  "accounts.profilesAdd": "Ajouter un compte",
   "accounts.profilesEmpty":
     "Votre configuration et votre connexion natives sont utilisées par défaut. Créez un Profile isolé dès que vous avez besoin de comptes distincts.",
-  "accounts.profileManaged": "Répertoire isolé géré",
-  "accounts.profileManagedDesc":
-    "Le Host crée un dossier isolé dédié à l’authentification et aux sessions sans toucher à votre connexion native.",
-  "accounts.profileExternal": "Répertoire externe monté",
-  "accounts.profileCloneOption":
-    "Cloner les Paramètres de base et MCP, isoler uniquement l’authentification et les sessions",
+  "accounts.profileManaged": "Enregistré dans Ramulus",
+  "accounts.profileExternalHint":
+    "Pour les comptes déjà connectés ailleurs que Ramulus n’a pas détectés automatiquement.",
+  "accounts.profileNickname": "Surnom (facultatif)",
+  "accounts.profileOptions": "Plus d’options",
+  "accounts.profileFolder": "Dossier de connexion sur l’hôte",
+  "accounts.profileAddFolder": "Ajouter et vérifier la connexion",
+  "accounts.profileRemove": "Retirer le compte",
+  "accounts.profileDeleteLocal":
+    "La connexion enregistrée par Ramulus et les données locales du dossier ci-dessous seront supprimées. Le compte chez le fournisseur sera conservé.",
+  "accounts.profileExternal": "Utiliser un dossier de connexion existant",
+  "accounts.profileCloneOption": "Reprendre les réglages",
   "accounts.profileCloneDesc":
-    "Copie les préférences non secrètes, les serveurs MCP et les Skills en ignorant strictement les jetons, identifiants et historiques de discussion.",
+    "Copie les réglages pris en charge par cet agent, sans les identifiants ni les conversations.",
   "accounts.profileExternalDesc":
-    "Monte un dossier de configuration existant que vous maintenez déjà ; supprimer ce Profile dans Ramulus ne supprime jamais les fichiers sur disque.",
+    "Le dossier choisi est utilisé directement. Tout changement de connexion affecte les autres outils qui l’utilisent. Retirer le compte conserve les fichiers d’origine.",
   "accounts.profileProbe": "Vérifier l’état",
   "accounts.profileLogin": "Connecter le Profile",
   "accounts.profileBindDefault": "Définir par défaut",
   "accounts.profileUnbind": "Utiliser le mode natif par défaut",
-  "accounts.profileExternalDeleteSafe": "Démontage uniquement — les fichiers sur disque restent intacts.",
+  "accounts.profileExternalDeleteSafe":
+    "Le compte sera retiré de Ramulus uniquement. Le dossier d’origine et les identifiants seront conservés.",
   "auth.interrupted": "Suivi de la connexion interrompu",
   "auth.interruptedHint": "Réessayez pour vérifier la même session sans recommencer.",
   "auth.agyNeedsLogin":
@@ -8681,7 +8688,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accounts.preset.anthropicDesc": "Clé API officielle Anthropic Claude",
   "accounts.preset.openaiDesc": "Clé API officielle OpenAI",
   "accounts.preset.openrouterDesc": "Routeur multi-modèles",
-  "accounts.profileDefaultName": "Travail",
+  "accounts.profileDefaultName": "Nouveau compte",
   "approval.risk.read": "Lecture seule",
   "approval.risk.write": "Modification de fichier",
   "approval.risk.execute": "Exécution de commande",
@@ -11008,7 +11015,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accounts.removeHeader": "Supprimer l’en-tête",
   "accounts.regionLabel": "Région (facultatif)",
   "accounts.regionPlaceholder": "ex. us-east-1",
-  "accounts.profileCreateAndLogin": "Créer et se connecter",
+  "accounts.profileCreateAndLogin": "Passer à la connexion",
   "accounts.profileScopeAssign": "Surcharges de projet / d’espace de travail",
   "accounts.profileScopeAdded": "Profil « {name} » associé pour {scope}",
   "accounts.profileUnsupportedHint":
@@ -11922,7 +11929,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.cfg.manageConnectors": "Gérer les connecteurs",
   "companion.cfg.composioConnectedApps":
     "{count, plural, one {# application associée} other {# applications associées}} via Composio",
-  "companion.cfg.composioDisconnected": "Connectez votre messagerie, votre agenda ou d’autres applications.",
+  "companion.cfg.composioDisconnected": "Connectez-vous à plus de 100 services MCP",
   "companion.access.change": "Modifier l’accès",
   "companion.cfg.addCapabilities": "Ajouter des fonctions",
   "companion.cfg.browseSkills": "Parcourir les compétences",
@@ -13367,7 +13374,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "wt.disc.openSettings": "Ouvrir les paramètres",
   "set.wtDisc.modeSub":
     "Choisissez si les worktrees Git externes proposent une vérification, sont ajoutés automatiquement ou restent manuels.",
-  "accounts.discoverBtn": "Analyser les comptes locaux",
+  "accounts.discoverBtn": "Rechercher des comptes existants",
   "accounts.discoverScanning": "Analyse en cours…",
   "accounts.discoverBannerTitle":
     "{count, plural, one {# compte local prêt à être adopté} other {# comptes locaux prêts à être adoptés}}",
@@ -13384,7 +13391,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accounts.discoverKeychainConsent": "Autoriser la lecture de la connexion Antigravity depuis le Trousseau macOS",
   "accounts.discoverKeychainConsentDesc":
     "macOS peut demander l’accès au Trousseau une fois ; les identifiants sont écrits uniquement dans le répertoire géré 0700 de Ramulus.",
-  "accounts.discoverAdoptAction": "Adopter la sélection ({n})",
+  "accounts.discoverAdoptAction": "{n, plural, one {Ajouter # compte} other {Ajouter # comptes}}",
   "accounts.discoverDoneTitle": "{count, plural, one {# compte adopté} other {# comptes adoptés}}",
   "accounts.discoverDoneSub":
     "Les profils vérifiés sont prêts à être définis par défaut ou regroupés dans un pool de comptes.",
