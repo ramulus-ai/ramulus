@@ -6226,7 +6226,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accounts.localServicesStartChat": "Чат со встроенным движком",
   "accounts.localServicesLocate": "Показать настройки",
   "accounts.localServicesDismiss": "Скрыть",
-  "accounts.nativeSection": "Вход через нативный CLI",
+  "accounts.nativeSection": "Вход через командную строку",
   "accounts.nativeEmpty":
     "Авторизованные внешние Агенты пока не обнаружены. Войдите в разделе «Агенты» или ниже, чтобы подключить.",
   "accounts.nativeBoundBadge": "Учётные данные: {label}",
@@ -6281,31 +6281,39 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accounts.vaultSecretNote":
     "Секреты хранятся в зашифрованном виде на выбранном Host и никогда не передаются обратно и не записываются в журналы.",
   "accounts.profileDuplicate": "У этого агента уже есть профиль с таким именем.",
-  "accounts.profileUnconfirmed": "Вход не подтверждён. Проверьте профиль.",
+  "accounts.profileUnconfirmed": "Вход ещё не подтверждён. Проверьте состояние аккаунта.",
   "accounts.profileMissing": "Войдите заново или импортируйте учётные данные для этого профиля.",
   "accounts.profileGoogle": "Выберите аккаунт Google. Учётные данные сохранятся в папке профиля.",
   "accounts.profileSearch": "Поиск по профилям, агентам или почте",
   "accounts.profileAddAnother": "Добавить ещё один аккаунт",
-  "accounts.profilesSection": "Изолированные мультиаккаунтные профили (опционально)",
+  "accounts.profilesSection": "Другие аккаунты",
   "accounts.profilesSubtitle":
-    "Создавайте отдельные рабочие и личные профили для одного Агента и привязывайте их к Проекту, Рабочей области или отдельному диалогу.",
-  "accounts.profilesAdd": "Новый изолированный профиль",
+    "Данные нового входа сохранятся отдельно. Вход через командную строку и аккаунт по умолчанию не изменятся.",
+  "accounts.profilesAdd": "Добавить аккаунт",
   "accounts.profilesEmpty":
     "По умолчанию используются ваши нативные настройки и вход. Создайте изолированный профиль, когда понадобятся отдельные аккаунты.",
-  "accounts.profileManaged": "Управляемый изолированный каталог",
-  "accounts.profileManagedDesc":
-    "Host создаёт отдельный изолированный каталог для авторизации и сессий, не затрагивая ваш нативный вход.",
-  "accounts.profileExternal": "Подключённый внешний каталог",
-  "accounts.profileCloneOption": "Клонировать базовые настройки и MCP, изолировать только авторизацию и сессии",
+  "accounts.profileManaged": "Сохранено в Ramulus",
+  "accounts.profileExternalHint":
+    "Для аккаунтов, в которые вы уже вошли в другом месте, но которые не удалось найти автоматически.",
+  "accounts.profileNickname": "Псевдоним (необязательно)",
+  "accounts.profileOptions": "Дополнительные параметры",
+  "accounts.profileFolder": "Папка входа на хосте",
+  "accounts.profileAddFolder": "Добавить и проверить вход",
+  "accounts.profileRemove": "Удалить аккаунт",
+  "accounts.profileDeleteLocal":
+    "Будут удалены сохранённые в Ramulus данные входа и локальные данные в указанной ниже папке. Аккаунт у поставщика услуг сохранится.",
+  "accounts.profileExternal": "Использовать существующую папку входа",
+  "accounts.profileCloneOption": "Перенести настройки",
   "accounts.profileCloneDesc":
-    "Копирует несекретные параметры, серверы MCP и Skill, строго пропуская токены, учётные данные и историю чатов.",
+    "Копируются только настройки, которые поддерживает этот агент. Данные входа и чаты не копируются.",
   "accounts.profileExternalDesc":
-    "Подключает уже поддерживаемый вами каталог конфигурации; удаление этого профиля в Ramulus никогда не удаляет файлы с диска.",
+    "Выбранная папка используется напрямую. Смена аккаунта затронет другие инструменты, использующие эту папку. При удалении аккаунта исходные файлы сохранятся.",
   "accounts.profileProbe": "Проверить статус",
   "accounts.profileLogin": "Войти в профиль",
   "accounts.profileBindDefault": "Сделать профилем по умолчанию",
   "accounts.profileUnbind": "Использовать нативный по умолчанию",
-  "accounts.profileExternalDeleteSafe": "Только отключает каталог — файлы на диске останутся нетронутыми.",
+  "accounts.profileExternalDeleteSafe":
+    "Аккаунт будет удалён только из Ramulus. Исходная папка и данные входа сохранятся.",
   "auth.interrupted": "Обновление статуса входа прервано",
   "auth.interruptedHint": "Повторите попытку, чтобы проверить текущий сеанс без повторного входа.",
   "auth.agyNeedsLogin":
@@ -8309,7 +8317,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accounts.preset.anthropicDesc": "Официальный API-ключ Anthropic Claude",
   "accounts.preset.openaiDesc": "Официальный API-ключ OpenAI",
   "accounts.preset.openrouterDesc": "Мультимодельный маршрутизатор",
-  "accounts.profileDefaultName": "Рабочий",
+  "accounts.profileDefaultName": "Новый аккаунт",
   "approval.risk.read": "Только чтение",
   "approval.risk.write": "Изменение файлов",
   "approval.risk.execute": "Выполнение команды",
@@ -10620,7 +10628,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accounts.removeHeader": "Удалить заголовок",
   "accounts.regionLabel": "Регион (необязательно)",
   "accounts.regionPlaceholder": "например, us-east-1",
-  "accounts.profileCreateAndLogin": "Создать и войти",
+  "accounts.profileCreateAndLogin": "Перейти ко входу",
   "accounts.profileScopeAssign": "Переопределения для проектов / рабочих областей",
   "accounts.profileScopeAdded": "Профиль «{name}» привязан к {scope}",
   "accounts.profileUnsupportedHint":
@@ -12974,7 +12982,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "wt.disc.openSettings": "Открыть настройки",
   "set.wtDisc.modeSub":
     "Выберите, предлагать ли внешние Git worktree на проверку, добавлять автоматически или только вручную.",
-  "accounts.discoverBtn": "Найти локальные аккаунты",
+  "accounts.discoverBtn": "Найти существующие аккаунты",
   "accounts.discoverScanning": "Поиск…",
   "accounts.discoverBannerTitle":
     "{count, plural, one {Найден # локальный аккаунт для добавления} few {Найдено # локальных аккаунта для добавления} many {Найдено # локальных аккаунтов для добавления} other {Найдено # локального аккаунта для добавления}}",
@@ -12991,7 +12999,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accounts.discoverKeychainConsent": "Разрешить чтение входа Antigravity из Связки ключей macOS",
   "accounts.discoverKeychainConsentDesc":
     "macOS может один раз запросить доступ к Связке ключей; данные сохраняются строго в управляемом каталоге Ramulus (0700).",
-  "accounts.discoverAdoptAction": "Добавить выбранные ({n})",
+  "accounts.discoverAdoptAction":
+    "{n, plural, one {Добавить # аккаунт} few {Добавить # аккаунта} many {Добавить # аккаунтов} other {Добавить # аккаунта}}",
   "accounts.discoverDoneTitle":
     "{count, plural, one {Добавлен # аккаунт} few {Добавлено # аккаунта} many {Добавлено # аккаунтов} other {Добавлено # аккаунта}}",
   "accounts.discoverDoneSub": "Проверенные профили готовы к назначению по умолчанию или добавлению в пул аккаунтов.",

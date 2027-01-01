@@ -401,7 +401,7 @@ describe("AuthWizard", () => {
     );
     try {
       const dlg = within(await screen.findByRole("dialog", { name: "登录 Antigravity" }));
-      expect(dlg.getByText("独立档案：Work")).toBeTruthy();
+      expect(dlg.getByText("账号 · Work")).toBeTruthy();
       expect(dlg.getAllByRole("radio")).toHaveLength(1);
       expect(dlg.queryByText("导入已有凭据")).toBeNull();
       fireEvent.click(dlg.getByRole("button", { name: "继续" }));

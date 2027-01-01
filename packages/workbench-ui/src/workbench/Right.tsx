@@ -2127,7 +2127,8 @@ const AgentStructure = memo(function AgentStructure({
 
   const showTreeCard = rows.length > 1 || Boolean(relatedAsgn);
   const showAccountRow =
-    !a.nativeSubagent && (agentAuth.hasExplicitOverride || agentAuth.canSwitch || agentAuth.hasKnownDefaultAccount);
+    !a.nativeSubagent &&
+    (agentAuth.hasExplicitOverride || agentAuth.canSwitch || !agentAuth.usesSharedLogin || agentAuth.reviewRequired);
   const accountDescription = [agentAuth.activeLabel, agentAuth.billingNotice].filter(Boolean).join(" · ");
   const accountValue = <AccountLabel auth={agentAuth} pending={Boolean(a.accountTransfer)} />;
   const { current: currentNative, prior: priorSessions, role: nativeRole } = agentNativeSessions(a);

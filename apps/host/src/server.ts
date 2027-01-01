@@ -9795,7 +9795,10 @@ export function createApp(
     const result = await accountOperation(c, (signal) => host.profileImport.import(input.data, signal));
     host.caches.nativeSessions.clear();
     host.usage.invalidateQuotas();
-    invalidateBinding(result.profile.executor, isDefaultProfile(result.profile.executor, result.profile.id));
+    // Adding an unbound login cannot affect an existing native session.
+    if (result.updatedExisting || input.data.kind !== "discovered" || !input.data.automatic) {
+      invalidateBinding(result.profile.executor, isDefaultProfile(result.profile.executor, result.profile.id));
+    }
     return c.json(result, result.updatedExisting ? 200 : 201);
   });
   app.post(AccountVaultRoutes.profiles, limitBody(VAULT_BODY_BYTES), async (c) => {

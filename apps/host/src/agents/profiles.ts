@@ -1,6 +1,7 @@
 // Opt-in isolated multi-account Agent profiles:
 // - Managed mode: <dataDir>/agent-profiles/<executor>/<profileId>/ (0o700), with optional non-secret base config clone.
 // - External mode: mounts an existing user directory (deletion NEVER touches files on disk).
+import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { cp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -58,6 +59,11 @@ export function currentProbeQuota(
   const prior = previous.rateLimits;
   if (prior && quotaSubjectMatches(prior, previous) && limits.updatedAt < prior.updatedAt) return false;
   return !unconfirmedQuotaRecovery(previous, limits);
+}
+
+// Remember a removed source without retaining its path, email or credential.
+export function removedProfileSourceKey(executor: string, source: string) {
+  return `profile.removed:${createHash("sha256").update(executor).update("\0").update(source).digest("hex")}`;
 }
 
 export class ProfileError extends Error {
@@ -642,7 +648,7 @@ export class ProfileService {
     };
   }
 
-  async remove(id: string, opts: { emit?: boolean } = {}): Promise<boolean> {
+  async remove(id: string, opts: { emit?: boolean; rollback?: boolean } = {}): Promise<boolean> {
     const existing = this.#repo.agentProfile(id);
     if (!existing) return false;
     this.#checkAccess(existing);
@@ -661,7 +667,18 @@ export class ProfileService {
         "Review conversations, defaults and pools before removing this login.",
       );
     }
-    const remove = () => this.#repo.deleteAgentProfile(id, opts);
+    const remove = () => {
+      if (!opts.rollback) {
+        const source =
+          existing.mode === "external"
+            ? existing.directory
+            : existing.origin === "discovered"
+              ? existing.sourceHint
+              : null;
+        if (source) this.#repo.setKv(removedProfileSourceKey(existing.executor, source), true);
+      }
+      this.#repo.deleteAgentProfile(id, opts);
+    };
     if (existing.vaultSecretBacked) {
       const vault = this.#vault;
       if (!vault) throw new ProfileError(409, "credential_unavailable", "Credential store unavailable");
@@ -742,7 +759,19 @@ export class ProfileService {
           result = await probeProfile.call(auth, env, launch.extraArgs, probeSignal);
         } catch (error) {
           if (opts.quotaStartedAt !== undefined && quotaCurrent?.() === false) throw superseded();
-          throw error;
+          // A user rechecking an auto-discovered folder can race an unavailable CLI.
+          // Leave it unverified and run the usual revision and access checks below.
+          if (
+            !opts.force ||
+            opts.lease ||
+            profile.origin !== "discovered" ||
+            !profile.loginUnconfirmed ||
+            profile.lastAccountSummary ||
+            profile.importRecovery ||
+            error instanceof ProfileError
+          )
+            throw error;
+          result = { state: "unknown", account: null };
         }
         probeSignal.throwIfAborted();
         const current = this.get(id);

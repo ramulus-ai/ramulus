@@ -43,11 +43,17 @@ import type { ShellApi } from "../../shell/api.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { loginActionError, loginActions } from "./login-action.ts";
 
-export function accountMenuItems(t: T, openAccounts: () => void, items: MenuItem[]): MenuItem[] {
+export function accountMenuItems(
+  t: T,
+  openAccounts: () => void,
+  items: MenuItem[],
+  actions: MenuItem[] = [],
+): MenuItem[] {
   const current = items.find((item) => item.checked);
   const choices = items.filter((item) => item !== current);
+  const searchable = choices.filter((item) => item.label).length >= 8;
   const menu: MenuItem[] = [];
-  if (choices.filter((item) => item.label).length >= 8) {
+  if (searchable) {
     menu.push({
       search: {
         label: t("accountChoice.search"),
@@ -56,13 +62,29 @@ export function accountMenuItems(t: T, openAccounts: () => void, items: MenuItem
       },
     });
   }
+  const first = current ?? (choices[0]?.run && !choices[0].disabled ? choices[0] : undefined);
+  const manage: MenuItem = {
+    label: t("hostAccess.cap.manage_auth"),
+    icon: "gear",
+    run: openAccounts,
+    sheetAutoFocus: !first,
+  };
   if (current) menu.push({ ...current, sheetAutoFocus: true });
-  menu.push(
-    { label: t("hostAccess.cap.manage_auth"), icon: "key", run: openAccounts, sheetAutoFocus: !current },
-    { sep: true },
-    ...choices,
-  );
+  // Keep management in reach above long lists. In a short picker, group
+  // secondary actions below the options so the first row can resolve the issue.
+  if (searchable) menu.push(manage, { sep: true });
+  for (const item of choices) menu.push(item === first ? { ...item, sheetAutoFocus: true } : item);
+  if (!searchable || actions.length) menu.push({ sep: true });
+  menu.push(...actions);
+  if (!searchable) menu.push(manage);
   return menu;
+}
+
+/** Keep a submit-time review in the current pane. Search stays first for large menus. */
+export function openAccountReview(api: ShellApi, pane: HTMLElement, items: MenuItem[], reason?: string | null) {
+  const { right, top } = pane.getBoundingClientRect();
+  items.splice(items[0]?.search ? 1 : 0, 0, { group: reason || api.t("accountAction.reviewAccount") });
+  api.overlays.menu(pane, items, { align: "end", cls: "wide", point: { x: right, y: Math.max(0, top) } });
 }
 
 export function accountDraftAuthority(host: HostStore, workspaceId: string) {
@@ -104,6 +126,19 @@ export function accountChoiceExecutor(
       canPinAccount: false,
     },
   };
+}
+
+/** Filter out non-native observations before deciding whether the CLI has a choice to offer. */
+export function nativeAccountChoices(exec: ExecutorInfo | null | undefined) {
+  const auth = exec?.auth;
+  if (!auth || (!auth.canPinAccount && !auth.canSwitchAccount)) return [];
+  const accounts = auth.accounts.filter(
+    (account) =>
+      account.source === "native_store" &&
+      account.id.trim() &&
+      (auth.canPinAccount ? account.stableIdentity : account.stableIdentity !== false),
+  );
+  return auth.canPinAccount || accounts.length > 1 ? accounts : [];
 }
 
 export function sharedAccount(accounts: readonly AccountSummary[] | undefined) {
@@ -195,6 +230,7 @@ export function choiceQuota(t: T, locale: string, account: AccountSummary | null
     }
   }
   return [
+    accountRisk(t, account),
     account?.status === "rate_limited" && !quota.exhausted && t("accounts.statusRateLimited"),
     quota.text,
     quota.reset && t("accountChoice.reset", { time: quota.reset }),
@@ -237,7 +273,6 @@ export function draftProfileOption(
   const summary = [
     organization && !profile.name.split(" · ").includes(organization) && organization,
     identity !== profile.name && identity,
-    !issue && accountRisk(t, account),
     issue ?? choiceQuota(t, locale, account, model),
   ]
     .filter(Boolean)

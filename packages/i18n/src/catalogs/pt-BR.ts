@@ -6390,7 +6390,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accounts.localServicesStartChat": "Conversar com o motor integrado",
   "accounts.localServicesLocate": "Ver configurações",
   "accounts.localServicesDismiss": "Dispensar",
-  "accounts.nativeSection": "Logins nativos de CLI",
+  "accounts.nativeSection": "Login pela linha de comando",
   "accounts.nativeEmpty": "Nenhum Agente externo conectado detectado ainda. Entre em Agentes ou abaixo para conectar.",
   "accounts.nativeBoundBadge": "Usando credencial: {label}",
   "accounts.switchAccount": "Trocar conta",
@@ -6443,31 +6443,38 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accounts.vaultSecretNote":
     "Os segredos permanecem criptografados no Host selecionado e nunca são exibidos de volta nem registrados em log.",
   "accounts.profileDuplicate": "Já existe um perfil com esse nome para o agente.",
-  "accounts.profileUnconfirmed": "Login não confirmado. Verifique o perfil.",
+  "accounts.profileUnconfirmed": "O login ainda não foi confirmado. Verifique o status da conta.",
   "accounts.profileMissing": "Sem login válido. Entre novamente ou importe credenciais.",
   "accounts.profileGoogle": "Escolha a conta do Google. As credenciais serão salvas na pasta do perfil.",
   "accounts.profileSearch": "Buscar perfil, agente ou e-mail",
   "accounts.profileAddAnother": "Adicionar outra conta",
-  "accounts.profilesSection": "Profiles multiconta isolados (opcional)",
+  "accounts.profilesSection": "Outras contas",
   "accounts.profilesSubtitle":
-    "Crie Profiles separados de trabalho e pessoais para o mesmo Agente e vincule-os por projeto, espaço de trabalho ou conversa individual.",
-  "accounts.profilesAdd": "Novo Profile isolado",
+    "O novo login será salvo separadamente. O login da linha de comando e a conta padrão não mudam.",
+  "accounts.profilesAdd": "Adicionar conta",
   "accounts.profilesEmpty":
     "Usando sua configuração e login nativos por padrão. Crie um Profile isolado sempre que precisar de contas separadas.",
-  "accounts.profileManaged": "Diretório isolado gerenciado",
-  "accounts.profileManagedDesc":
-    "O Host cria uma pasta isolada dedicada para autenticação e sessões sem tocar no seu login nativo.",
-  "accounts.profileExternal": "Diretório externo montado",
-  "accounts.profileCloneOption": "Clonar configurações base e MCP, isolar apenas autenticação e sessões",
+  "accounts.profileManaged": "Salva no Ramulus",
+  "accounts.profileExternalHint": "Para contas já conectadas em outro local que não foram encontradas automaticamente.",
+  "accounts.profileNickname": "Apelido (opcional)",
+  "accounts.profileOptions": "Mais opções",
+  "accounts.profileFolder": "Pasta de login no host",
+  "accounts.profileAddFolder": "Adicionar e verificar login",
+  "accounts.profileRemove": "Remover conta",
+  "accounts.profileDeleteLocal":
+    "O login salvo pelo Ramulus e os dados locais da pasta abaixo serão excluídos. A conta no provedor será mantida.",
+  "accounts.profileExternal": "Usar uma pasta de login existente",
+  "accounts.profileCloneOption": "Reutilizar configurações",
   "accounts.profileCloneDesc":
-    "Copia preferências não secretas, servidores MCP e Skills, ignorando estritamente tokens, credenciais e histórico de conversas.",
+    "Copia as configurações compatíveis com este agente, sem copiar credenciais ou conversas.",
   "accounts.profileExternalDesc":
-    "Monta uma pasta de configuração existente que você já mantém; remover este Profile no Ramulus nunca apaga arquivos do disco.",
+    "A pasta selecionada será usada diretamente. Alterar o login afeta outras ferramentas que usam essa pasta. Remover a conta mantém os arquivos originais.",
   "accounts.profileProbe": "Verificar status",
   "accounts.profileLogin": "Entrar no Profile",
   "accounts.profileBindDefault": "Definir como padrão",
   "accounts.profileUnbind": "Usar padrão nativo",
-  "accounts.profileExternalDeleteSafe": "Apenas desmonta — os arquivos no disco permanecem intactos.",
+  "accounts.profileExternalDeleteSafe":
+    "A conta será removida apenas do Ramulus. A pasta original e as credenciais serão mantidas.",
   "auth.interrupted": "Atualização de login interrompida",
   "auth.interruptedHint": "Tente novamente para verificar a mesma sessão sem recomeçar.",
   "auth.agyNeedsLogin": "O Antigravity ainda exige login. Execute agy acp --login no host e tente de novo.",
@@ -8475,7 +8482,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accounts.preset.anthropicDesc": "Chave de API oficial da Anthropic Claude",
   "accounts.preset.openaiDesc": "Chave de API oficial da OpenAI",
   "accounts.preset.openrouterDesc": "Roteador multimodelo",
-  "accounts.profileDefaultName": "Trabalho",
+  "accounts.profileDefaultName": "Nova conta",
   "approval.risk.read": "Somente leitura",
   "approval.risk.write": "Alteração de arquivo",
   "approval.risk.execute": "Executar comando",
@@ -10768,7 +10775,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accounts.removeHeader": "Remover cabeçalho",
   "accounts.regionLabel": "Região (opcional)",
   "accounts.regionPlaceholder": "ex.: us-east-1",
-  "accounts.profileCreateAndLogin": "Criar e entrar",
+  "accounts.profileCreateAndLogin": "Continuar para o login",
   "accounts.profileScopeAssign": "Substituições de projeto / espaço de trabalho",
   "accounts.profileScopeAdded": "Perfil “{name}” vinculado para {scope}",
   "accounts.profileUnsupportedHint":
@@ -13099,7 +13106,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "wt.disc.openSettings": "Abrir configurações",
   "set.wtDisc.modeSub":
     "Escolha se worktrees Git externos pedem revisão, são adicionados automaticamente ou ficam apenas manuais.",
-  "accounts.discoverBtn": "Verificar contas locais",
+  "accounts.discoverBtn": "Buscar contas existentes",
   "accounts.discoverScanning": "Verificando…",
   "accounts.discoverBannerTitle":
     "{count, plural, one {Encontramos # conta local pronta para adotar} other {Encontramos # contas locais prontas para adotar}}",
@@ -13116,7 +13123,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accounts.discoverKeychainConsent": "Autorizar leitura do login Antigravity no Chaveiro do macOS",
   "accounts.discoverKeychainConsentDesc":
     "O macOS pode solicitar acesso ao Chaveiro uma vez; as credenciais são gravadas estritamente no diretório gerenciado 0700 do Ramulus.",
-  "accounts.discoverAdoptAction": "Adotar selecionados ({n})",
+  "accounts.discoverAdoptAction": "{n, plural, one {Adicionar # conta} other {Adicionar # contas}}",
   "accounts.discoverDoneTitle": "{count, plural, one {# conta adotada} other {# contas adotadas}}",
   "accounts.discoverDoneSub":
     "Os perfis verificados estão prontos para vincular como padrão ou combinar em um pool de contas.",

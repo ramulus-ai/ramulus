@@ -66,9 +66,7 @@ export function DiscoverAccountsWizardBody({
 }) {
   const t = useT();
   const selectable = useMemo(() => candidates.filter((c) => !c.alreadyManagedProfileId), [candidates]);
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    selectable.filter((c) => c.hasRefreshToken || c.sourceKind === "agy_current_keychain").map((c) => c.id),
-  );
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [modeById, setModeById] = useState<Record<string, "external" | "managed">>(() => {
     const init: Record<string, "external" | "managed"> = {};
     for (const c of candidates) init[c.id] = c.recommendedMode;
@@ -192,13 +190,14 @@ export function DiscoverAccountsWizardBody({
             const managedAlready = Boolean(cand.alreadyManagedProfileId);
             const selected = selectedIds.includes(cand.id);
             const mode = modeById[cand.id] ?? cand.recommendedMode;
-            const subParts = [cand.email, cand.plan, cand.pathHint].filter(Boolean);
+            const needsLogin = !cand.hasRefreshToken && cand.sourceKind !== "agy_current_keychain";
+            const subParts = [cand.email, cand.orgOrWorkspace, cand.pathHint].filter(Boolean);
             return (
               <div key={cand.id} className="acct-disc-item">
                 <WizardOptionCard
                   mode="check"
                   selected={selected}
-                  disabled={managedAlready || (!cand.hasRefreshToken && cand.sourceKind !== "agy_current_keychain")}
+                  disabled={busy || managedAlready || needsLogin}
                   leading={
                     <span className="acct-preset-logo">
                       <ExecLogo executor={cand.executor} />
@@ -206,21 +205,26 @@ export function DiscoverAccountsWizardBody({
                   }
                   title={cand.suggestedName}
                   description={subParts.join(" · ")}
-                  badge={managedAlready ? t("accounts.discoverAlreadyManaged") : (cand.plan ?? undefined)}
+                  badge={
+                    managedAlready
+                      ? t("accounts.discoverAlreadyManaged")
+                      : needsLogin
+                        ? t("set.agents.needsLogin")
+                        : (cand.plan ?? undefined)
+                  }
                   meta={
-                    cand.sourceKind === "external_dir"
-                      ? mode === "external"
-                        ? t("accounts.discoverModeExternal")
-                        : t("accounts.discoverModeManaged")
-                      : t("accounts.profileManaged")
+                    cand.sourceKind !== "external_dir" && !managedAlready && !needsLogin
+                      ? t("accounts.profileManaged")
+                      : undefined
                   }
                   onSelect={() => toggleSelect(cand.id)}
                 />
                 {!managedAlready && selected && cand.sourceKind === "external_dir" ? (
                   <div className="acct-disc-mode-row">
-                    <fieldset className="seg sm" aria-label={cand.suggestedName}>
+                    <fieldset className="seg sm" aria-label={cand.suggestedName} disabled={busy}>
                       <button
                         type="button"
+                        aria-pressed={mode === "external"}
                         className={mode === "external" ? "on" : ""}
                         onClick={() => setModeById((prev) => ({ ...prev, [cand.id]: "external" }))}
                       >
@@ -228,6 +232,7 @@ export function DiscoverAccountsWizardBody({
                       </button>
                       <button
                         type="button"
+                        aria-pressed={mode === "managed"}
                         className={mode === "managed" ? "on" : ""}
                         onClick={() => setModeById((prev) => ({ ...prev, [cand.id]: "managed" }))}
                       >

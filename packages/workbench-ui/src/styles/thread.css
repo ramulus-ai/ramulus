@@ -216,7 +216,7 @@
     opacity: 1;
   }
 }
-/* Quiet inline lineage pills shown only for delegated, forked, remote-Host, or explicitly overridden Agents; scrolls with the thread. */
+/* Quiet inline lineage pills shown only for delegated, forked, or remote-Host Agents; scrolls with the thread. */
 .conv-lineage {
   display: flex;
   align-items: center;
@@ -6228,10 +6228,6 @@ section[data-activity] {
   flex: 1 1 auto;
   justify-content: flex-end;
   min-width: 0;
-}
-/* Let the isolated account label truncate before the running controls cross into it. */
-.cbar:not([data-mobile="true"]):has(.send-split) > .l:has(.profile-warn-pill) + .r {
-  min-width: min-content;
 }
 :where(.cbar .r) .chip:not(.icon) {
   flex: 0 1 auto;
@@ -12887,25 +12883,11 @@ button.switch-divider-pill:active {
   overflow-wrap: anywhere;
   color: var(--status-attention);
 }
-.conv-account-notice,
 .right-auth-pill:has(.conv-account-risk) {
   height: auto;
   border-radius: var(--radius-menu);
   line-height: 1.4;
   padding-block: 4px;
-}
-.conv-account-notice {
-  display: flex;
-  width: fit-content;
-  margin-bottom: var(--shelf-gap);
-  min-height: var(--shelf-action);
-  font-size: var(--text-meta);
-  color: var(--text);
-  background: var(--raised);
-  border-color: var(--border);
-}
-.conv-account-notice .conv-auth-logo {
-  flex: none;
 }
 .zero-agent-card {
   width: min(100%, 540px);

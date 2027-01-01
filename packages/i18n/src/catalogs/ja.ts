@@ -6316,7 +6316,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accounts.localServicesStartChat": "内蔵エンジンでチャット",
   "accounts.localServicesLocate": "設定を表示",
   "accounts.localServicesDismiss": "閉じる",
-  "accounts.nativeSection": "ネイティブ CLI サインイン",
+  "accounts.nativeSection": "コマンドラインでのログイン",
   "accounts.nativeEmpty":
     "サインイン済みの外部 Agent はまだ検出されていません。「Agents」または以下からサインインして接続してください。",
   "accounts.nativeBoundBadge": "使用中の認証情報: {label}",
@@ -6370,32 +6370,37 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accounts.vaultSecretNote":
     "シークレットは選択した Host 上で暗号化して保存され、平文の返送やログ記録は一切行われません。",
   "accounts.profileDuplicate": "このエージェントには同名のプロファイルがあります。",
-  "accounts.profileUnconfirmed": "ログイン未確認です。プロファイルの状態を確認してください。",
+  "accounts.profileUnconfirmed": "ログインを確認できていません。アカウントの状態を確認してください。",
   "accounts.profileMissing": "このプロファイルで再ログインするか、認証情報をインポートしてください。",
   "accounts.profileGoogle":
     "追加する Google アカウントを選んでください。認証情報はこのプロファイルのディレクトリに保存されます。",
   "accounts.profileSearch": "プロファイル、エージェント、メールを検索",
   "accounts.profileAddAnother": "別のアカウントを追加",
-  "accounts.profilesSection": "分離マルチアカウント Profile（任意）",
+  "accounts.profilesSection": "その他のアカウント",
   "accounts.profilesSubtitle":
-    "同じ Agent 向けに仕事用・個人用などの別々の Profile を作成し、プロジェクト、ワークスペース、または単一の会話ごとに割り当てられます。",
-  "accounts.profilesAdd": "分離 Profile を新規作成",
+    "新しいログイン情報は別に保存されます。コマンドラインのログインと既定のアカウントは変わりません。",
+  "accounts.profilesAdd": "アカウントを追加",
   "accounts.profilesEmpty":
     "デフォルトではネイティブの設定とサインインを使用します。アカウントを分けたいときは分離 Profile を作成してください。",
-  "accounts.profileManaged": "マネージド分離ディレクトリ",
-  "accounts.profileManagedDesc":
-    "Host が認証とセッション専用の分離フォルダーを作成し、ネイティブのサインインには一切触れません。",
-  "accounts.profileExternal": "外部ディレクトリのマウント",
-  "accounts.profileCloneOption": "基本設定と MCP を複製し、認証とセッションのみ分離",
-  "accounts.profileCloneDesc":
-    "設定、MCP サーバー、Skill などの非機密項目をコピーし、トークン、認証情報、チャット履歴は厳密に除外します。",
+  "accounts.profileManaged": "Ramulus に保存",
+  "accounts.profileExternalHint": "別の場所でログイン済みのアカウントが自動検出されなかった場合に使います。",
+  "accounts.profileNickname": "ニックネーム（任意）",
+  "accounts.profileOptions": "その他のオプション",
+  "accounts.profileFolder": "ホスト上のログインフォルダー",
+  "accounts.profileAddFolder": "追加してログインを確認",
+  "accounts.profileRemove": "アカウントを削除",
+  "accounts.profileDeleteLocal":
+    "Ramulus が保存したログイン情報と、以下のフォルダー内のローカルデータを削除します。サービス側のアカウントは残ります。",
+  "accounts.profileExternal": "既存のログインフォルダーを使う",
+  "accounts.profileCloneOption": "現在の設定を引き継ぐ",
+  "accounts.profileCloneDesc": "この Agent が対応する設定をコピーします。ログイン情報や会話はコピーしません。",
   "accounts.profileExternalDesc":
-    "すでに管理している既存の設定フォルダーをマウントします。Ramulus からこの Profile を削除しても、ディスク上のファイルは削除されません。",
+    "選択したフォルダーを直接使います。ログインの変更は、同じフォルダーを使う他のツールにも影響します。アカウントを削除しても元のファイルは残ります。",
   "accounts.profileProbe": "状態を確認",
   "accounts.profileLogin": "Profile にサインイン",
   "accounts.profileBindDefault": "デフォルトに設定",
   "accounts.profileUnbind": "ネイティブデフォルトに戻す",
-  "accounts.profileExternalDeleteSafe": "マウント解除のみ行われ、ディスク上のファイルはそのまま残ります。",
+  "accounts.profileExternalDeleteSafe": "Ramulus からのみ削除します。元のフォルダーとログイン情報は残ります。",
   "auth.interrupted": "ログイン状態の更新が中断されました",
   "auth.interruptedHint": "再試行すると、同じログインの状態を確認できます。",
   "auth.agyNeedsLogin":
@@ -8382,7 +8387,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accounts.preset.anthropicDesc": "Anthropic Claude 公式 API Key",
   "accounts.preset.openaiDesc": "OpenAI 公式 API Key",
   "accounts.preset.openrouterDesc": "マルチモデルルーター",
-  "accounts.profileDefaultName": "仕事用",
+  "accounts.profileDefaultName": "新しいアカウント",
   "approval.risk.read": "読み取り専用",
   "approval.risk.write": "ファイル変更",
   "approval.risk.execute": "コマンド実行",
@@ -10642,7 +10647,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accounts.removeHeader": "ヘッダーを削除",
   "accounts.regionLabel": "リージョン（任意）",
   "accounts.regionPlaceholder": "例: us-east-1",
-  "accounts.profileCreateAndLogin": "作成してサインイン",
+  "accounts.profileCreateAndLogin": "ログインに進む",
   "accounts.profileScopeAssign": "プロジェクト / ワークスペースの上書き",
   "accounts.profileScopeAdded": "{scope} に Profile「{name}」を紐付けました",
   "accounts.profileUnsupportedHint":
@@ -12935,7 +12940,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "wt.disc.settingsBtn": "設定",
   "wt.disc.openSettings": "設定を開く",
   "set.wtDisc.modeSub": "外部 Git Worktree の検出時に確認を促すか、自動追加するか、手動登録のみにするかを選択します。",
-  "accounts.discoverBtn": "ローカルアカウントをスキャン",
+  "accounts.discoverBtn": "既存のアカウントを探す",
   "accounts.discoverScanning": "スキャン中…",
   "accounts.discoverBannerTitle": "取り込み可能なローカルアカウントが {count} 件見つかりました",
   "accounts.discoverBannerSub":

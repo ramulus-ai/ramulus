@@ -14,6 +14,8 @@ The optional `authoring.update` in [plugin details](src/plugins/protocol.ts) ide
 
 The optional `ExecutorInfo.accountLifecycle` flags advertise support for individual account operations independently of `accountRoutingVersion`. A missing flag leaves that operation unavailable. Compare the selected Host, scope, identity and revision at each delivery boundary. A child that omits a choice may inherit its parent’s override. Explicit `null` selects the effective default. `inheritAuth` keeps launch options while looking up authentication in the parent scope.
 
+Discovery advertises removal tracking through the optional `DiscoveredAccountCandidate.previouslyRemoved` field. Only an explicit `false` allows an otherwise eligible source to use `ProfileImportRequest.automatic`. An absent field keeps older Hosts on explicit import. The Host rechecks the source before publishing and rejects replacements, Keychain access and skipped verification in automatic mode.
+
 On the selected executor, `accountLifecycle.loginReceipt` covers receipts for native account switches and sign-outs. `accountLifecycle.poolCreateReceipt` covers pool creation with a caller-supplied command ID. Both flags are optional. Neither `targetedLogin` nor `poolModelPreview` implies receipt support.
 
 A settings sign-in can include the reviewed shared identity in `expectedLogin.sharedAccount`. A null value records the absence of an active account. The optional `AuthSessionView.loginUpdate` contains only the revisions written by that session for a subsequent explicit retry or change of method.

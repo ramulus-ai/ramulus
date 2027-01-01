@@ -1,8 +1,9 @@
 export const accountActionMessages = {
+  "accounts.discoverFailed": "Couldn’t check for accounts on the Host. Try again.",
   "accountAction.poolImpact":
     "Bindings {bindings, number} · Workspaces {workspaces, number} · Affected conversations {sessions, number} · Pool leases {leases, number}",
   "accountAction.poolRemoval":
-    "Bindings to this pool will revert to inheritance. Isolated profiles and keys will be kept. Active conversations or direct references may block removal.",
+    "Bindings to this pool will revert to inheritance. Accounts and keys will be kept. Active conversations or direct references may block removal.",
   "accountAction.storageUnavailable": "Could not save the review on this device. Check local storage and try again.",
   "accountAction.checkChange": "Change unconfirmed. Check the original receipt {id}.",
   "accountAction.poolRetry": "Retry with original ID",
@@ -38,13 +39,14 @@ export const accountActionMessages = {
   "accountAction.conflict.state.native_account": "Native account",
   "accountAction.conflict.state.host_credential": "Host credential",
   "accountAction.conflict.state.account_pool": "Account pool",
-  "accountAction.conflict.state.isolated_profile": "Isolated profile",
+  "accountAction.conflict.state.isolated_profile": "Other account",
   "accountAction.conflict.state.set": "Set",
   "accountAction.conflict.state.unset": "Unset",
   "accountAction.keepLaunch": "The executable and environment settings will stay the same.",
   "accountAction.launchChanged":
     "The account or launch settings changed. Reload to see the latest settings and discard your edits.",
   "accountAction.reloadLaunch": "Reload settings",
+  "accountAction.reviewAccount": "Review account",
   "accountAction.loading": "Checking account…",
   "accountAction.loadFailed": "Couldn’t load accounts. Retry",
   "accountAction.noAccess": "No permission to view account details",

@@ -32,12 +32,12 @@ import type {
   ProfileImportResult,
   ProfileProbeResult,
 } from "@ramulus/core";
-import { AgentProfile } from "@ramulus/core";
+import { AgentProfile, automaticProfileImport, canAutoAddAccount } from "@ramulus/core";
 import { hostText } from "../i18n.ts";
 import type { SecretVault } from "../security/vault.ts";
 import type { Repo } from "../storage/repo.ts";
 import { newId } from "../util/ids.ts";
-import type { ProfileDiscoveryService } from "./profile-discovery.ts";
+import type { InternalDiscoveredCandidate, ProfileDiscoveryService } from "./profile-discovery.ts";
 import { PROFILE_OAUTH_VAULT_NAMESPACE, ProfileError, type ProfileService } from "./profiles.ts";
 
 const CLAUDE_SETUP_TOKEN_RE = /^sk-ant-oat[0-9A-Za-z_-]{16,}$/;
@@ -1329,8 +1329,7 @@ export class ProfileImportService {
     const profiles = this.#repo.agentProfiles(executor);
     if (opts.canonicalDir) {
       const target = resolve(opts.canonicalDir);
-      const byDir = profiles.find((p) => resolve(p.directory) === target);
-      if (byDir) return byDir;
+      return profiles.find((p) => resolve(p.directory) === target) ?? null;
     }
     const emailLower = opts.email?.trim().toLowerCase();
     if (emailLower) {
@@ -1496,6 +1495,45 @@ export class ProfileImportService {
     });
   }
 
+  /** Serial, bounded admission keeps native probes out of the interactive startup path. */
+  async addLocalAccounts(signal: AbortSignal, timeoutMs = 8_000): Promise<number> {
+    const { found } = await this.#discovery.scan(signal);
+    const pending = new Map<string, string>();
+    let added = 0;
+    for (const entry of found) {
+      if (signal.aborted) break;
+      const { alreadyManagedProfileId: id, executor } = entry.candidate;
+      if (id) {
+        if (
+          entry.candidate.hasRefreshToken &&
+          this.#profiles.canVerifyImport(executor) &&
+          this.#repo.needsInitialProfileCheck(id, entry.candidate.id)
+        )
+          pending.set(id, entry.candidate.id);
+        continue;
+      }
+      const input = automaticProfileImport(entry.candidate);
+      if (!input || !this.#profiles.canVerifyImport(entry.candidate.executor)) continue;
+      try {
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+        await this.#importDiscovered(input, deadline, entry);
+        added++;
+      } catch {
+        // A missing file, duplicate, revoked login or unavailable CLI is local to this source.
+      }
+    }
+    for (const [id, source] of pending) {
+      if (signal.aborted) break;
+      if (!this.#repo.needsInitialProfileCheck(id, source)) continue;
+      try {
+        await this.#profiles.probe(id, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
+      } catch {
+        // A later maintenance pass can check the unchanged login again.
+      }
+    }
+    return added;
+  }
+
   async import(input: ProfileImportRequest, signal?: AbortSignal): Promise<ProfileImportResult> {
     if (input.kind === "discovered") {
       return this.#importDiscovered(input, signal);
@@ -1506,8 +1544,9 @@ export class ProfileImportService {
   async #importDiscovered(
     input: Extract<ProfileImportRequest, { kind: "discovered" }>,
     signal?: AbortSignal,
+    scanned?: InternalDiscoveredCandidate,
   ): Promise<ProfileImportResult> {
-    const resolved = await this.#discovery.resolveCandidate(input.candidateId, signal);
+    const resolved = scanned ?? (await this.#discovery.resolveCandidate(input.candidateId, signal));
     if (!resolved) {
       throw new ProfileError(404, "candidate_not_found", "Discovered account candidate not found; scan again");
     }
@@ -1516,6 +1555,20 @@ export class ProfileImportService {
     if (restriction) throw restriction;
     const mode = input.mode ?? candidate.recommendedMode;
     const warnings = new Set<AccountImportWarning>(candidate.warnings);
+    if (input.automatic) {
+      if (
+        !canAutoAddAccount(candidate) ||
+        input.targetProfileId ||
+        input.forceOverwrite ||
+        input.allowKeychainRead ||
+        input.skipProbe ||
+        mode !== candidate.recommendedMode
+      ) {
+        throw new ProfileError(409, "profile_changed", "This login cannot be added automatically");
+      }
+      signal?.throwIfAborted();
+      this.#discovery.assertNewSource(resolved);
+    }
 
     // Case 1: Mount standalone local directory as external (zero-copy, shares RT rotation, delete never touches disk).
     if (candidate.sourceKind === "external_dir" && mode === "external") {
@@ -1558,15 +1611,25 @@ export class ProfileImportService {
           name: (input.name ?? candidate.suggestedName).slice(0, 80),
           directory: absPath,
         },
-        { emit: false, pending: true },
+        { stage: true, pending: true },
       );
+      if (input.automatic) {
+        signal?.throwIfAborted();
+        if (created.directory !== absPath) throw conflict();
+        this.#discovery.assertNewSource(resolved);
+      }
       const enriched: AgentProfile = {
         ...created,
         origin: "discovered",
         sourceHint: candidate.pathHint,
         updatedAt: Date.now(),
       };
-      this.#repo.write(() => this.#repo.saveAgentProfile(enriched, { emit: false }));
+      this.#repo.write(() =>
+        this.#repo.saveAgentProfile(enriched, {
+          emit: false,
+          initialCheckSource: input.automatic ? candidate.id : undefined,
+        }),
+      );
 
       if (input.skipProbe) {
         warnings.add("verify_deferred");
@@ -1648,6 +1711,7 @@ export class ProfileImportService {
       sourceHint: candidate.pathHint,
       targetProfileId: input.targetProfileId ?? null,
       source: input.candidateId,
+      automaticSource: input.automatic ? resolved : undefined,
       overwriteVersion: input.overwriteVersion,
       forceOverwrite: input.forceOverwrite,
       cloneBaseConfig: input.cloneBaseConfig,
@@ -1705,6 +1769,7 @@ export class ProfileImportService {
       sourceHint: string;
       targetProfileId: string | null;
       source: string;
+      automaticSource?: InternalDiscoveredCandidate | undefined;
       overwriteVersion?: string | undefined;
       forceOverwrite: boolean;
       cloneBaseConfig: boolean;
@@ -1786,6 +1851,10 @@ export class ProfileImportService {
       opts.signal?.throwIfAborted();
       const verifyTarget = () => {
         lease.check();
+        if (opts.automaticSource) {
+          opts.signal?.throwIfAborted();
+          this.#discovery.assertNewSource(opts.automaticSource);
+        }
         if (!targetExisting) return;
         const current = this.#profiles.get(profile.id);
         if (
@@ -1812,7 +1881,8 @@ export class ProfileImportService {
       verifyTarget();
       this.#repo.write(() => this.#repo.saveAgentProfile(prepared));
       publishFiles(dir, prepared, journal.files);
-      const publish = () => this.#repo.saveAgentProfile(published);
+      const publish = () =>
+        this.#repo.saveAgentProfile(published, { initialCheckSource: opts.automaticSource?.candidate.id });
       if (profile.vaultSecretBacked || parsed.vaultSecret) {
         this.#vault.publishWithSecrets(() => {
           if (profile.vaultSecretBacked) {
@@ -1898,7 +1968,7 @@ export class ProfileImportService {
     try {
       const res = await this.#profiles.probe(profileId, signal, { emit: false });
       if (res.state === "unauthenticated") {
-        await this.#profiles.remove(profileId, { emit: false }).catch(() => {});
+        await this.#profiles.remove(profileId, { emit: false, rollback: true }).catch(() => {});
         throw new ProfileError(
           422,
           "credential_invalid",

@@ -114,6 +114,10 @@ const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
 const HOST_PERMISSION_SETTINGS_KV_KEY = "host.permission_settings";
 const HOST_WORKTREE_DISCOVERY_KV_KEY = "host.worktree_discovery";
 const PROFILE_IMPORT_STAGE = "profile.import.stage.";
+const PROFILE_INITIAL_CHECK = "profile.initialCheck.";
+function initialCheckVersion(profile: AgentProfile, source: string) {
+  return JSON.stringify([source, profile.configRevision, profile.updatedAt]);
+}
 // Only ordinary commands that share the legacy management ID format need a tag.
 const ORDINARY_RECEIPT_KEY = "receipt.command.";
 const ASSIGNMENT_ORIGIN_KEY = "companion.assignmentOrigin.";
@@ -4333,7 +4337,20 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<AgentProfile>(row, "agent_profiles");
   }
 
-  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean | "login_changes" } = {}) {
+  needsInitialProfileCheck(id: string, source: string): boolean {
+    const profile = this.agentProfile(id);
+    return (
+      !!profile?.loginUnconfirmed &&
+      profile.origin === "discovered" &&
+      !profile.lastAccountSummary &&
+      this.getKv(PROFILE_INITIAL_CHECK + id) === initialCheckVersion(profile, source)
+    );
+  }
+
+  saveAgentProfile(
+    profile: AgentProfile,
+    opts: { emit?: boolean | "login_changes"; initialCheckSource?: string | undefined } = {},
+  ) {
     const previous = this.agentProfile(profile.id);
     this.db
       .stmt<[string, string, string, number, number]>(
@@ -4342,6 +4359,13 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
          ON CONFLICT(id) DO UPDATE SET executor = excluded.executor, data = excluded.data, updated_at = excluded.updated_at`,
       )
       .run(profile.id, profile.executor, JSON.stringify(profile), profile.createdAt, profile.updatedAt);
+    // Only the original automatic admission can schedule a retry. Any edit,
+    // definitive probe or sign-in retires it in the same transaction.
+    if (opts.initialCheckSource) {
+      this.setKv(PROFILE_INITIAL_CHECK + profile.id, initialCheckVersion(profile, opts.initialCheckSource));
+    } else if (previous?.loginUnconfirmed && previous.origin === "discovered") {
+      this.deleteKv(PROFILE_INITIAL_CHECK + profile.id);
+    }
     // A reviewed pool choice also describes the member logins. Revoke old
     // previews in the same transaction, including previews made while a new
     // login was pending. Quota and display-only edits keep the revision.
@@ -4367,6 +4391,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
 
   deleteAgentProfile(id: string, opts: { emit?: boolean } = {}) {
     const r = this.db.stmt<[string]>("DELETE FROM agent_profiles WHERE id = ?").run(id);
+    if (r.changes) this.deleteKv(PROFILE_INITIAL_CHECK + id);
     if (r.changes && opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 

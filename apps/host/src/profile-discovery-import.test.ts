@@ -135,6 +135,214 @@ async function startMultiAccountFixture(
 }
 
 describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () => {
+  it("recognizes separate CLI folders with the same email without inferring a new backup", async () => {
+    const email = "codex@example.com";
+    const { host, home } = await startMultiAccountFixture({
+      probes: {
+        codex: async (env) => {
+          const org = env.CODEX_HOME?.endsWith("_personal") ? "Personal" : "Studio";
+          return {
+            state: "authenticated",
+            account: {
+              id: "codex",
+              provider: "openai",
+              source: "isolated_profile",
+              authKind: "subscription_oauth",
+              status: "active",
+              email,
+              displayName: email,
+              orgOrWorkspace: org,
+              workspaceAccountId: org,
+              plan: "Pro",
+              endpoint: null,
+              expiresAt: null,
+              rateLimits: null,
+              stableIdentity: true,
+              isActive: true,
+            },
+          };
+        },
+      },
+    });
+    const { signal } = new AbortController();
+    const add = (name: string) => {
+      const dir = join(home, name);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "auth.json"),
+        JSON.stringify({
+          email,
+          tokens: { refresh_token: `synthetic_${name}`, account_id: name },
+        }),
+      );
+    };
+    add(".codex-studio");
+    expect(await host.profileImport.addLocalAccounts(signal)).toBe(1);
+    add(".codex_personal");
+    const folder = join(home, ".claude_personal");
+    mkdirSync(folder);
+    writeFileSync(
+      join(folder, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "synthetic_at",
+          refreshToken: "synthetic_claude_refresh",
+          expiresAt: Date.now() + 3600_000,
+        },
+      }),
+    );
+    expect(await host.profileImport.addLocalAccounts(signal)).toBe(2);
+    expect(await host.profileImport.addLocalAccounts(signal)).toBe(0);
+    expect(
+      host.repo
+        .agentProfiles("codex")
+        .map((p) => p.lastAccountSummary?.orgOrWorkspace)
+        .sort(),
+    ).toEqual(["Personal", "Studio"]);
+    expect(host.repo.agentProfiles("claude")).toHaveLength(1);
+    expect(host.repo.executorBindings()).toEqual([]);
+    expect(host.repo.accountPools()).toEqual([]);
+  });
+
+  it("adds accounts without a client scan, bounds a hung probe and retries only its own unchanged login", async () => {
+    const { host, home, client, adapters, env } = await startMultiAccountFixture();
+    const retire = vi.spyOn(host.runtime, "invalidateIdleSessionsForExecutor");
+    const probe = vi.spyOn(adapters[0]!.auth!, "probeProfile").mockImplementationOnce(() => new Promise(() => {}));
+    const addSource = (name: string) => {
+      const dir = join(home, `.codex-${name}`);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "auth.json"),
+        JSON.stringify({ tokens: { refresh_token: `rt_synthetic_discovery_${name}` } }),
+      );
+    };
+    addSource("first");
+    addSource("second");
+    const { signal } = new AbortController();
+    const pass = host.profileImport.addLocalAccounts(signal, 100);
+    await vi.waitFor(() => expect(probe).toHaveBeenCalled());
+    expect(await pass).toBe(2);
+    const profiles = await client.profiles!.list();
+    expect(profiles).toHaveLength(2);
+    expect(profiles.filter((p) => p.loginUnconfirmed)).toHaveLength(1);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(probe.mock.calls[0]?.[2]?.aborted).toBe(true);
+    const reopened = new ProfileImportService({
+      repo: host.repo,
+      profiles: host.profiles,
+      vault: host.vault,
+      baseEnv: env,
+      discovery: new ProfileDiscoveryService({ repo: host.repo, baseEnv: env }),
+    });
+    expect(await reopened.addLocalAccounts(signal)).toBe(0);
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect((await client.profiles!.list()).every((p) => !p.loginUnconfirmed)).toBe(true);
+    addSource("later");
+    probe.mockResolvedValueOnce({ state: "unknown", account: null });
+    expect(await host.profileImport.addLocalAccounts(signal)).toBe(1);
+    const pending = (await client.profiles!.list()).find((p) => p.loginUnconfirmed)!;
+    host.profiles.update(pending.id, { name: "Changed" });
+    expect(await host.profileImport.addLocalAccounts(signal)).toBe(0);
+    expect(probe).toHaveBeenCalledTimes(4);
+    probe.mockRejectedValueOnce(new Error("Agent process exited"));
+    await expect(client.profiles!.probe(pending.id)).resolves.toEqual({ state: "unknown", account: null });
+    expect(host.profiles.get(pending.id)?.loginUnconfirmed).toBe(true);
+    await host.profiles.remove(pending.id);
+    expect(await host.profileImport.addLocalAccounts(signal)).toBe(0);
+    expect(await client.profiles!.list()).toHaveLength(2);
+    expect(retire).not.toHaveBeenCalled();
+    expect(host.repo.executorBindings()).toEqual([]);
+    expect(host.repo.accountPools()).toEqual([]);
+  });
+
+  it("cancels a pending background pass and never requests Keychain presence or secret access", async () => {
+    const { host, home, adapters, env } = await startMultiAccountFixture();
+    const keychain = vi.fn(async () => true);
+    const discovery = new ProfileDiscoveryService({
+      repo: host.repo,
+      baseEnv: env,
+      probeAgyKeychainPresence: keychain,
+    });
+    const service = new ProfileImportService({
+      repo: host.repo,
+      vault: host.vault,
+      profiles: host.profiles,
+      discovery,
+      baseEnv: env,
+    });
+    for (const name of ["one", "two"]) {
+      const dir = join(home, `.codex-${name}`);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "auth.json"),
+        JSON.stringify({ tokens: { refresh_token: "rt_synthetic_test_for_abort" } }),
+      );
+    }
+    const stop = new AbortController();
+    const probe = vi.spyOn(adapters[0]!.auth!, "probeProfile").mockImplementation(() => new Promise(() => {}));
+    const pass = service.addLocalAccounts(stop.signal);
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+    stop.abort();
+    await pass;
+    expect(host.profiles.list()).toHaveLength(1);
+    expect(probe.mock.calls[0]?.[2]?.aborted).toBe(true);
+    expect(keychain).not.toHaveBeenCalled();
+  });
+
+  it.each(["external_dir", "codexbar_export"] as const)(
+    "adds a %s login once across clients and remembers an explicit removal",
+    async (kind) => {
+      const { host, home, client, env } = await startMultiAccountFixture();
+      const folder = join(home, kind === "external_dir" ? ".codex-team" : ".codexbar");
+      mkdirSync(folder);
+      const auth = { tokens: { refresh_token: "rt_demo_discovery_refresh_token" } };
+      const file = join(folder, kind === "external_dir" ? "auth.json" : "config.json");
+      const contents = JSON.stringify(kind === "external_dir" ? auth : { codex: [{ label: "Team", auth }] });
+      writeFileSync(file, contents);
+      const api = client.profiles!;
+      const scan = await api.discover();
+      const candidate = scan.candidates.find((c) => c.sourceKind === kind)!;
+      const input = {
+        kind: "discovered" as const,
+        automatic: true,
+        candidateId: candidate.id,
+        mode: candidate.recommendedMode,
+        forceOverwrite: false,
+        allowKeychainRead: false,
+        cloneBaseConfig: true,
+        skipProbe: false,
+      };
+      expect(await api.list()).toHaveLength(0);
+      await expect(api.import({ ...input, allowKeychainRead: true })).rejects.toMatchObject({
+        code: "profile_changed",
+      });
+      const retire = vi.spyOn(host.runtime, "invalidateIdleSessionsForExecutor");
+      const results = await Promise.allSettled([api.import(input), api.import(input)]);
+      expect(retire).not.toHaveBeenCalled();
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const profiles = await api.list();
+      expect(profiles).toHaveLength(1);
+      const profile = profiles[0]!;
+      expect(profile).toMatchObject({ origin: "discovered", mode: candidate.recommendedMode });
+      expect(profile.loginUnconfirmed).not.toBe(true);
+      expect(host.repo.executorBindings()).toEqual([]);
+      expect(host.repo.accountPools()).toEqual([]);
+      await expect(api.import(input)).rejects.toMatchObject({ code: "profile_exists" });
+      await api.remove(profile.id);
+      await expect(api.import(input)).rejects.toMatchObject({ code: "profile_removed" });
+      const reopened = new ProfileDiscoveryService({ repo: host.repo, baseEnv: env });
+      expect((await reopened.discover()).candidates.find((c) => c.id === candidate.id)).toMatchObject({
+        previouslyRemoved: true,
+        alreadyManagedProfileId: null,
+      });
+      expect(await api.list()).toHaveLength(0);
+      const restored = await api.import({ ...input, automatic: false });
+      expect(restored.profile.id).not.toBe(profile.id);
+      expect((await api.discover()).candidates[0]?.alreadyManagedProfileId).toBe(restored.profile.id);
+      expect(readFileSync(file, "utf8")).toBe(contents);
+    },
+  );
+
   it("discovers allowlisted Codex, Claude, CodexBar, cswap, and agy accounts without leaking secrets or escaping $HOME", async () => {
     const home = mkdtempSync(join(tmpdir(), "ramulus-discover-"));
     const outside = mkdtempSync(join(tmpdir(), "ramulus-outside-"));
@@ -252,7 +460,7 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
       join(outside, "auth.json"),
       JSON.stringify({ tokens: { refresh_token: "rt_escaped_outside_home_999999" } }),
     );
-    symlinkSync(outside, join(home, ".codex-escape"));
+    symlinkSync(outside, join(home, ".codex-escape"), process.platform === "win32" ? "junction" : "dir");
 
     // 8. Oversized file (> 1 MiB) MUST be ignored
     mkdirSync(join(home, ".codex-huge"), { recursive: true });
@@ -573,6 +781,56 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
     expect(deferred.warnings).toContain("verify_deferred");
     expect(deferred.probe.state).toBe("unknown");
     expect(host.profiles.get(deferred.profile.id)).not.toBeNull();
+  });
+
+  it("discovers CLI sign-ins in both Windows homes without confusing the same folder name or scanning twice", async () => {
+    const { host, home } = await startMultiAccountFixture();
+    const profile = join(home, "windows");
+    const shell = join(home, "shell");
+    for (const root of [profile, shell]) {
+      const folder = join(root, ".codex_personal");
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, "auth.json"), JSON.stringify({ tokens: { refresh_token: "synthetic_login" } }));
+    }
+    const claude = join(profile, ".claude-work");
+    mkdirSync(claude);
+    writeFileSync(
+      join(claude, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "synthetic_access",
+          refreshToken: "synthetic_login",
+          expiresAt: Date.now() + 3600_000,
+        },
+      }),
+    );
+    const scan = (home: string) =>
+      new ProfileDiscoveryService({
+        repo: host.repo,
+        baseEnv: { HOME: home, USERPROFILE: profile },
+      }).scan();
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    try {
+      const { found } = await scan(shell);
+      expect(found.map(({ candidate }) => candidate.pathHint).sort()).toEqual([
+        "%USERPROFILE%/.claude-work",
+        "%USERPROFILE%/.codex_personal",
+        "~/.codex_personal",
+      ]);
+      expect(new Set(found.map(({ candidate }) => candidate.id)).size).toBe(3);
+      expect(JSON.stringify(found.map(({ candidate }) => candidate))).not.toContain("synthetic_login");
+      for (const sameOrMissing of [profile, join(home, "missing")]) {
+        const retry = await scan(sameOrMissing);
+        expect(retry.found.map(({ candidate }) => candidate.id).sort()).toEqual(
+          found
+            .filter(({ candidate }) => candidate.pathHint.startsWith("%USERPROFILE%"))
+            .map(({ candidate }) => candidate.id)
+            .sort(),
+        );
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("finds Windows Antigravity accounts under USERPROFILE even with a separate shell HOME", async () => {
@@ -1352,6 +1610,18 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
         skipProbe: false,
       }),
     ).rejects.toMatchObject({ status: 400, code: "keychain_consent_required" });
+
+    await expect(
+      importer.import({
+        kind: "discovered",
+        automatic: true,
+        candidateId: kcCand!.id,
+        allowKeychainRead: true,
+        forceOverwrite: false,
+        cloneBaseConfig: true,
+        skipProbe: false,
+      }),
+    ).rejects.toMatchObject({ code: "profile_changed" });
 
     // With allowKeychainRead: true -> succeeds
     const importedKc = await importer.import({

@@ -11,6 +11,7 @@ import {
 import {
   type AccountImpact,
   type AgentProfile,
+  type DiscoveredAccountCandidate,
   displayedLogin,
   type ExecutorBinding,
   type HostCredential,
@@ -232,7 +233,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const command = vi.spyOn(store, "command");
       fireEvent.click(row.getByRole("button", { name: "选择工作区" }));
       const picker = within(await screen.findByRole("dialog", { name: "选择工作区" }));
-      expect(picker.getByText(`档案 · ${profile.name} · Codex`)).toBeTruthy();
+      expect(picker.getByText(`账号 · ${profile.name} · Codex`)).toBeTruthy();
       const offline = picker.getAllByRole<HTMLButtonElement>("radio");
       expect(offline.every((item) => item.disabled)).toBe(true);
       expect(picker.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(true);
@@ -394,7 +395,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
         const row = within(await screen.findByRole("article", { name: credential.label }, { timeout: 5_000 }));
         const chat = row.getByRole<HTMLButtonElement>("button", { name: "去对话" });
         const command = vi.spyOn(store, "command");
-        const draftName = `账号 · 凭据 · ${credential.label}`;
+        const executorButton = { name: "执行器：Claude Code" };
         if (scenario === "legacy") {
           expect(chat.disabled).toBe(true);
           expect(row.queryByRole("button", { name: "选择工作区" })).toBeNull();
@@ -421,7 +422,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
             command.mockClear();
             fireEvent.click(add.getByRole("button", { name: "完成" }));
             await waitFor(() => expect(screen.queryByRole("dialog", { name: "打开文件夹" })).toBeNull());
-            expect(screen.queryByRole("button", { name: draftName })).toBeNull();
+            expect(screen.queryByRole("button", executorButton)).toBeNull();
           } else {
             // Another view registers two folders while the picker is open. Neither becomes an implicit choice.
             await act(async () => {
@@ -443,17 +444,22 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
           if (scenario === "multiple") {
             const menu = within(await screen.findByRole("menu"));
             expect(menu.getByRole("menuitem", { name: /Codex/ })).toBeTruthy();
-            expect(screen.queryByRole("button", { name: draftName })).toBeNull();
+            expect(screen.queryByRole("button", executorButton)).toBeNull();
             fireEvent.click(menu.getByRole("menuitem", { name: /Claude Code/ }));
           } else {
             expect(screen.queryByRole("menuitem")).toBeNull();
           }
         }
         await vi.dynamicImportSettled();
-        const badge = await screen.findByRole("button", { name: draftName }, { timeout: 5_000 });
-        expect(badge.classList.contains("is-active")).toBe(true);
-        const draft = badge.closest<HTMLElement>(".newwrap")!;
-        expect(within(draft).getByRole("button", { name: "执行器：Claude Code" })).toBeTruthy();
+        const agent = await screen.findByRole("button", executorButton, { timeout: 5_000 });
+        const draft = agent.closest<HTMLElement>(".newwrap")!;
+        expect(draft.textContent).not.toContain(credential.label);
+        fireEvent.click(agent);
+        const picker = await screen.findByRole("menu");
+        fireEvent.click(within(picker).getByRole("button", { name: "账号" }));
+        const selected = await screen.findByRole("menuitemradio", { checked: true });
+        expect(selected.textContent).toContain(`凭据 · ${credential.label}`);
+        expect(selected.textContent).toContain("由网关分配");
         if (scenario === "empty" || scenario === "register")
           expect(draft.querySelector(".new-target-seg.is-workspace")?.textContent).toContain("Second");
         expect(command).not.toHaveBeenCalled();
@@ -590,6 +596,14 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       loginUnconfirmed: true,
       lastAccountSummary: { ...account, email: "detected@example.invalid" },
     };
+    const discovered = {
+      ...profile,
+      id: "profile-discovered",
+      name: "Discovered login",
+      origin: "discovered" as const,
+      loginUnconfirmed: true,
+      lastAccountSummary: null,
+    };
     const unread = {
       ...profile,
       id: "profile-unread",
@@ -601,7 +615,14 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     const store = createHostStore(
       {
         ...base,
-        snapshot: async () => ({ ...snapshot, agentProfiles: [pending, unread] }),
+        snapshot: async () => ({
+          ...snapshot,
+          agentProfiles: [pending, unread, discovered],
+          executors: snapshot.executors.map((executor) => ({
+            ...executor,
+            accountLifecycle: { ...executor.accountLifecycle, reviewedBindings: true },
+          })),
+        }),
         getUsageQuotas: async () => [
           UsageExecutorQuota.parse({
             id: "empty-window-list",
@@ -626,10 +647,17 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       await vi.dynamicImportSettled();
       const changed = within(await settings.findByRole("article", { name: pending.name }, { timeout: 10_000 }));
       const missing = within(await screen.findByRole("article", { name: unread.name }));
-      await missing.findByText("当前登录暂无额度读数");
+      expect(missing.queryByText("当前登录暂无额度读数")).toBeNull();
+      expect(missing.queryByRole("button", { name: "检测状态" })).toBeNull();
+      const initial = within(screen.getByRole("article", { name: discovered.name }));
+      expect(initial.getByRole("button", { name: "检测状态" })).toBeTruthy();
+      expect(initial.queryByRole("button", { name: "登录" })).toBeNull();
+      expect(initial.queryByRole("button", { name: "去对话" })).toBeNull();
       expect(missing.queryByText("额度未知")).toBeNull();
       expect(changed.queryByText("使用前请先核对登录状态。")).toBeNull();
-      expect(missing.getByRole("button", { name: "去对话", description: /Current login/ })).toBeTruthy();
+      expect(
+        missing.getByRole<HTMLButtonElement>("button", { name: "去对话", description: /Current login/ }).disabled,
+      ).toBe(false);
       expect(changed.queryByRole("button", { name: "去对话" })).toBeNull();
       expect(changed.queryByRole("meter")).toBeNull();
       expect(probe).not.toHaveBeenCalled();
@@ -639,12 +667,21 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       });
       check.focus();
       await act(async () => fireEvent.click(check));
-      expect(probe).toHaveBeenCalledWith(pending.id);
+      expect(probe).toHaveBeenCalledWith(pending.id, expect.any(AbortSignal));
       await waitFor(() => expect(document.activeElement).toBe(check));
       expect(changed.queryByRole("button", { name: "去对话" })).toBeNull();
-      await act(async () => fireEvent.click(missing.getByRole("button", { name: "检测状态" })));
-      expect(probe).toHaveBeenLastCalledWith(unread.id);
+      fireEvent.click(missing.getByRole("button", { name: "更多操作" }));
+      await act(async () => fireEvent.click(await screen.findByRole("menuitem", { name: "检测状态" })));
+      expect(probe).toHaveBeenLastCalledWith(unread.id, expect.any(AbortSignal));
       expect(probe).toHaveBeenCalledTimes(2);
+      expect(initial.queryByText(/还没确认登录/)).toBeNull();
+      const firstCheck = initial.getByRole("button", { name: "检测状态" });
+      firstCheck.focus();
+      await act(async () => fireEvent.click(firstCheck));
+      expect(initial.getByRole("status").textContent).toContain("暂时无法确认");
+      expect(document.activeElement).toBe(firstCheck);
+      expect(initial.queryByRole("button", { name: "去对话" })).toBeNull();
+      expect(missing.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(false);
       const search = view.container.querySelector<HTMLInputElement>(".account-center-search input")!;
       search.focus();
       fireEvent.change(search, { target: { value: "Current login" } });
@@ -657,7 +694,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const retry = pendingRow.getByRole("button", { name: "检测状态" });
       retry.focus();
       await act(async () => fireEvent.click(retry));
-      expect(probe).toHaveBeenCalledTimes(3);
+      expect(probe).toHaveBeenCalledTimes(4);
       // The confirmed fixture profile arrives in a later profiles.updated event.
       await act(async () => {
         await base.profiles!.update(profile.id, { name: profile.name });
@@ -803,7 +840,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       recover.focus();
       fireEvent.click(recover);
       const isolated = within(await screen.findByRole("dialog", { name: /登录 Codex/ }));
-      expect(isolated.getByText(/独立档案：01 · Acme/)).toBeTruthy();
+      expect(isolated.getByText(/账号 · 01 · Acme/)).toBeTruthy();
       expect(isolated.queryByText(/命令行工具/)).toBeNull();
       fireEvent.click(isolated.getByRole("button", { name: "取消" }));
       await waitFor(() => expect(document.activeElement).toBe(recover));
@@ -896,6 +933,13 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(activeFilter.getAttribute("aria-pressed")).toBe("true");
       fireEvent.click(activeFilter);
       expect(activeFilter.getAttribute("aria-pressed")).toBe("false");
+      const filterMenu = screen.getByRole("button", { name: "筛选" });
+      fireEvent.click(filterMenu);
+      const compactMenu = within(await screen.findByRole("menu"));
+      expect(compactMenu.getByText(refresh.getAttribute("aria-label")!)).toBeTruthy();
+      fireEvent.click(compactMenu.getByText("正在使用"));
+      expect(activeFilter.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(activeFilter);
       const article = await screen.findByRole("article", { name: /02 · Acme/ });
       const row = within(article);
       const checkSummary = async () => {
@@ -904,6 +948,14 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
         await waitFor(() => expect(refresh.disabled).toBe(false));
       };
       await checkSummary();
+      const details = row.getByRole("button", { name: "额度使用" });
+      const windows = document.getElementById(details.getAttribute("aria-controls")!);
+      expect(windows?.textContent).toContain("7 天窗口");
+      expect(details.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(details);
+      expect(details.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(details);
+      expect(details.getAttribute("aria-expanded")).toBe("false");
       for (const code of [401, 403]) {
         getUsageQuotas.mockRejectedValueOnce(new HostRequestError(code, "forbidden", "Denied"));
         fireEvent.click(refresh);
@@ -961,7 +1013,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(row.queryByText(/剩余 0%/)).toBeNull();
       expect(row.getByRole("button", { name: "去对话" })).toBeTruthy();
       await act(async () => fireEvent.click(row.getByRole("button", { name: "重新检查", description: /快照已过时/ })));
-      expect(probe).toHaveBeenCalledWith(profile.id);
+      expect(probe).toHaveBeenCalledWith(profile.id, expect.any(AbortSignal));
       expect(getUsageQuotas).toHaveBeenCalledTimes(1);
       expect(row.getByText("快照已过时")).toBeTruthy();
       fireEvent.click(view.container.querySelector(".account-center-refresh")!);
@@ -1237,7 +1289,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       fireEvent.click(login);
       fireEvent.click(await screen.findByRole("menuitem", { name: "选择登录方式" }));
       const first = await screen.findByRole("dialog", { name: /登录 Codex/ });
-      expect(within(first).getByText(/换用其他账号会影响使用此档案的对话和账号池/)).toBeTruthy();
+      expect(within(first).getByText(/更换登录会影响使用此账号的对话和账号池/)).toBeTruthy();
       pane.mockReturnValue(new DOMRect(0, 60, 820, 540));
       fireEvent.click(within(first).getByRole("button", { name: "取消" }));
       await waitFor(() => expect(document.activeElement).toBe(login));
@@ -1528,7 +1580,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       })),
       update: vi.fn(async () => profiles[0]!),
       remove: vi.fn(async () => {}),
-      probe: vi.fn(),
+      probe: vi.fn(async () => ({ state: "unknown" as const, account: null })),
       discover: vi.fn(async () => ({ candidates: [], scannedAt: 200 })),
       previewImport: vi.fn(async (input) => ({
         ok: true,
@@ -1655,7 +1707,10 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     );
 
     const revealPath = vi.fn(async () => true);
-    const view = render(<Workbench store={store} platform={{ kind: "desktop", revealPath }} storageKey={null} />);
+    const pickFolder = vi.fn(async () => "/home/example/.codex-project");
+    const view = render(
+      <Workbench store={store} platform={{ kind: "desktop", revealPath, pickFolder }} storageKey={null} />,
+    );
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       fireEvent.keyDown(window, { key: ",", ctrlKey: true });
@@ -1683,9 +1738,8 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(order).toEqual([
         "accounts.overview",
         "accounts.nativeSection",
-        "accounts.vaultSection",
         "accounts.profilesSection",
-        "accounts.poolsSection",
+        "accounts.vaultSection",
       ]);
       const nativeSection = accountsPanel.querySelector<HTMLElement>('[data-setting="accounts.nativeSection"]')!;
       const vaultSection = accountsPanel.querySelector<HTMLElement>('[data-setting="accounts.vaultSection"]')!;
@@ -1792,14 +1846,42 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       await act(async () => fireEvent.click(await screen.findByRole("menuitem", { name: "打开目录" })));
       expect(revealPath).toHaveBeenCalledWith("/Users/dev/.ramulus/agent-profiles/codex/prof-work");
 
-      fireEvent.click(screen.getByRole("button", { name: "新建隔离档案" }));
-      const profileDlg = await screen.findByRole("dialog", { name: "新建隔离档案" });
-      expect(within(profileDlg).getByText("克隆基础设置与 MCP，仅隔离账号与会话")).toBeTruthy();
-      const name = within(profileDlg).getByLabelText("名称");
+      const addAccount = async () => {
+        fireEvent.click(screen.getByRole("button", { name: "添加账号" }));
+        const menu = within(await screen.findByRole("menu"));
+        expect(menu.getByText("更多选项")).toBeTruthy();
+        expect(menu.queryByText("查找已有账号")).toBeNull();
+        expect(menu.queryByText("导入凭据")).toBeNull();
+        fireEvent.click(menu.getByText("Codex"));
+        return screen.findByRole("dialog", { name: "添加账号" });
+      };
+      const fromFolder = await addAccount();
+      expect(within(fromFolder).queryByRole("button", { name: "Codex" })).toBeNull();
+      expect(fromFolder.querySelector("details")?.open).toBe(false);
+      fireEvent.click(within(fromFolder).getByText("更多选项"));
+      fireEvent.click(within(fromFolder).getByRole("switch", { name: "使用已有的登录文件夹" }));
+      const submit = within(fromFolder).getByRole<HTMLButtonElement>("button", { name: "添加并检查登录" });
+      expect(submit.disabled).toBe(true);
+      await act(async () => fireEvent.click(within(fromFolder).getByRole("button", { name: "主机上的登录文件夹" })));
+      expect(submit.disabled).toBe(false);
+      await act(async () => fireEvent.click(submit));
+      expect(profilesClient.create).toHaveBeenCalledWith({
+        executor: "codex",
+        mode: "external",
+        directory: "/home/example/.codex-project",
+        name: "新账号",
+      });
+      expect(profilesClient.probe).toHaveBeenCalledWith("prof-2", expect.any(AbortSignal));
+      expect(agentAuth.start).not.toHaveBeenCalled();
+      expect(screen.queryByText("选择登录方式")).toBeNull();
+
+      const profileDlg = await addAccount();
+      expect(within(profileDlg).getByRole<HTMLButtonElement>("button", { name: "继续登录" }).disabled).toBe(false);
+      const name = within(profileDlg).getByLabelText("备注名（可选）");
       fireEvent.change(name, { target: { value: "公司工作号" } });
-      expect(within(profileDlg).getByRole("button", { name: "创建并立即登录" }).hasAttribute("disabled")).toBe(true);
+      expect(within(profileDlg).getByRole("button", { name: "继续登录" }).hasAttribute("disabled")).toBe(true);
       fireEvent.change(name, { target: { value: "个人账号" } });
-      await act(async () => fireEvent.click(within(profileDlg).getByRole("button", { name: "创建并立即登录" })));
+      await act(async () => fireEvent.click(within(profileDlg).getByRole("button", { name: "继续登录" })));
       expect(profilesClient.create).toHaveBeenCalledWith(
         expect.objectContaining({ mode: "managed", cloneBaseConfig: true }),
       );
@@ -1930,7 +2012,237 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     }
   });
 
-  it("auto-discovers local multi-account profiles on Accounts open, opens batch adopt wizard, and supports safe RT/setup-token import", async () => {
+  it("keeps setup inside Add for an ordinary login and rechecks local accounts only on demand", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    snapshot.vaultCredentials = [];
+    snapshot.agentProfiles = [];
+    snapshot.executorBindings = [];
+    snapshot.accountPools = [];
+    const discover = vi.fn<AgentProfilesClient["discover"]>(async () => ({ candidates: [], scannedAt: Date.now() }));
+    const profiles = { ...client.profiles!, discover, import: vi.fn(client.profiles!.import) };
+    const store = createHostStore({ ...client, snapshot: async () => snapshot, profiles }, { treeCacheKey: null });
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      expect(discover).not.toHaveBeenCalled();
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      await screen.findByRole("dialog", { name: "设置" });
+      const nav = view.container.querySelector<HTMLElement>(".set-nav")!;
+      expect(discover).not.toHaveBeenCalled();
+      fireEvent.click(within(nav).getByRole("button", { name: "账号与模型" }));
+      await vi.dynamicImportSettled();
+      await waitFor(() => expect(discover).toHaveBeenCalledTimes(1));
+      expect(screen.queryByTestId("accounts-discover-banner")).toBeNull();
+      expect(screen.queryByTestId("accounts-pools-section")).toBeNull();
+      expect(screen.queryByText(/当前使用 CLI 的登录信息/)).toBeNull();
+      const overview = await screen.findByRole("region", { name: "账号与订阅" });
+      fireEvent.click(within(overview).getByRole("button", { name: "添加账号" }));
+      const menu = await screen.findByRole("menu");
+      fireEvent.click(within(menu).getByText("更多选项"));
+      expect(within(menu).getByText("导入凭据")).toBeTruthy();
+      expect(within(menu).getByText("新建账号池")).toBeTruthy();
+      fireEvent.click(within(menu).getByText("查找已有账号"));
+      await waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
+      await screen.findByText(/没有找到新的账号/);
+      expect(profiles.import).not.toHaveBeenCalled();
+
+      discover.mockResolvedValueOnce({
+        scannedAt: Date.now(),
+        candidates: ["Work", "Personal"].map((name) => ({
+          id: name,
+          executor: "codex",
+          sourceKind: "external_dir",
+          suggestedName: name,
+          previouslyRemoved: false,
+          pathHint: `~/.codex-${name}`,
+          recommendedMode: "external",
+          email: null,
+          displayName: name,
+          orgOrWorkspace: null,
+          plan: "Plus",
+          expiresAt: null,
+          hasRefreshToken: true,
+          alreadyManagedProfileId: null,
+          warnings: [],
+        })),
+      });
+      fireEvent.click(within(overview).getByRole("button", { name: "添加账号" }));
+      fireEvent.click(await screen.findByText("更多选项"));
+      fireEvent.click(await screen.findByText("查找已有账号"));
+      await waitFor(() => expect(profiles.import).toHaveBeenCalledTimes(2));
+      expect(profiles.import.mock.calls.map(([arg]) => arg.kind === "discovered" && arg.candidateId)).toEqual([
+        "Work",
+        "Personal",
+      ]);
+      expect(screen.queryByRole("dialog", { name: "添加已有账号" })).toBeNull();
+      await screen.findByText("已添加 2 个账号");
+      expect(discover).toHaveBeenCalledTimes(3);
+      expect(store.getState().executorBindings).toEqual([]);
+      expect(store.getState().accountPools).toEqual([]);
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["failed", "stalled"] as const)(
+    "continues after a %s import, keeps exceptions private, and never replays a cached scan",
+    async (mode) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const candidate = (id: string): DiscoveredAccountCandidate => ({
+        id,
+        executor: "codex",
+        sourceKind: "external_dir",
+        recommendedMode: "external",
+        suggestedName: id,
+        pathHint: `~/.codex-${id}`,
+        email: null,
+        displayName: id,
+        orgOrWorkspace: null,
+        plan: null,
+        expiresAt: null,
+        hasRefreshToken: true,
+        alreadyManagedProfileId: null,
+        previouslyRemoved: false,
+        warnings: [],
+      });
+      const candidates: DiscoveredAccountCandidate[] = [
+        { ...candidate("Mounted"), alreadyManagedProfileId: "prof-mounted" },
+        { ...candidate("Removed"), previouslyRemoved: true },
+        { ...candidate("Expired"), hasRefreshToken: false, warnings: ["missing_refresh_token"] },
+        {
+          ...candidate("Keychain"),
+          executor: "agy",
+          sourceKind: "agy_current_keychain",
+          recommendedMode: "managed",
+          warnings: ["keychain_requires_consent"],
+        },
+        { ...candidate("Older Host"), previouslyRemoved: undefined },
+        candidate("Unavailable"),
+        {
+          ...candidate("Export"),
+          sourceKind: "codexbar_export",
+          recommendedMode: "managed",
+          warnings: ["single_use_rt_shared"],
+        },
+        candidate("Export"),
+      ];
+      const deadline = new AbortController();
+      const timeout = vi.spyOn(AbortSignal, "timeout");
+      const discover = vi.fn<AgentProfilesClient["discover"]>(async () => {
+        if (mode === "stalled") timeout.mockReturnValueOnce(deadline.signal);
+        return { candidates, scannedAt: Date.now() };
+      });
+      const add = vi.fn(client.profiles!.import);
+      if (mode === "stalled") {
+        add.mockImplementationOnce(() => {
+          deadline.abort();
+          return new Promise(() => {});
+        });
+      } else add.mockRejectedValueOnce(new Error("Transient import failure"));
+      const store = createHostStore(
+        { ...client, profiles: { ...client.profiles!, discover, import: add } },
+        { treeCacheKey: null },
+      );
+      const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+        await screen.findByRole("dialog", { name: "设置" });
+        const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
+        fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+        await waitFor(() => expect(add).toHaveBeenCalledTimes(2));
+        expect(add.mock.calls[0]?.[0]).toMatchObject({ candidateId: "Unavailable", mode: "external" });
+        expect(add.mock.calls[1]?.[0]).toMatchObject({
+          candidateId: "Export",
+          mode: "managed",
+          forceOverwrite: false,
+          allowKeychainRead: false,
+        });
+        expect(screen.queryByText(/Transient import failure/)).toBeNull();
+        expect(screen.queryByRole("dialog", { name: "添加已有账号" })).toBeNull();
+        fireEvent.click(nav.getByRole("button", { name: "通用" }));
+        await vi.dynamicImportSettled();
+        fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+        await vi.dynamicImportSettled();
+        expect(discover).toHaveBeenCalledTimes(1);
+        expect(add).toHaveBeenCalledTimes(2);
+        discover.mockResolvedValueOnce({ candidates: candidates.slice(0, 4), scannedAt: Date.now() });
+        fireEvent.click(screen.getByRole("button", { name: "添加账号" }));
+        fireEvent.click(await screen.findByText("更多选项"));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "查找已有账号" }));
+        const wizard = await screen.findByRole("dialog", { name: "添加已有账号" });
+        expect(wizard.textContent).toContain("Removed");
+        expect(wizard.textContent).toContain("Keychain");
+        expect(wizard.textContent).not.toContain("Mounted");
+        expect(within(wizard).queryAllByRole("checkbox", { checked: true })).toHaveLength(0);
+        expect(add).toHaveBeenCalledTimes(2);
+      } finally {
+        timeout.mockRestore();
+        view.unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
+  it("does not queue another automatic import after leaving account settings", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    let failImport!: (error: Error) => void;
+    const add = vi.fn<AgentProfilesClient["import"]>(
+      () =>
+        new Promise((_resolve, reject) => {
+          failImport = reject;
+        }),
+    );
+    const discover: AgentProfilesClient["discover"] = async () => ({
+      candidates: ["One", "Two"].map((id) => ({
+        id,
+        executor: "codex",
+        sourceKind: "external_dir",
+        recommendedMode: "external",
+        suggestedName: id,
+        previouslyRemoved: false,
+        pathHint: `~/.codex-${id}`,
+        email: null,
+        displayName: id,
+        orgOrWorkspace: null,
+        plan: null,
+        expiresAt: null,
+        hasRefreshToken: true,
+        alreadyManagedProfileId: null,
+        warnings: [],
+      })),
+      scannedAt: Date.now(),
+    });
+    const store = createHostStore(
+      { ...client, profiles: { ...client.profiles!, discover, import: add } },
+      { treeCacheKey: null },
+    );
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await screen.findByRole("dialog", { name: "设置" });
+      const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
+      fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+      await waitFor(() => expect(add).toHaveBeenCalledTimes(1));
+      fireEvent.click(nav.getByRole("button", { name: "通用" }));
+      await vi.dynamicImportSettled();
+      await act(async () => failImport(new Error("Lost response")));
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/Lost response/)).toBeNull();
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("adds local accounts in the background on open and keeps the separate credential import flow", async () => {
     const importedProfile: AgentProfile = {
       id: "prof-vault-1",
       executor: "claude",
@@ -1971,6 +2283,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       discover: vi.fn(async () => ({
         candidates: [
           {
+            previouslyRemoved: false,
             id: "cand_codex_work",
             executor: "codex" as const,
             sourceKind: "external_dir" as const,
@@ -2009,12 +2322,16 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
         errorCode: null,
         errorMessage: null,
       })),
-      import: vi.fn(async () => ({
-        profile: importedProfile,
-        probe: { state: "authenticated" as const, account: importedProfile.lastAccountSummary },
-        warnings: [],
-        updatedExisting: false,
-      })),
+      import: vi.fn<AgentProfilesClient["import"]>(async (input) =>
+        input.kind === "discovered"
+          ? base.profiles!.import(input)
+          : {
+              profile: importedProfile,
+              probe: { state: "authenticated" as const, account: importedProfile.lastAccountSummary },
+              warnings: [],
+              updatedExisting: false,
+            },
+      ),
     };
 
     const base = createFixtureClient({ latencyMs: 0, script: false });
@@ -2043,20 +2360,38 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       if (!nav) throw new Error("Missing Settings nav");
       fireEvent.click(within(nav).getByRole("button", { name: "账号与模型" }));
 
-      // Silent auto-discovery runs automatically and shows discovery banner
-      const banner = await screen.findByTestId("accounts-discover-banner");
-      expect(banner.textContent).toContain("发现 1 个本机账号可一键纳管");
-      expect(profilesClient.discover).toHaveBeenCalled();
-
-      // Open batch adopt wizard from discovery banner
-      fireEvent.click(within(banner).getByRole("button", { name: "查看并纳管" }));
-      const discWiz = await screen.findByRole("dialog", { name: "一键纳管本机账号" });
-      expect(discWiz.textContent).toContain("Work (alice)");
-      expect(discWiz.textContent).toContain("~/.codex-work");
-      fireEvent.click(within(discWiz).getByRole("button", { name: "取消" }));
-
-      // Open Import Credential wizard and preview Claude sk-ant-oat… setup-token
-      fireEvent.click(screen.getByRole("button", { name: "导入凭据" }));
+      await waitFor(() => expect(profilesClient.import).toHaveBeenCalledTimes(1));
+      expect(profilesClient.import).toHaveBeenCalledWith(
+        {
+          kind: "discovered",
+          candidateId: "cand_codex_work",
+          automatic: true,
+          mode: "external",
+          name: "Work (alice)",
+          forceOverwrite: false,
+          allowKeychainRead: false,
+          cloneBaseConfig: true,
+          skipProbe: false,
+        },
+        expect.any(AbortSignal),
+      );
+      expect(profilesClient.discover).toHaveBeenCalledTimes(1);
+      await waitFor(() =>
+        expect(
+          Array.from(view.container.querySelectorAll(".acct-profile-row"), (row) => row.textContent).join(" "),
+        ).toContain("Work (alice)"),
+      );
+      expect(screen.queryByTestId("accounts-discover-banner")).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "添加已有账号" })).toBeNull();
+      expect(screen.queryByText("已添加 1 个账号")).toBeNull();
+      expect(screen.queryByText(/当前使用 CLI 的登录信息/)).toBeNull();
+      expect(screen.queryByText(/暂无账号池/)).toBeNull();
+      const overview = screen.getByRole("region", { name: "账号与订阅" });
+      fireEvent.click(within(overview).getByRole("button", { name: "添加账号" }));
+      const setupMenu = await screen.findByRole("menu");
+      fireEvent.click(within(setupMenu).getByText("更多选项"));
+      expect(within(setupMenu).getByText("新建账号池")).toBeTruthy();
+      fireEvent.click(within(setupMenu).getByText("导入凭据"));
       const impWiz = await screen.findByRole("dialog", { name: "导入 OAuth 凭据 / 刷新令牌" });
       fireEvent.click(within(impWiz).getByRole("radio", { name: /Claude Code/i }));
       fireEvent.change(within(impWiz).getByLabelText("凭据 JSON 或令牌文本"), {

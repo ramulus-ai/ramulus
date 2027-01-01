@@ -2940,58 +2940,6 @@
 }
 
 /* ── Multi-Account Discovery Banner & Safe Credential Import ── */
-.acct-prof-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.acct-discover-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 14px;
-  margin: 10px 12px;
-  border-radius: var(--radius-nav);
-  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--hairline));
-  background: color-mix(in oklab, var(--brand-accent) 8%, var(--raised));
-}
-.acct-discover-banner + .set-row {
-  border-top: 1px solid var(--hairline, var(--border));
-}
-
-.acct-discover-banner-main {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1 1 240px;
-}
-
-.acct-discover-logos {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.acct-discover-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.acct-discover-copy b {
-  font-size: var(--text-control);
-  font-weight: var(--weight-semibold);
-  color: var(--text);
-}
-
 .acct-profiles-empty {
   justify-content: flex-start;
 }
@@ -3424,6 +3372,10 @@
   min-width: 0;
   flex: 1;
 }
+.acct-add-icon .logo {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
 .acct-profile-row .rt-title,
 .acct-profile-row .acct-profile-id {
   overflow-wrap: anywhere;
@@ -3444,61 +3396,16 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.acct-profile-options {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
-  gap: 6px;
-  padding: 2px;
-  margin: 0;
-  border: 0;
-  min-width: 0;
-  max-height: 150px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.acct-profile-options .btn {
-  min-height: 44px;
-  min-width: 0;
-  justify-content: flex-start;
-  gap: 8px;
-  padding-inline: 12px;
-}
-.acct-profile-options .btn[aria-pressed="true"] {
-  color: var(--brand-accent);
-  border-color: var(--brand-accent);
-  background: color-mix(in oklab, var(--brand-accent) 9%, var(--raised));
-}
-.acct-profile-options .logo {
-  width: 20px;
-  height: 20px;
-}
-.acct-profile-options .i {
-  margin-inline-start: auto;
-}
 @container settings (max-width: 560px) {
-  .set-section[data-setting="accounts.profilesSection"] .sec-h {
-    flex-wrap: wrap;
-    height: auto;
-  }
-  .set-section[data-setting="accounts.profilesSection"] .sec-act {
-    flex: 1 1 100%;
-    margin: 0;
-  }
-  .acct-prof-actions {
-    justify-content: flex-start;
-  }
   .acct-profile-row.set-row {
     flex-wrap: wrap;
     gap: 8px;
   }
-  .acct-profile-row .ctl {
-    margin-inline-start: auto;
-  }
 }
 @media (pointer: coarse), (max-width: 719px) {
   .acct-profile-row :is(.btn, .ibtn),
-  .acct-prof-actions .btn,
-  .profile-setup .btn {
+  .dlg.profile-setup .wiz-f .btn,
+  .dlg.profile-setup .wiz-body :is(.btn, .input, summary) {
     min-height: 44px;
   }
 }

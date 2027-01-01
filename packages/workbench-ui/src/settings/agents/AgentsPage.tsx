@@ -1244,7 +1244,7 @@ export function AgentsPage({
                     <span className="rt">
                       <b>{t("accounts.profilesSection")}</b>
                       <span className="set-sub">
-                        {profiles.length ? profiles.map((p) => p.name).join(" · ") : t("accounts.profilesSubtitle")}
+                        {profiles.length ? profiles.map((p) => p.name).join(" · ") : t("accounts.profilesEmpty")}
                       </span>
                     </span>
                     <Icon name="chev" cls="sm" />

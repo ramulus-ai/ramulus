@@ -21,6 +21,7 @@ import {
   parseClaudeImportPayload,
   parseCodexImportPayload,
 } from "./profile-import.ts";
+import { ProfileError, removedProfileSourceKey } from "./profiles.ts";
 
 const MAX_DISCOVERY_FILE_BYTES = 1024 * 1024;
 const MAX_DIR_ENTRIES = 64;
@@ -108,8 +109,9 @@ function findExistingProfileMatch(
   const sameExec = existing.filter((p) => p.executor === executor);
   if (opts.canonicalDir) {
     const resolvedTarget = resolve(opts.canonicalDir);
-    const byDir = sameExec.find((p) => resolve(p.directory) === resolvedTarget);
-    if (byDir) return byDir;
+    // One person can use the same email in several organizations. A directory
+    // identifies a local sign-in, never an independent quota or a backup.
+    return sameExec.find((p) => resolve(p.directory) === resolvedTarget) ?? null;
   }
   const normalizedEmail = opts.email?.trim().toLowerCase();
   if (normalizedEmail) {
@@ -269,6 +271,14 @@ export class ProfileDiscoveryService {
   }
 
   async discover(signal?: AbortSignal): Promise<ProfileDiscoverResponse> {
+    const { found, scannedAt } = await this.scan(signal, { keychainPresence: true });
+    this.#cache.clear();
+    for (const item of found) this.#cache.set(item.candidate.id, item);
+    return { candidates: found.map((f) => f.candidate), scannedAt };
+  }
+
+  // Background reads neither touch Keychain nor replace an interactive scan's candidate cache.
+  async scan(signal?: AbortSignal, opts: { keychainPresence?: boolean } = {}) {
     const env = this.#getBaseEnv();
     const rawHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
     const now = this.#now();
@@ -278,7 +288,8 @@ export class ProfileDiscoveryService {
     const homeReal = await realpath(rawHome).catch(() =>
       process.platform === "win32" && nativeHome !== rawHome ? realpath(nativeHome).catch(() => null) : null,
     );
-    if (!homeReal) return { candidates: [], scannedAt: now };
+    signal?.throwIfAborted();
+    if (!homeReal) return { found: [], scannedAt: now };
 
     const existingProfiles = this.#repo.agentProfiles();
     const found: InternalDiscoveredCandidate[] = [];
@@ -286,42 +297,52 @@ export class ProfileDiscoveryService {
 
     const register = (entry: InternalDiscoveredCandidate) => {
       if (seenIds.has(entry.candidate.id)) return;
+      signal?.throwIfAborted();
+      entry.candidate.previouslyRemoved = this.#wasRemoved(entry);
       seenIds.add(entry.candidate.id);
       found.push(entry);
     };
 
-    // 1. Scan direct children of $HOME for ~/.codex-* and ~/.claude-*
-    const homeEntries = await readdir(homeReal, { withFileTypes: true }).catch(() => []);
-    const codexDirs: Array<{ abs: string; label: string }> = [];
-    const claudeDirs: Array<{ abs: string; label: string }> = [];
+    // Windows shells may point HOME at a different, valid directory. Limit each
+    // sign-in file to its own root, even when both home directories are readable.
+    const nativeRoot = nativeHome === rawHome ? homeReal : await realpath(nativeHome).catch(() => null);
+    const roots =
+      process.platform === "win32" && nativeRoot && nativeRoot !== homeReal ? [nativeRoot, homeReal] : [homeReal];
+    const codexDirs: Array<{ abs: string; label: string; root: string }> = [];
+    const claudeDirs: Array<{ abs: string; label: string; root: string }> = [];
 
-    for (const entry of homeEntries.slice(0, 512)) {
-      if (signal?.aborted) break;
-      const name = entry.name;
-      if (name === ".codex-profiles") {
-        const containerReal = await resolveSafePathUnderHome(homeReal, join(homeReal, name));
-        if (containerReal) {
-          const subEntries = await readdir(containerReal, { withFileTypes: true }).catch(() => []);
-          for (const sub of subEntries.slice(0, MAX_DIR_ENTRIES)) {
-            const subReal = await resolveSafePathUnderHome(homeReal, join(containerReal, sub.name));
-            if (subReal && (await stat(subReal).catch(() => null))?.isDirectory()) {
-              codexDirs.push({ abs: subReal, label: sub.name });
+    for (const root of roots) {
+      const homeEntries = await readdir(root, { withFileTypes: true }).catch(() => []);
+
+      for (const entry of homeEntries.slice(0, 512)) {
+        signal?.throwIfAborted();
+        const name = entry.name;
+        if (name === ".codex-profiles") {
+          const containerReal = await resolveSafePathUnderHome(root, join(root, name));
+          if (containerReal) {
+            const subEntries = await readdir(containerReal, { withFileTypes: true }).catch(() => []);
+            for (const sub of subEntries.slice(0, MAX_DIR_ENTRIES)) {
+              signal?.throwIfAborted();
+              const subReal = await resolveSafePathUnderHome(root, join(containerReal, sub.name));
+              if (subReal && (await stat(subReal).catch(() => null))?.isDirectory()) {
+                codexDirs.push({ root, abs: subReal, label: sub.name });
+              }
             }
           }
+          continue;
         }
-        continue;
-      }
-      if (/^\.codex-.+/.test(name)) {
-        const dirReal = await resolveSafePathUnderHome(homeReal, join(homeReal, name));
-        if (dirReal && (await stat(dirReal).catch(() => null))?.isDirectory()) {
-          codexDirs.push({ abs: dirReal, label: name });
+        if (/^\.codex[-_].+/.test(name)) {
+          const dirReal = await resolveSafePathUnderHome(root, join(root, name));
+          if (dirReal && (await stat(dirReal).catch(() => null))?.isDirectory()) {
+            codexDirs.push({ root, abs: dirReal, label: name });
+          }
+          continue;
         }
-        continue;
-      }
-      if (/^\.claude-.+/.test(name)) {
-        const dirReal = await resolveSafePathUnderHome(homeReal, join(homeReal, name));
-        if (dirReal && (await stat(dirReal).catch(() => null))?.isDirectory()) {
-          claudeDirs.push({ abs: dirReal, label: name });
+        if (/^\.claude[-_].+/.test(name)) {
+          const dirReal = await resolveSafePathUnderHome(root, join(root, name));
+          if (dirReal && (await stat(dirReal).catch(() => null))?.isDirectory()) {
+            claudeDirs.push({ root, abs: dirReal, label: name });
+          }
         }
       }
     }
@@ -329,14 +350,13 @@ export class ProfileDiscoveryService {
     // 1a. Codex isolated directories
     for (const dir of codexDirs.slice(0, MAX_DIR_ENTRIES)) {
       if (signal?.aborted) break;
-      const rawAuth = await readBoundedTextUnderHome(homeReal, join(dir.abs, "auth.json"));
+      const rawAuth = await readBoundedTextUnderHome(dir.root, join(dir.abs, "auth.json"));
       if (!rawAuth) continue;
       const meta = extractCodexAuthMetadata(rawAuth);
       if (!meta) continue;
-      const pathHint = toHomeHint(homeReal, dir.abs);
+      const pathHint = toHomeHint(dir.root, dir.abs).replace(/^~/, dir.root === homeReal ? "~" : "%USERPROFILE%");
       const match = findExistingProfileMatch(existingProfiles, "codex", {
         canonicalDir: dir.abs,
-        email: meta.email,
       });
       const warnings: AccountImportWarning[] = [];
       if (!meta.hasRefreshToken) warnings.push("missing_refresh_token");
@@ -370,12 +390,11 @@ export class ProfileDiscoveryService {
     // 1b. Claude isolated directories
     for (const dir of claudeDirs.slice(0, MAX_DIR_ENTRIES)) {
       if (signal?.aborted) break;
-      const meta = await extractClaudeDirMetadata(dir.abs, homeReal);
+      const meta = await extractClaudeDirMetadata(dir.abs, dir.root);
       if (!meta) continue;
-      const pathHint = toHomeHint(homeReal, dir.abs);
+      const pathHint = toHomeHint(dir.root, dir.abs).replace(/^~/, dir.root === homeReal ? "~" : "%USERPROFILE%");
       const match = findExistingProfileMatch(existingProfiles, "claude", {
         canonicalDir: dir.abs,
-        email: meta.email,
       });
       const warnings: AccountImportWarning[] = [];
       if (!meta.hasRefreshToken) warnings.push("missing_refresh_token");
@@ -465,6 +484,7 @@ export class ProfileDiscoveryService {
       if (!rootReal || !(await stat(rootReal).catch(() => null))?.isDirectory()) continue;
       const files = await readdir(rootReal, { withFileTypes: true }).catch(() => []);
       for (const f of files.slice(0, 32)) {
+        signal?.throwIfAborted();
         if (!f.name.endsWith(".json")) continue;
         const filePath = join(rootReal, f.name);
         const raw = await readBoundedTextUnderHome(homeReal, filePath);
@@ -501,7 +521,7 @@ export class ProfileDiscoveryService {
     }
 
     // 4. Current Antigravity (agy) login state (file-first, non-prompting macOS Keychain presence fallback)
-    const agyRoot = nativeHome === rawHome ? homeReal : await realpath(nativeHome).catch(() => null);
+    const agyRoot = nativeRoot;
     const agyFileCandidates = [
       "antigravity-cli/antigravity-oauth-token",
       "jetski-standalone-oauth-token",
@@ -545,7 +565,7 @@ export class ProfileDiscoveryService {
       break;
     }
 
-    if (!foundAgyFile && !signal?.aborted) {
+    if (opts.keychainPresence && !foundAgyFile && !signal?.aborted) {
       const hasKeychain = await this.#probeAgyKeychainPresence(env, signal);
       if (hasKeychain) {
         const pathHint = "macOS Keychain (gemini / antigravity)";
@@ -572,15 +592,27 @@ export class ProfileDiscoveryService {
       }
     }
 
-    this.#cache.clear();
-    for (const item of found) {
-      this.#cache.set(item.candidate.id, item);
-    }
+    signal?.throwIfAborted();
+    return { found, scannedAt: now };
+  }
 
-    return {
-      candidates: found.map((f) => f.candidate),
-      scannedAt: now,
-    };
+  #wasRemoved({ candidate, absPath }: InternalDiscoveredCandidate) {
+    const source = candidate.sourceKind === "external_dir" ? absPath : candidate.pathHint;
+    return !!source && this.#repo.getKv(removedProfileSourceKey(candidate.executor, source)) === true;
+  }
+
+  // A scan can outlive another window's import or removal. Recheck just before publishing.
+  assertNewSource(entry: InternalDiscoveredCandidate) {
+    const { candidate, absPath } = entry;
+    if (this.#wasRemoved(entry)) {
+      throw new ProfileError(409, "profile_removed", "This account was removed. Restore it explicitly.");
+    }
+    const match = findExistingProfileMatch(this.#repo.agentProfiles(candidate.executor), candidate.executor, {
+      canonicalDir: candidate.sourceKind === "external_dir" ? absPath : null,
+      email: candidate.email,
+      sourceHint: candidate.pathHint,
+    });
+    if (match) throw new ProfileError(409, "profile_exists", "This account has already been added");
   }
 
   async resolveCandidate(candidateId: string, signal?: AbortSignal): Promise<InternalDiscoveredCandidate | null> {

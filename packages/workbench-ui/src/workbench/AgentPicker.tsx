@@ -57,6 +57,7 @@ export interface AgentPickerOptions {
   pinnedDefaultExecutor?: string | null | undefined;
   /** Pin or clear the global default executor from the picker footer. */
   onPinDefaultExecutor?: ((executorId: string | null) => void) | undefined;
+  onOpenAccounts?: (() => void) | undefined;
   onPick: (exec: ExecutorInfo) => void;
 }
 
@@ -281,6 +282,7 @@ export function ExecChip(p: ExecChipProps) {
             ...(p.allowActions !== undefined ? { allowActions: p.allowActions } : {}),
             ...(p.pinnedDefaultExecutor !== undefined ? { pinnedDefaultExecutor: p.pinnedDefaultExecutor } : {}),
             ...(p.onPinDefaultExecutor ? { onPinDefaultExecutor: p.onPinDefaultExecutor } : {}),
+            onOpenAccounts: p.onOpenAccounts,
             onPick: p.onPick,
           },
           {
@@ -704,8 +706,23 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
         )}
       </div>
 
-      {(!fixed && p.onPinDefaultExecutor && currentExec) || canOpenSettings ? (
+      {p.onOpenAccounts || (!fixed && p.onPinDefaultExecutor && currentExec) || canOpenSettings ? (
         <div className="ap-foot">
+          {p.onOpenAccounts && (
+            <button
+              type="button"
+              className="ap-foot-btn"
+              aria-haspopup="menu"
+              onClick={() => {
+                p.close();
+                p.onOpenAccounts?.();
+              }}
+            >
+              <Icon name="key" cls="xs" />
+              <span className="grow ell">{t("newAgent.authOverride")}</span>
+              <Icon name="chev" cls="xs" />
+            </button>
+          )}
           {!fixed && p.onPinDefaultExecutor && currentExec ? (
             isCurrentPinnedDefault ? (
               <button

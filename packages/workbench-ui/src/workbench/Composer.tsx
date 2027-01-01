@@ -289,9 +289,11 @@ export interface ComposerProps {
   newDraft?: boolean;
   startLabel?: string;
   contextUsage?: Agent["lastContextUsage"];
-  isolatedProfileName?: string | null;
-  accountNotice?: ReactNode;
   draftAuth?: import("@ramulus/core").AgentAuthOverride | null | undefined;
+  /** Open the destination picker on submit, keeping the editable draft intact. */
+  onSendReviewRequired?: (() => void) | undefined;
+  onOpenDraftAccounts?: ((anchor: HTMLElement) => void) | undefined;
+  defaultForExecutorPick?: (executor: ExecutorInfo) => string | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
   reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
@@ -711,6 +713,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const editorTokensRef = useRef<Mention[]>([]);
   const editorRef = useRef<ComposerEditorHandle>(null);
   const execChipRef = useRef<HTMLButtonElement>(null);
+  // A picker can stay open across a catalog refresh. Use the current draft on activation.
+  const draftAccounts = useRef(p.onOpenDraftAccounts);
+  draftAccounts.current = p.onOpenDraftAccounts;
   const modelChipRef = useRef<ModelChipHandle>(null);
   const permBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -1307,6 +1312,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       return;
     }
     if (!canSend || !execId || preparingTarget.current) return;
+    if (p.onSendReviewRequired && armedCommand?.execution !== "ui_control") {
+      p.onSendReviewRequired();
+      return;
+    }
     const draft = ui.getState().drafts[p.target] ?? "";
     const trimmedSlash = draft.trim();
     // Native command-only runtimes accept different stop verbs. Staging never sends
@@ -2034,13 +2043,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       });
       return;
     }
+    const reviewedDefault = p.defaultForExecutorPick?.(e);
     setPrefs({
+      ...(reviewedDefault && { reviewedDefault }),
       executor: e.id,
       model: preferred.model,
       effort: preferred.effort,
       fast: preferred.fast,
       executorTouched: true,
     });
+    if (p.newDraft && hasSendablePayload && !isVirtualKb && !env.keyboardAware) {
+      requestAnimationFrame(() => editorRef.current?.focus());
+    }
     if (permSurface !== "companion") {
       void updateComposerMemory((prev) =>
         recordExecutorChoice(prev, {
@@ -2295,11 +2309,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           <AutoResumeBar
             bar={p.autoResumeBar}
             live={submission.live}
-            blocked={!!p.blocked}
+            blocked={!!p.blocked || !!p.onSendReviewRequired}
             canSend={gates.send.enabled}
           />
         ) : null}
-        {p.accountNotice}
         {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus & Escape keyboard exit */}
         <div
           ref={box}
@@ -3110,12 +3123,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 }
               />
             ) : null;
-            const isolatedNode = p.isolatedProfileName ? (
-              <span className="profile-warn-pill" title={t("flow.isolatedBadge", { name: p.isolatedProfileName })}>
-                <Icon name="shield" cls="xs" />
-                <span>{p.isolatedProfileName}</span>
-              </span>
-            ) : null;
             const expandNode = showExpandToggle ? (
               <button
                 type="button"
@@ -3132,6 +3139,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             const execNode = (
               <ExecChip
                 buttonRef={execChipRef}
+                onOpenAccounts={
+                  p.onOpenDraftAccounts
+                    ? () => {
+                        if (execChipRef.current) draftAccounts.current?.(execChipRef.current);
+                      }
+                    : undefined
+                }
                 workspaceId={p.workspaceId}
                 executors={executors}
                 exec={exec}
@@ -3250,7 +3264,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         {goalModeNode}
                         {permNode}
                         {orchNode}
-                        {isolatedNode}
                         {mentionNode}
                         {contextRingNode}
                         {expandNode}
@@ -3261,7 +3274,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         {permNode}
                         {goalModeNode}
                         {orchNode}
-                        {isolatedNode}
                         {expandNode}
                       </>
                     )}

@@ -14,6 +14,8 @@
 
 可选的 `ExecutorInfo.accountLifecycle` 独立于 `accountRoutingVersion`，按操作声明能力。缺少标记时不提供对应操作。每次投递前都要比对所选主机、范围、身份和版本。子任务省略账号选择时可以继承父任务覆盖，显式 `null` 使用生效的默认规则。`inheritAuth` 保留启动选项，并向上查找认证规则。
 
+发现结果通过可选字段 `DiscoveredAccountCandidate.previouslyRemoved` 声明主机是否记录移除操作。只有该值明确为 `false` 且来源符合条件时，才能使用 `ProfileImportRequest.automatic`。旧版主机缺少该字段时沿用手动导入。主机在写入前再次核对来源，自动模式拒绝覆盖、读取钥匙串或跳过验证。
+
 在所选执行器上，`accountLifecycle.loginReceipt` 表示支持核对原生账号切换和退出的回执，`accountLifecycle.poolCreateReceipt` 表示支持按调用方指定的命令编号创建账号池并核对回执。两个标记均为可选，不能从 `targetedLogin` 或 `poolModelPreview` 推断回执支持情况。
 
 设置发起登录时可用 `expectedLogin.sharedAccount` 传入已核对的共享身份，空值表示当时没有活动账号。可选的 `AuthSessionView.loginUpdate` 只含本次会话写入的修订，用于用户明确重试或改选登录方式。
