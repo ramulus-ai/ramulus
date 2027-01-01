@@ -16,7 +16,7 @@ import {
   captureDirtyChangesSnapshot,
   cleanSourceDirtyChanges,
 } from "./workspace/worktree.ts";
-import * as preparation from "./workspace/worktree-prepare.ts";
+import { worktreeDependencyPreparation } from "./workspace/worktree-prepare.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -330,7 +330,7 @@ describe("sparse Worktree Host workflow", () => {
     const prepare = (key?: string) => agent.command("worktree.deps.prepare", input, key);
     const before = await client.worktreeBootstrap!(id);
     const launch = vi.spyOn(host.terminals, "create");
-    const run = vi.spyOn(preparation, "prepareFromStore").mockResolvedValue("prepared");
+    const run = vi.spyOn(worktreeDependencyPreparation, "prepareFromStore").mockResolvedValue("prepared");
     try {
       expect((await client.command("worktree.deps.prepare", { ...input, workspaceId })).result).toMatchObject({
         status: "review_required",
