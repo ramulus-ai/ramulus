@@ -74,7 +74,7 @@ export function standaloneIdentity(version = "") {
     : { bin: "ramulus-host", profile: ".ramulus-host-preview", port: "14317" };
 }
 
-/** Both packaging and the standalone launcher enforce this narrow opt-in target.
+/** Both packaging and the standalone launcher enforce this narrow target.
  * The version alone never grants scripts. A different entry is compiled into ordinary builds. */
 export function nightlyPluginTarget(version, name) {
   return name === "@ramulus-ai/host-darwin-arm64" && /^\d+\.\d+\.\d+-nightly\.\d+$/.test(version);
@@ -95,6 +95,11 @@ export function parseCommand(argv, env, version, scriptBuild = false) {
     )
       return null;
     return { mode, port, rest };
+  }
+  if (scriptBuild && mode === "serve") {
+    // Use the same lazy, connector-free loader as an explicit script launch.
+    if (!rest.length) return { mode, port, rest: ["--plugin-scripts"] };
+    if (rest.length === 1 && rest[0] === "--no-plugin-scripts") return { mode, port, rest: [] };
   }
   if (scriptBuild && (mode === "serve" || mode === "doctor") && rest[0] === "--plugin-scripts") {
     // Only a script-capable build can enter the plugin launcher. Leave
@@ -364,7 +369,12 @@ async function main() {
   if (args[0] === "--help" || args[0] === "-h") {
     console.log(usage);
     if (scriptBuild) {
-      if (manifest.experimentalPlugins) console.log(t("Experimental plugins (opt in)", "实验性插件（需主动开启）"));
+      console.log(
+        t(
+          "Experimental plugin authoring starts automatically after isolation checks pass. Use serve --no-plugin-scripts for built-ins only.",
+          "实验性插件创作在隔离检查通过后自动开启。仅使用内置插件时，请运行 serve --no-plugin-scripts。",
+        ),
+      );
       console.log(
         `${identity.bin} [serve | doctor] --plugin-scripts [--plugin-connectors=bun,providers] [--plugin-directory=<file>] [--plugin-operations=<file>]`,
       );

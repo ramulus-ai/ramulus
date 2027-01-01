@@ -201,7 +201,7 @@ export interface PluginStagePlan {
 }
 
 export interface PluginOptions {
-  /** Supplied only by an explicit private launch. Install qualified adapters atomically. */
+  /** Only script-capable entries supply this loader. Install qualified adapters atomically. */
   prepareRuntime?: (lifetime: AbortSignal) => Promise<void>;
   repo: CommandStore;
   hostId: string;

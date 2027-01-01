@@ -36,6 +36,7 @@ const port = await freePort();
 const origin = `http://127.0.0.1:${port}`;
 const identity = standaloneIdentity(version);
 const nightly = identity.bin === "ramulus-host-nightly";
+const experimental = nightly && platform.name === "@ramulus-ai/host-darwin-arm64";
 const profile = join(home, identity.profile, String(port));
 const env = {
   PATH: portable ? "/usr/bin:/bin" : process.env.PATH,
@@ -214,29 +215,7 @@ async function pair() {
   assert.ok(response.headers.get("set-cookie")?.toLowerCase().includes("httponly"));
   assert.equal((await exchange()).status, 401);
   const cookie = response.headers.get("set-cookie").split(";")[0];
-  const snapshot = await fetch(`${origin}/api/snapshot`, {
-    headers: { origin, cookie },
-    redirect: "error",
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(snapshot.status, 200);
-  const host = (await snapshot.json()).host;
-  assert.equal(host.version, version);
-  assert.equal(host.buildSha, buildSha);
-  // Check the installed product, including the negative case on ordinary release channels.
-  assert.equal(host.compatibility.features.includes("plugins-v1"), nightly);
-  const responsePlugins = await fetch(`${origin}/api/plugins/capabilities`, {
-    headers: { origin, cookie },
-    redirect: "error",
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(responsePlugins.status, nightly ? 200 : 404);
-  if (nightly) {
-    const { entries } = await responsePlugins.json();
-    assert.ok(entries.includes("builtin"));
-    assert.ok(!entries.includes("script") && !entries.includes("host"), "plain serve cannot start a plugin runtime");
-  } else await responsePlugins.body?.cancel();
-  return async () => {
+  return async (expectLoader) => {
     for (const authenticated of [false, true]) {
       const snapshot = await fetch(`${origin}/api/snapshot`, {
         headers: { origin, ...(authenticated ? { cookie } : {}) },
@@ -248,10 +227,27 @@ async function pair() {
         const data = await snapshot.json();
         assert.equal(data.host.version, version);
         assert.equal(data.host.buildSha, buildSha);
+        assert.equal(data.host.compatibility.features.includes("plugins-v1"), nightly);
+        assert.equal(data.host.compatibility.features.includes("plugin-script-loader-v1"), expectLoader);
       } else {
         await snapshot.body?.cancel();
       }
     }
+    // A shipped loader may still fail the machine's isolation checks. No default
+    // launch may grant system tools, model access or GitHub write connectors.
+    const plugins = await fetch(`${origin}/api/plugins/capabilities`, {
+      headers: { origin, cookie },
+      redirect: "error",
+      signal: AbortSignal.timeout(expectLoader ? 40_000 : 5000),
+    });
+    assert.equal(plugins.status, nightly ? 200 : 404);
+    if (!nightly) return plugins.body?.cancel();
+    const { entries, capabilities } = await plugins.json();
+    assert.ok(entries.includes("builtin"));
+    if (!expectLoader) assert.deepEqual(entries, ["builtin"]);
+    assert.ok(!entries.includes("host"));
+    for (const cap of ["host.full", "model.request", "agent.delegate", "git.pr.draft", "git.push"])
+      assert.ok(!capabilities.includes(cap), cap);
   };
 }
 
@@ -297,7 +293,6 @@ try {
   assert.equal(packageManifest.privatePlugins, undefined);
   const hostBuild = JSON.parse(readFileSync(join(pkg, "host/build-manifest.json"), "utf8"));
   assert.equal(hostBuild.privatePlugins, undefined);
-  const experimental = nightly && platform.name === "@ramulus-ai/host-darwin-arm64";
   assert.equal(packageManifest.experimentalPlugins, experimental ? true : undefined);
   assert.equal(hostBuild.experimentalPlugins, packageManifest.experimentalPlugins);
   assert.equal(existsSync(join(pkg, "builtins/skills/ramulus-plugin/SKILL.md")), nightly);
@@ -312,10 +307,15 @@ try {
   const help = run(bin, [...entry, "--help"]);
   if (experimental) {
     assert.match(help, /--plugin-scripts/);
+    assert.match(help, /--no-plugin-scripts/);
     assert.match(help, /plugin-bun/);
   } else {
-    assert.doesNotMatch(help, /--plugin-scripts|plugin-bun/);
-    for (const args of [["doctor", "--plugin-scripts", "--plugin-connectors=bun"], ["plugin-bun"]]) {
+    assert.doesNotMatch(help, /--(no-)?plugin-scripts|plugin-bun/);
+    for (const args of [
+      ["doctor", "--plugin-scripts", "--plugin-connectors=bun"],
+      ["serve", "--no-plugin-scripts"],
+      ["plugin-bun"],
+    ]) {
       const result = spawnSync(bin, [...entry, ...args], { ...options, timeout: 10000, encoding: "utf8" });
       assert.equal(result.status, 2, "This Host must reject plugin runtime commands");
       assert.match(result.stderr, /ramulus-host/);
@@ -363,7 +363,7 @@ try {
   }
   if (portable) assert.equal(JSON.parse(run(bin, ["status", "--json"])).connection, "connected");
   const checkSession = await pair();
-  await checkSession();
+  await checkSession(experimental);
   const { projectId } = cli("project", "create", "npm");
   const project = join(cwd, "example");
   mkdirSync(project);
@@ -378,8 +378,8 @@ try {
   assert.equal(readFileSync(proof, "utf8").trim(), portable ? `${join(pkg, "bin/node")} ramulus-host` : "ramulus-host");
   assert.equal(cli("terminal", "close", terminal.id).closed, true);
   await stop();
-  await start(...(linux ? ["--virtual-desktop"] : []));
-  await checkSession();
+  await start(...(linux ? ["--virtual-desktop"] : experimental ? ["--no-plugin-scripts"] : []));
+  await checkSession(false);
   if (linux) {
     // A new Workbench terminal must see this Host's display and cookie, even
     // when a terminal holder from the previous headless startup is still alive.

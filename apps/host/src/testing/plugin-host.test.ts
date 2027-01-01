@@ -3,11 +3,32 @@ import { afterEach, expect, it, vi } from "vitest";
 afterEach(() => {
   vi.restoreAllMocks();
   vi.doUnmock("../main.ts");
+  vi.doUnmock("@ramulus/host-service/runtime");
   vi.doUnmock("@ramulus/agents/pi-review");
   vi.doUnmock("../plugins/quickjs-runner.ts");
   vi.doUnmock("../plugins/github-drafts.ts");
   vi.doUnmock("../plugins/magpie-review.ts");
   vi.resetModules();
+});
+
+it.each([
+  { managed: true, args: ["--listen", "127.0.0.1", "--port", "15321"], loader: true },
+  { managed: false, args: ["--listen", "127.0.0.1", "--port", "15321"], loader: false },
+  { managed: true, args: ["--preflight-host-db"], loader: false },
+  { managed: false, args: [], loader: false },
+])("standalone Host loader=$loader for managed=$managed, args=$args", async ({ managed, args, loader }) => {
+  vi.doMock("@ramulus/host-service/runtime", () => ({ managedInstanceId: () => (managed ? "instance" : null) }));
+  vi.doMock("../main.ts", () => ({}));
+  const { takePluginOptions } = await import("../plugins/launch.ts");
+  const argv = process.argv;
+  try {
+    process.argv = [...argv.slice(0, 2), ...args];
+    await import("../standalone-plugins.ts");
+    expect(process.argv.slice(2)).toEqual(args);
+    expect(!!takePluginOptions().loadPrivatePlugins).toBe(loader);
+  } finally {
+    process.argv = argv;
+  }
 });
 
 it.each(["missing runner", "failed qualification", "missing connector", "ready"])(

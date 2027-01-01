@@ -1,5 +1,10 @@
-// Only private and eligible Nightly standalone Hosts use this entry. Plain serve keeps
-// the compiler, guest probes and trusted runtime out of the startup path.
+import { managedInstanceId } from "@ramulus/host-service/runtime";
+
+// Only script-capable standalone builds use this entry. The supervisor bypasses
+// the launcher on start and restart. Keep maintenance and opt-out launches plain.
+if (process.argv.length === 6 && process.argv[2] === "--listen" && process.argv[4] === "--port" && managedInstanceId())
+  process.argv.splice(2, 0, "start");
+
 if (process.argv[2] === "plugin-bun") {
   process.argv.splice(2, 1);
   await import("./install-plugin-bun.ts");
@@ -8,5 +13,3 @@ if (process.argv[2] === "plugin-bun") {
 } else {
   await import("./main.ts");
 }
-
-export {};

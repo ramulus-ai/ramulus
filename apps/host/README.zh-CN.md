@@ -196,6 +196,8 @@ Host 分别记录草稿最近一次成功样例的工作区和最新编辑的工
 
 受信的 `host.full` 工具在同一信任组内共享[独立 Bun 进程](src/plugins/bun-runtime.ts)。授权与安装状态归 Host 管理。[系统信任](src/application/plugins/system-trust.ts)绑定执行工作区和已复核的版本。逐项指定哪些本机 Agent 可以调用哪个工具，发现和执行时核对同一份授权。受管服务只允许操作者管理。启用前请了解[运行时边界](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
 
+伙伴的 Main、Worker 和 Delegate 均不能使用插件接口、命令和独立事件流。伙伴向工作区 Agent 发起任务或追加排队消息时，不授予插件权限。用户亲自发起新回合时，Host 根据[输入来源](src/application/plugins/agent-source.ts)重新确定权限。
+
 [脚本调度器](src/application/plugins/script-scheduler.ts)允许每台 Host 最多同时执行四个脚本操作。同一主体在同一工作区、安装、代次和模式下的所有动作共用一个执行位置。草稿预览与安装分开排队。草稿样例检查和已批准的暂存测试也经过调度器。排队不延长原来的期限，读取状态前复核权限。取消排队会立即移除该请求。运行中的解释器要等进程关闭和 Host 状态事务结束才释放位置。取消编译后，等进程关闭才释放构建额度。
 
 启用时保存所选修订的公开署名。目录只向有权查看且安装实例未锁定的操作者返回署名。本地来源、私有目录和个人同步均不添加公开署名。删除草稿后，安装实例与署名仍然保留。详情核对摘要后，按已安装的执行计划展示所选动作的权限声明。运行时 Host 在目标工作区重新核对权限。
@@ -224,7 +226,7 @@ Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设
 
 macOS 上的 `computer.window` 可在隐私同步后测量用户已在观察的窗口。[协调器](src/computer/coordinator.ts)两次核对身份和焦点，只返回获准读取的一项尺寸。插件无法发起观察。
 
-[独立插件入口](src/standalone-plugins.ts)脱离工作树后沿用相同的诊断和启动检查。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。面向 Apple 芯片的 Nightly 独立 Host 也提供此入口。使用 `serve --plugin-scripts` 为本次启动开启脚本。普通启动或隔离检查未通过时，内置插件仍可用。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
+[独立插件入口](src/standalone-plugins.ts)脱离工作树后沿用相同的诊断和启动检查。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。面向 Apple 芯片的 Nightly 独立 Host 也提供此入口。前台和受管启动均在首次通过隔离检查后默认开启创作。检查失败或使用 `serve --no-plugin-scripts` 启动时，保留内置功能和原草稿。受信 Bun 工具和外部连接器仍需显式配置。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
 
 [本地桌面入口](src/desktop-plugins.ts)复用相同的隔离检查，校验随包 Node 旁的 Bun，不查询 Shell 或运行时缓存。可用[试用配置目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)里的 `plugin-directory.json` 指定只读私有来源。缺少 Bun 时仍可使用隔离动作。沙箱校验失败时，核心 Host 和内置功能仍然可用。
 

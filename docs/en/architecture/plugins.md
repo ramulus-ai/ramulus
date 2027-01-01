@@ -2,7 +2,7 @@
 
 # TypeScript plugins for Ramulus
 
-**Experimental in Nightly.** Open Plugins at the end of the desktop or tablet navigation, or under More on phones. A regular Nightly Host provides the built-in change ranking. Use the [eligible standalone Host](../engineering/plugin-distribution.md#nightly-experiment) to try TypeScript authoring. Stable, Beta and store builds omit this destination. Native Agent plugins remain separate in Library.
+**Experimental in Nightly.** Open Plugins at the end of the desktop or tablet navigation, or under More on phones. The [eligible standalone Host](../engineering/plugin-distribution.md#nightly-experiment) enables TypeScript authoring by default after isolation checks pass. Other Nightly Hosts provide the built-in change ranking. Stable, Beta and store builds omit this destination. Native Agent plugins remain separate in Library.
 
 **Start locally.** Ask an Agent for a tool or write one TypeScript file. Use TSX for a panel. The Host builds a private draft, shows a sample and keeps the last working preview through errors. Installation binds a reviewed revision and action set to the selected Host. The built-in change ranking works even when the Host cannot run third-party code.
 
@@ -24,7 +24,9 @@ A standalone theme or provider needs only `meta` with `uses: []`. The Host gener
 
 ### Agent discovery and reuse
 
-An Agent can discover the actions visible to its current session with `plugin tools --json`, inspect the full input, output, effects and capability declaration with `plugin describe`, and read an optional root `SKILL.md` with `plugin guide`. The guide is untrusted reference data bound to the installed generation and digest. It is never a permission source, system prompt or automatic instruction. The Agent must reuse the returned generation-bound `plugin.invoke` command, while the Host rechecks authorization, digest and workspace at execution time.
+Companion Main, Worker and Delegate share general Skill discovery but have no plugin API access. A workspace grant lets Main request work from a workspace Agent. That request cannot inherit the user's plugin access, even when queued in an existing conversation. The Host checks the source again on a fresh user turn.
+
+A workspace Agent can discover the actions visible to its current session with `plugin tools --json`, inspect the full input, output, effects and capability declaration with `plugin describe`, and read an optional root `SKILL.md` with `plugin guide`. The guide is untrusted reference data bound to the installed generation and digest. It is never a permission source, system prompt or automatic instruction. The Agent must reuse the returned generation-bound `plugin.invoke` command, while the Host rechecks authorization, digest and workspace at execution time.
 
 In `plugin describe --json`, author guidance and examples appear as `data.description` and `data.examples` alongside the action schema. Use `plugin inspect` to read the result while the view is active. After a restart, a completed text action can still report `succeeded` with `stale_frame` and no result text. Match the run ID to its receipt and report that the output expired. Do not replay the command.
 
@@ -111,7 +113,7 @@ For a self-managed source Host, run `pnpm --filter @ramulus/host plugins:doctor`
 
 Run `pnpm accept:env up --name plugin-check --plugin-scripts` to exercise the same entry with optional review adapters and isolated data. It requires Darwin 27.3.0, arm64, standalone Node 24.22.2 and the OS sandbox. This entry runs pinned QuickJS/Wasm in a fresh child with a 64 MiB linear-memory ceiling, a 40 MiB guest heap limit, an interrupt budget and a ten-second watchdog. Its peak RSS check cannot enforce an OS memory ceiling. Signed helper packaging, stronger process limits and cross-platform qualification remain open. The ordinary distribution uses its own Host entry. An opt-in [local standalone directory](../engineering/plugin-distribution.md#local-standalone-host) can run the same checks and scripts without the checkout. Use `pnpm accept:env down --name plugin-check` to stop it.
 
-The opt-in startup checks the Node signature, verifies that the OS alone denies filesystem metadata, child creation and loopback listeners, then runs a fixed SDK sample. No draft or user credential enters these checks. The source Host keeps the built-in ranking available if runtime qualification fails. The acceptance harness rejects that fallback when `--plugin-scripts` was requested. Each compiler child limits V8 old space to 384 MiB and checks peak RSS against 512 MiB before admitting results. Exceeding the measured limit discards the result and retires that worker. Peak checks cannot prevent a transient allocation.
+On first use, the Host checks the Node signature, verifies that the OS alone denies filesystem metadata, child creation and loopback listeners, then runs a fixed SDK sample. No draft or user credential enters these checks. The source Host keeps the built-in ranking available if runtime qualification fails. The acceptance harness rejects that fallback when `--plugin-scripts` was requested. Each compiler child limits V8 old space to 384 MiB and checks peak RSS against 512 MiB before admitting results. Exceeding the measured limit discards the result and retires that worker. Peak checks cannot prevent a transient allocation.
 
 ## Trusted Host tools
 

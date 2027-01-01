@@ -18,7 +18,7 @@ import { PluginsHome } from "./PluginViews.tsx";
 afterEach(cleanup);
 
 function directory(
-  workspaces: { id: string; unavailable?: boolean }[],
+  workspaces: { id: string; unavailable?: boolean; role?: "companion" }[],
   capabilities = ["read"],
   pairedEnabled = true,
   mobile?: "unpaired" | "paused",
@@ -106,7 +106,11 @@ function commandWorkspace({ ui, host }: ShellApi) {
 }
 
 it("offers reply plugins only to a live operator on a Host advertising a script loader", () => {
-  const { api, primary, remote, local } = directory([{ id: "a~same" }, { id: "b~same" }]);
+  const { api, primary, remote, local } = directory([
+    { id: "a~same" },
+    { id: "b~same" },
+    { id: "a~private", role: "companion" },
+  ]);
   const { result, rerender } = renderHook((id: string) => usePluginLaunchers(id), {
     initialProps: "a~same",
     wrapper: ({ children }) => (
@@ -122,6 +126,11 @@ it("offers reply plugins only to a live operator on a Host advertising a script 
   primary.host.compatibility.features.push("plugin-script-loader-v1");
   rerender("a~same");
   expect(result.current.replyTarget?.address).toBe("a~same");
+  for (const id of ["a~private", "a~companionfs_private", "companionfs_private"]) {
+    rerender(id);
+    expect(result.current.replyTarget).toBeNull();
+    expect(result.current.openChangePlugins).toBeUndefined();
+  }
   primary.connection = "offline";
   rerender("a~same");
   expect(result.current.replyTarget).toBeNull();
@@ -151,6 +160,8 @@ it("targets plugin commands at the selected Host only while in Plugins", async (
   expect(commands.current).toBe("a~same");
   expect(api.ui.getState().ws).toBe("b~same");
   view.unmount();
+  act(() => api.ui.getState().set(() => ({ dest: "companion" })));
+  expect(commands.current).toBeNull();
   act(() => api.ui.getState().set(() => ({ dest: "workbench" })));
   expect(commands.current).toBe("b~focused");
 });
