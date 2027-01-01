@@ -18,6 +18,8 @@ import type {
   StreamTurnResult,
 } from "./types.ts";
 
+export type { EngineProviderConfig } from "./types.ts";
+
 const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
 const DEFAULT_MAX_RETRIES = 2;
 const MAX_AUTO_RETRY_AFTER_SEC = 5;
@@ -154,6 +156,7 @@ async function* iterateSseEvents(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+  onBytes?: (bytes: number) => void,
 ): AsyncGenerator<{ event: string; data: string }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -214,6 +217,7 @@ async function* iterateSseEvents(
         streamDone = true;
         break;
       }
+      if (value?.byteLength) onBytes?.(value.byteLength);
       lastActivityAt = Date.now();
       buffer += decoder.decode(value, { stream: true });
       let cursor = 0;
@@ -557,18 +561,22 @@ export function toOpenAiMessages(
   return out;
 }
 
-async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTurnResult> {
+/** Use the shared request builder and HTTP classification with a caller-owned response decoder. */
+export async function requestOpenAiCompletion(req: StreamTurnRequest) {
+  if (req.provider.kind !== "openai-compatible") throw Error("Unsupported completion protocol");
   const base = openAiApiRoot(req.provider);
   const url = `${base}/chat/completions`;
   const preserveReasoningContent =
     !/^https?:\/\/api\.openai\.com(\/|$)/i.test(base) || /deepseek|reasoner/i.test(req.model);
+  const maxTokens = req.provider.maxTokens ?? req.provider.piModel?.maxTokens;
+  const maxTokensField = req.provider.openAiMaxTokensField ?? "max_tokens";
 
   const normalizedEffort = normalizeOpenAiReasoningEffort(req.effort);
   const buildPayload = (includeStreamOptions: boolean, includeReasoningEffort: boolean): Record<string, unknown> => ({
     model: req.model,
     messages: toOpenAiMessages(req.systemPrompt, req.messages, { preserveReasoningContent }),
     stream: true,
-    ...(req.provider.piModel ? { max_tokens: req.provider.piModel.maxTokens } : {}),
+    ...(maxTokens ? { [maxTokensField]: maxTokens } : {}),
     ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
     ...(req.tools.length > 0
       ? {
@@ -602,7 +610,7 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
   let response = await sendRequest(includeStreamOptions, includeReasoningEffort);
   for (
     let attempt = 0;
-    attempt < 2 && response.status === 400 && (includeStreamOptions || includeReasoningEffort);
+    attempt < 2 && !req.singleRequest && response.status === 400 && (includeStreamOptions || includeReasoningEffort);
     attempt++
   ) {
     const errText = await response.text().catch(() => "");
@@ -632,6 +640,11 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
     throw classifyHttpFailure(response.status, errText, req.provider.label, response.headers.get("retry-after"));
   }
 
+  return { response, body: response.body };
+}
+
+async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTurnResult> {
+  const { response, body } = await requestOpenAiCompletion(req);
   let text = "";
   let reasoning = "";
   let inputTokens = 0;
@@ -677,12 +690,13 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
     };
   }
 
-  for await (const ev of iterateSseEvents(response.body, req.signal, req.idleTimeoutMs)) {
+  for await (const ev of iterateSseEvents(body, req.signal, req.idleTimeoutMs, req.onBytes)) {
     if (ev.data === "[DONE]") break;
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(ev.data) as Record<string, unknown>;
     } catch {
+      if (req.requireCompleteText) throw Error("Invalid provider event");
       continue;
     }
     if (parsed.error && typeof parsed.error === "object") {
@@ -887,11 +901,11 @@ export function toAnthropicMessages(
   return out;
 }
 
-async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult> {
+export async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const base = trimSlash(req.provider.baseUrl || "https://api.anthropic.com");
   const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
   const thinking = anthropicThinkingBudget(req.effort);
-  const maxTokens = req.provider.piModel?.maxTokens ?? thinking?.maxTokens ?? 16_384;
+  const maxTokens = req.provider.maxTokens ?? req.provider.piModel?.maxTokens ?? thinking?.maxTokens ?? 16_384;
 
   const toolsPayload =
     req.tools.length > 0
@@ -951,17 +965,25 @@ async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
   let stopReason: StreamTurnResult["stopReason"] = "end_turn";
+  let ended = false;
+  let stopped = false;
   const blocks = new Map<number, { type: string; id: string; name: string; inputJson: string }>();
   const toolCalls: EngineToolCall[] = [];
 
-  for await (const ev of iterateSseEvents(response.body, req.signal, req.idleTimeoutMs)) {
+  for await (const ev of iterateSseEvents(response.body, req.signal, req.idleTimeoutMs, req.onBytes)) {
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(ev.data) as Record<string, unknown>;
     } catch {
+      if (req.requireCompleteText) throw Error("Invalid provider event");
       continue;
     }
+    if (req.requireCompleteText && (stopped || (ended && parsed.type !== "message_stop" && parsed.type !== "ping")))
+      throw Error("Unexpected provider event after completion");
     switch (parsed.type) {
+      case "message_stop":
+        stopped = true;
+        break;
       case "error": {
         const errObj = (parsed.error ?? {}) as Record<string, unknown>;
         const errType = String(errObj.type ?? "");
@@ -1034,6 +1056,7 @@ async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult
       }
       case "message_delta": {
         const delta = (parsed.delta ?? {}) as Record<string, unknown>;
+        ended = delta.stop_reason === "end_turn" || delta.stop_reason === "stop_sequence";
         if (delta.stop_reason === "tool_use") stopReason = "tool_use";
         else if (delta.stop_reason === "max_tokens") stopReason = "max_tokens";
         const usage = (parsed.usage ?? {}) as Record<string, unknown>;
@@ -1045,6 +1068,7 @@ async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult
     }
   }
 
+  if (req.requireCompleteText && (!ended || !stopped)) throw Error("Incomplete provider response");
   const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
   return {
     text,
@@ -1232,7 +1256,7 @@ export function toGeminiContents(messages: EngineMessage[]): Record<string, unkn
   return contents;
 }
 
-async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
+export async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const base = trimSlash(req.provider.baseUrl || "https://generativelanguage.googleapis.com");
   const url = `${base}/v1beta/models/${encodeURIComponent(req.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(req.provider.apiKey)}`;
   const thinkingBudget = geminiThinkingBudget(req.effort);
@@ -1240,11 +1264,15 @@ async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const payload: Record<string, unknown> = {
     ...(req.systemPrompt.trim() ? { systemInstruction: { parts: [{ text: req.systemPrompt }] } } : {}),
     contents: toGeminiContents(req.messages),
-    ...(thinkingBudget !== null || req.provider.piModel
+    ...(thinkingBudget !== null || req.provider.piModel || req.provider.maxTokens
       ? {
           generationConfig: {
             ...(thinkingBudget !== null ? { thinkingConfig: { thinkingBudget } } : {}),
-            ...(req.provider.piModel ? { maxOutputTokens: req.provider.piModel.maxTokens } : {}),
+            ...(req.provider.maxTokens
+              ? { maxOutputTokens: req.provider.maxTokens }
+              : req.provider.piModel
+                ? { maxOutputTokens: req.provider.piModel.maxTokens }
+                : {}),
           },
         }
       : {}),
@@ -1284,12 +1312,14 @@ async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
   let stopReason: StreamTurnResult["stopReason"] = "end_turn";
   const toolCalls: EngineToolCall[] = [];
   let callCounter = 0;
+  let ended = false;
 
-  for await (const ev of iterateSseEvents(response.body, req.signal, req.idleTimeoutMs)) {
+  for await (const ev of iterateSseEvents(response.body, req.signal, req.idleTimeoutMs, req.onBytes)) {
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(ev.data) as Record<string, unknown>;
     } catch {
+      if (req.requireCompleteText) throw Error("Invalid provider event");
       continue;
     }
     if (parsed.error && typeof parsed.error === "object") {
@@ -1313,6 +1343,15 @@ async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
     }
     const candidates = Array.isArray(parsed.candidates) ? (parsed.candidates as Array<Record<string, unknown>>) : [];
     const firstCand = candidates[0];
+    if (req.requireCompleteText) {
+      if (
+        candidates.length > 1 ||
+        (ended && firstCand) ||
+        (firstCand?.finishReason && firstCand.finishReason !== "STOP")
+      )
+        throw Error("Unexpected provider completion");
+      if (firstCand?.finishReason === "STOP") ended = true;
+    }
     if (firstCand?.finishReason === "MAX_TOKENS") {
       stopReason = "max_tokens";
     } else if (
@@ -1361,6 +1400,7 @@ async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
     }
   }
 
+  if (req.requireCompleteText && !ended) throw Error("Incomplete provider response");
   return {
     text,
     reasoning,

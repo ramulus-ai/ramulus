@@ -304,7 +304,7 @@ export function snapshotTransfer(
   for (const key of keys) {
     const resource = key.startsWith("term:")
       ? state.terms[arg(key)]?.workspaceId
-      : /^(new|file|diff|wtdiff):/.test(key)
+      : /^(new|file|diff|wtdiff|plugin):/.test(key)
         ? arg(key).split(/[:|]/)[0]
         : arg(key);
     if (key.startsWith("term:") && !state.terms[arg(key)]?.terminalId) throw Error("Terminal not attached");

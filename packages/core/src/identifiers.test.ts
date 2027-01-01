@@ -298,6 +298,11 @@ describe("@ramulus/core unified identifiers, sessions, URIs, and envelopes", () 
     expect(isExternalBootstrapEnvelope("<environment_context><cwd>/repo</cwd></environment_context>")).toBe(true);
     expect(isExternalBootstrapEnvelope("<ramulus-library-context>env only</ramulus-library-context>")).toBe(true);
     expect(
+      isExternalBootstrapEnvelope(
+        "<ramulus-plugin-action-hints>Verified plugin action references</ramulus-plugin-action-hints>",
+      ),
+    ).toBe(true);
+    expect(
       isExternalBootstrapEnvelope("<ramulus-library-context>env</ramulus-library-context>\n\nReal user prompt"),
     ).toBe(false);
     expect(isExternalBootstrapEnvelope("Normal user message")).toBe(false);

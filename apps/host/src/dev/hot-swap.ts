@@ -80,10 +80,18 @@ export function createAppHotSwapper(options: {
       if (typeof mod.createApp !== "function") {
         throw new Error("Hot-swapped server.ts did not export createApp()");
       }
-      const nextApp = mod.createApp(options.host);
-      const nextRelayApp = options.includeRelay ? mod.createApp(options.host, { relay: true }) : null;
-      const nextAgentApp = options.includeAgentSocket ? mod.createApp(options.host, { agentSocket: true }) : null;
+      // Do not let a partially constructed application change the live Host.
+      const bindings = new Set<() => void>();
+      const stageBindings = (bind: () => void) => {
+        bindings.add(bind);
+      };
+      const nextApp = mod.createApp(options.host, { stageBindings });
+      const nextRelayApp = options.includeRelay ? mod.createApp(options.host, { relay: true, stageBindings }) : null;
+      const nextAgentApp = options.includeAgentSocket
+        ? mod.createApp(options.host, { agentSocket: true, stageBindings })
+        : null;
       options.onSwap({ app: nextApp, relayApp: nextRelayApp, agentApp: nextAgentApp, generation: nextGen });
+      for (const bind of bindings) bind();
       return { ok: true, generation: nextGen, durationMs: Math.round(performance.now() - start) };
     } catch (error) {
       const message = error instanceof Error ? (error.stack ?? error.message) : String(error);

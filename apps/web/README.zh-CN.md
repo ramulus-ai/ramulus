@@ -26,6 +26,8 @@ Nightly Host 随包提供的同源 Web 和 `nightly.ramulus.app` 单独构建的
 - **同源 Host 模式**：由 Host 直接托管（`/` 或 `/pair#<code>`）时，通过同源 HTTP/SSE 连接该 Host。
 - **零安装远程 Relay 模式**：由 `@ramulus/relay` 托管（`<meta name="ramulus-web-mode" content="remote">`）、使用 `VITE_RAMULUS_WEB_MODE=remote` 构建或经通用邀请链接（`/invite#<payload>`）打开时，在浏览器内挂载 `createHostDirectoryStore` + `defaultRouteFetch`（`@ramulus/relay-transport`），无需安装 Tailscale 或原生手机 App 即可经由局域网、Tailscale 或 Relay 端到端加密通信。尚未配对时，网页版和已安装的 PWA 会在首屏展示伙伴和可选的 GitHub、Google、邮箱登录方式。不登录也能配对电脑或体验示例项目。页面还提供桌面端下载，在电脑上显示 npm 启动命令，在支持安装的浏览器中显示 PWA 安装入口。演示按需加载样例数据，仅保存在内存。
 
+自定义插件页面（`web-program`）要求 Web/H5 处于安全上下文并直连同源 Host。选择“探索数据”后，客户端才会加载编译后的页面，并启动独立的 [QuickJS/Wasm Worker](src/plugin-page.worker.ts)。页面只能读取样例列名、行数据和当前语言，无法访问主页面 DOM 或网络。远程 Relay 模式保留内置表格。
+
 更改云账号或配对设备前，请升级所有已打开的标签页。浏览器自行续期，并串行写入共享设备登记表。迟到的目录树保存只能更新同一主机当前授权对应的缓存。刷新或回退时请保留站点数据。若响应丢失，请在原浏览器配置中选择「一键连接」核对已保存的设备。仅在能确认请求尚未发出或签发前已被拒绝时，才可选择「结束配对」，随后可再次选择「一键连接」。授权过期或撤销时请申请新邀请。
 
 在 ramulus.app 中打开“设置 → 我的 Host”，选择已配对的电脑，进入“维护 Host”。目标 Host 检查自己的发布渠道。刷新网页应用和切换 Host 版本相互独立。旧版本需要先在目标电脑升级一次。[开启权限和恢复操作](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)

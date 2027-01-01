@@ -42,6 +42,7 @@ import { computerDestination } from "./destinations/computer/index.tsx";
 import { historyDestination } from "./destinations/history.tsx";
 import { libraryDestination } from "./destinations/library.tsx";
 import { plansDestination } from "./destinations/plans.tsx";
+import { pluginsDestination } from "./destinations/plugins.tsx";
 import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
 import { I18nProvider, useResolvedLocale, useT } from "./i18n.tsx";
@@ -75,6 +76,7 @@ import {
   type WorkbenchPlatform,
 } from "./platform.ts";
 import { registerActivePlatform } from "./platform-io.ts";
+import { pluginPreview, storeBuild } from "./plugins/channel.ts";
 import { SettingsPending } from "./settings/SettingsPending.tsx";
 import { createShellApi, DRAFT_PREFIX, draftKey, observeArchivedAgentTabs, type ShellApi } from "./shell/api.ts";
 import { resolveDisplayScale, ShellContext, setActiveCssZoom, syncViewportNow, useFormTier } from "./shell/context.ts";
@@ -123,6 +125,7 @@ import {
   registerSystemChromeBridge,
   resolveEffectivePalette,
   syncSystemChromeColor,
+  withPluginThemes,
 } from "./theme-transition.ts";
 import { BackdropPhoto } from "./ui/BackdropPhoto.tsx";
 import { ErrorBoundary } from "./ui/errors.tsx";
@@ -179,6 +182,7 @@ export const preloadSettings = (): Promise<void> => Settings.preload();
 
 const destinations = {
   workbench: workbenchDest(),
+  plugins: pluginsDestination,
   computer: computerDestination,
   companion: companionDestination,
   history: historyDestination,
@@ -208,9 +212,22 @@ function headerHeightForDensity(density: "compact" | "standard" | "comfortable")
   return density === "compact" ? 40 : density === "comfortable" ? 48 : 44;
 }
 
+const PluginThemeSync = storeBuild
+  ? null
+  : deferredSurface(() => import("./plugins/PluginThemes.tsx").then((m) => ({ default: m.PluginThemeSync })), null);
+
+function ThemeCatalog() {
+  const needed = useUi((s) =>
+    Boolean(s.settings === "appearance" || s.dest === "plugins" || s.prefs.pluginThemeId || s.prefs.darkPluginThemeId),
+  );
+  return needed && PluginThemeSync ? <PluginThemeSync /> : null;
+}
+
 /** Applies palette, dual dark palette, accent tint, 4-role typography, density, display scale, reading width, and system chrome to :root. */
 function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform; persistBootCache: boolean }) {
-  const prefs = useUi((s) => s.prefs);
+  const personal = useUi((s) => s.prefs);
+  const pluginThemes = useUi((s) => s.pluginThemes);
+  const prefs = useMemo(() => withPluginThemes(personal, pluginThemes), [personal, pluginThemes]);
   const theme = prefs.theme;
   const darkTheme = prefs.darkTheme;
   const customThemes = prefs.customThemes;
@@ -460,11 +477,35 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
 
   useLayoutEffect(() => {
     const root = document.documentElement;
-    const customChrome = applyCustomThemeToDocument(root, prefsRef.current, resolvedAppearance);
+    const customChrome = applyCustomThemeToDocument(
+      root,
+      { customThemes, customThemeId, darkCustomThemeId, darkTheme },
+      resolvedAppearance,
+    );
     const effective = resolveEffectivePalette(theme, darkTheme, resolvedAppearance);
     syncSystemChromeColor(root, effective, resolvedAppearance, customChrome);
-    if (persistBootCache) syncCustomThemeBootCache(lightCustomPreset, darkCustomPreset);
-  }, [resolvedAppearance, lightCustomPreset, darkCustomPreset, theme, darkTheme, persistBootCache]);
+  }, [resolvedAppearance, customThemes, customThemeId, darkCustomThemeId, theme, darkTheme]);
+
+  // Never cache plugin colors across authorization or Host changes.
+  useLayoutEffect(() => {
+    if (!persistBootCache) return;
+    syncCustomThemeBootCache(
+      resolveActiveCustomThemePreset(
+        personal.customThemes,
+        personal.customThemeId,
+        personal.darkCustomThemeId,
+        dualPalette,
+        "light",
+      ),
+      resolveActiveCustomThemePreset(
+        personal.customThemes,
+        personal.customThemeId,
+        personal.darkCustomThemeId,
+        dualPalette,
+        "dark",
+      ),
+    );
+  }, [personal.customThemes, personal.customThemeId, personal.darkCustomThemeId, dualPalette, persistBootCache]);
 
   // Lazy-load only the bundled variable fonts actively selected in typography preferences.
   const bundledFontKey = requiredBundledFonts(typography).join(",");
@@ -730,9 +771,14 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   const notifPrefs = useUi((s) => s.prefs.notifications);
   const trayTheme = useUi((s) => s.prefs.theme);
   const trayDarkTheme = useUi((s) => s.prefs.darkTheme);
-  const trayCustomThemes = useUi((s) => s.prefs.customThemes);
-  const trayCustomThemeId = useUi((s) => s.prefs.customThemeId);
-  const trayDarkCustomThemeId = useUi((s) => s.prefs.darkCustomThemeId);
+  const trayPersonalThemes = useUi((s) => s.prefs.customThemes);
+  const trayPluginThemes = useUi((s) => s.pluginThemes);
+  const trayCustomThemes = useMemo(
+    () => [...trayPersonalThemes, ...trayPluginThemes],
+    [trayPersonalThemes, trayPluginThemes],
+  );
+  const trayCustomThemeId = useUi((s) => withPluginThemes(s.prefs, s.pluginThemes).customThemeId);
+  const trayDarkCustomThemeId = useUi((s) => withPluginThemes(s.prefs, s.pluginThemes).darkCustomThemeId);
   const trayGlass = useUi((s) => s.prefs.glass);
   const trayDarkGlass = useUi((s) => s.prefs.darkGlass);
   const trayVoiceShortcut = useShortcutChord("voice-dictate");
@@ -1918,6 +1964,7 @@ function Root({
       <ThemeSync platform={platform} persistBootCache={persistBootCache} />
       {pairingScreen ?? (
         <DeviceEnvironmentContext.Provider value={deviceEnv}>
+          {pluginPreview && !storeBuild ? <ThemeCatalog /> : null}
           <WorkbenchEffects
             platform={platform}
             api={api}

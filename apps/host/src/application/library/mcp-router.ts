@@ -731,6 +731,7 @@ export class McpRouterService {
     code: string,
     args: Record<string, unknown>,
     skillCodes: Record<string, string> = {},
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     return new Promise<McpToolCallResult>((resolve) => {
       const workerScript = resolveMcpCodeWorkerScript();
@@ -751,10 +752,12 @@ export class McpRouterService {
 
       let settled = false;
       let stderr = "";
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: McpToolCallResult) => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
+        if (killTimer) clearTimeout(killTimer);
+        signal?.removeEventListener("abort", onAbort);
         if (!child.killed) {
           child.kill("SIGTERM");
           setTimeout(() => {
@@ -764,7 +767,19 @@ export class McpRouterService {
         resolve(result);
       };
 
-      const killTimer = setTimeout(() => {
+      const onAbort = () =>
+        finish({
+          content: [{ type: "text", text: "MCP request aborted" }],
+          isError: true,
+          text: "MCP request aborted",
+        });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      killTimer = setTimeout(() => {
         finish({
           content: [{ type: "text", text: `run_code timed out after ${Math.round(CALL_TIMEOUT_MS / 1000)}s` }],
           isError: true,
@@ -1093,7 +1108,7 @@ export class McpRouterService {
             ? (callArgs.args as Record<string, unknown>)
             : {};
         const skillCodes = this.#collectSkillCodes(scope);
-        const result = await this.runSandboxedCode(tools, code, scriptArgs, skillCodes);
+        const result = await this.runSandboxedCode(tools, code, scriptArgs, skillCodes, req.signal);
         if (!result.isError && callArgs.save_as) {
           const sa =
             typeof callArgs.save_as === "string"

@@ -86,7 +86,17 @@
 
 每次冷启动都会编译一个[小型兼容库](firefox-proot/compat.c)，仅供本次 Firefox 进程树使用。它按固定清单只读映射公开的系统字体，仅在遇到特定的 FreeType 错误时从内存重试，并向 libc 传递全部 32 位共享内存标志。专用配置目录 `~/.ramulus-firefox-proot/PORT` 保存站点数据和 `startup.log`。该配置关闭进程预启动、磁盘缓存和数据提交，减少动画并采用每秒 24 帧的软件渲染。首次启动时设置 `LANGUAGE=zh_CN` 可优先使用简体中文。关闭此浏览器并用常规入口打开即可停用兼容库。默认浏览器配置、Host 和已打包的客户端保持不变。
 
+每个隔离 Host 使用独立的 `native-home` 进行资源库扫描、备份和原生技能投递。验证同步时，在该目录内准备模拟执行器目录。验收工具及生成的 CLI 入口会清除外层发行标识，Nightly 会话可以在不改变资料目录归属的情况下验证源码 Host。
+
 `accept-env.ts`（`pnpm accept:env up|status|cli|restart-host|fault|smoke|down`）一键拉起、巡检并清理隔离的测试端口验收环境（默认 `dev-h5` 热更新开发态 H5 + 隔离测试端口 Host，按需支持 `prod-h5`、`host-only`，以及仅在触及 T3/T5 边界时才启用的 `desktop` 与 `multi-host` 多 Host / `--peers` / 本地隔离 `--relay`），内置仓库外 `RAMULUS_HOME`、外层 Ramulus 会话令牌剥离、`inner-ramulus` CLI 封装、临时 Git 工作区预置、开发态 H5 代理实时弱网/断流故障注入（`fault`）、一键端到端巡检（`smoke`，支持 `--browser-smoke`、`--tablet-cdp`、`--prod-h5`、`--multi-host` 且失败自动保留日志）、定向重启 Host/Peer/Relay 校验以及空闲 TTL 自动回收看门狗。
+
+用 `--plugin-scripts local --plugin-directory <配置文件绝对路径>` 验证[只读目录](../docs/zh-CN/engineering/plugin-distribution.md)。启动时校验配置，重启沿用原参数，复用时核对路径。请使用独立目录和合成插件样本。
+
+用 `--plugin-scripts local --plugin-operations <absolute-config-file>` 验证[本机登记的检查](../docs/zh-CN/architecture/plugins.md#本机登记的检查)。私有登记文件放在验收工作区之外，每项操作绑定该工作区规范根目录，只使用合成目标。验收工具在 Host 加载登记表前创建工作区目录。
+
+执行 `pnpm accept:env up --name plugin-check --plugin-scripts` 可用私人源码 Host 请求全部可选连接器，详见[运行时验收](../docs/zh-CN/architecture/plugins.md#创作与恢复)。指定 `--plugin-scripts local` 可在同一源码入口中排除 GitHub、Magpie 和 Pi。验收环境在重启时保留该配置，复用时检查是否一致，可以与 `--hot-reload` 组合使用。省略该选项可验证仅提供内置动作的普通 Host。不支持脚本验收的平台会在创建环境前退出。
+
+脚本模式下，验收工具在首次启动、重启及复用时还会通过隔离 CLI 查询 `plugin capabilities`，逐一检查主 Host 与对等 Host。仅提供内置动作的 Host 即使健康也不能通过脚本检查。可查看对应 Host 的日志并用 `pnpm accept:env down --name plugin-check` 关闭环境。
 
 `accept-tablet.ts`（`pnpm accept:tablet --env <name> | --url <webUrl> --out <dir> [--driver auto|ramulus|cdp] [--skip-screenshots] [--json]`）通过外层 `ramulus browser`（Ramulus 会话内）或独立无头 Chrome CDP（`--driver cdp`，支持 CI 与独立终端）对隔离 `accept:env` Web/H5 实例执行标准横屏与竖屏平板矩阵巡检（`860 × 640`、`1024 × 640`、`1180 × 820`、`820 × 1180`），覆盖粗指针触控、浅色/深色、玉绿色板与 `zh-CN`/`en` 双语，自动硬断言左下角菜单零纵向溢出、不撞顶栏、英文底栏零截断、语言/显示原地钻取、切换左侧导航栏无感重锚、再点关闭、`medium-sheet` 顶栏 `inert` 与零控制台报错，并输出 PNG 截图供人工看图复核。
 

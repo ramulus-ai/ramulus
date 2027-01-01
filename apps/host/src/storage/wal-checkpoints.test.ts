@@ -102,6 +102,44 @@ it("survives a short exclusive lock while opening the checkpoint connection", as
   }
 });
 
+it.each(["brief", "persistent"] as const)("handles a %s lock while opening the WAL worker", async (lock) => {
+  const dir = mkdtempSync(join(tmpdir(), "ramulus-wal-start-"));
+  const file = join(dir, "host.db");
+  const owner = new Database(file);
+  const writer = new Database(file, { timeout: 0 });
+  const failures = vi.fn();
+  let worker: ReturnType<typeof startWalCheckpoints> = null;
+  try {
+    // Hold the exclusive lock that can coincide with a worker's first journal_mode read on shutdown.
+    owner.pragma("journal_mode = WAL");
+    owner.pragma("locking_mode = EXCLUSIVE");
+    owner.exec("CREATE TABLE entries(id INTEGER); INSERT INTO entries VALUES (1)");
+    expect(() => writer.pragma("journal_mode")).toThrow(/locked/);
+    writer.pragma("wal_autocheckpoint = 321");
+    worker = startWalCheckpoints(writer, file, failures);
+    if (lock === "brief") {
+      await sleep(100);
+      owner.close();
+      await expect.poll(() => worker?.active || failures.mock.calls.length > 0, { timeout: 5_000 }).toBe(true);
+      expect(failures).not.toHaveBeenCalled();
+      expect(writer.pragma("wal_autocheckpoint", { simple: true })).toBe(0);
+    } else {
+      await expect.poll(() => failures.mock.calls.length, { timeout: 5_000 }).toBe(1);
+      expect(worker?.active).toBe(false);
+      expect(writer.pragma("wal_autocheckpoint", { simple: true })).toBe(321);
+      owner.close();
+    }
+    await worker?.close();
+    expect(writer.pragma("wal_autocheckpoint", { simple: true })).toBe(321);
+    expect(writer.prepare("SELECT id FROM entries").get()).toEqual({ id: 1 });
+  } finally {
+    if (owner.open) owner.close();
+    await worker?.close();
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("retains the writer checkpoint policy if the worker cannot open its database", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ramulus-wal-worker-fail-"));
   const db = openDb(join(dir, "host.db"));

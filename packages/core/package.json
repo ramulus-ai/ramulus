@@ -9,6 +9,7 @@
     "./diff-compact": "./src/diff-compact.ts",
     "./viewer-timing": "./src/viewer-timing.ts",
     "./release-policy": "./src/release-policy.ts",
+    "./plugin-author": "./src/plugins/author-sdk.ts",
     "./official-urls": "./src/official-urls.ts"
   },
   "scripts": {

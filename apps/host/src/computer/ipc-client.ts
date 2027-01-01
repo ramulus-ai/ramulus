@@ -78,6 +78,7 @@ export interface DaemonHelloInfo {
     globalKillSwitch?: boolean;
     aiVisionTap?: boolean;
     scopedVisionFrames?: boolean;
+    focusedWindow?: boolean;
     axPruneV2?: boolean;
     media?: DaemonMediaCapabilities;
   };
@@ -885,6 +886,23 @@ export class PersistentIpcClient extends EventEmitter<PersistentIpcEvents> {
     const res = await this.call<ComputerTarget[] | { targets?: ComputerTarget[] }>("targets.list", params, signal);
     const rawTargets = Array.isArray(res) ? res : Array.isArray(res?.targets) ? res.targets : [];
     return { targets: currentTargets(rawTargets) };
+  }
+
+  /** Never connect or start a daemon for a borrowed observation. */
+  focusedWindow(
+    pid: number,
+    windowId: number,
+    signal: AbortSignal,
+  ): Promise<{
+    pid: number;
+    windowId: number;
+    appName: string;
+    geometryEpoch: number;
+    width: number;
+    height: number;
+  } | null> {
+    if (!this.isConnected() || !this.cachedHello?.capabilities.focusedWindow) return Promise.resolve(null);
+    return this.rawCall("targets.focusedWindow", { pid, windowId }, signal, 750);
   }
 
   listDisplayWindows(

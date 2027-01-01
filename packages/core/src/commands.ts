@@ -52,6 +52,8 @@ import {
   PermissionMode,
 } from "./model.ts";
 import { AssignmentRetryPolicy, ContextBundle, ReportArtifact, ReportFinding } from "./orchestration.ts";
+import { restrictedPluginBuild } from "./plugins/channel.ts";
+import { PluginCommands, PluginEditReference } from "./plugins/protocol.ts";
 import { ScheduleSpec } from "./scheduling.ts";
 import { SettingsQuery } from "./settings.ts";
 import { PackageSlug } from "./skills.ts";
@@ -101,6 +103,7 @@ const cmd = <T extends string, S extends z.ZodRawShape>(type: T, shape: S) =>
 export const Command = z
   .discriminatedUnion("type", [
     cmd("settings.apply", { query: SettingsQuery }),
+    ...PluginCommands,
     cmd("library.add", {
       resource: LibraryResource,
       note: z.string().trim().max(200).optional(),
@@ -340,6 +343,7 @@ export const Command = z
       pushFirst: z.boolean().default(true).optional(),
     }),
     cmd("agent.create", {
+      pluginDraft: (restrictedPluginBuild ? z.never() : PluginEditReference).optional(),
       expectedDefault: AccountBindingPreview.optional(),
       /** Only on a Host advertising accountLifecycle.carriedCreate. The review receipt
        * fixes the next commandId, authority, exact draft, source cutoff and destination.

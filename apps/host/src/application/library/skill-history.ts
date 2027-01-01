@@ -6,6 +6,7 @@ import { CommandError } from "../command-error.ts";
 import type { CommandStore, SkillRevision } from "../ports.ts";
 import { LibraryFileStage } from "./file-stage.ts";
 import { fingerprints } from "./native-sync/skill-variants.ts";
+import { PluginFiles, pluginTree } from "./plugin-files.ts";
 import { assertSafeSkillRelPath, copySkillDirFiltered, SkillStoreService } from "./skill-store.ts";
 
 function tree(path: string) {
@@ -34,10 +35,15 @@ function checkedArchive(store: SkillStoreService, ref?: SkillRevision | null) {
  * content store is never used as a writable symlink destination. */
 export function skillHistory(store: SkillStoreService) {
   return {
-    capture(entry: LibraryEntry): SkillRevision | null {
+    capture(entry: LibraryEntry, pluginDigest?: string | null): SkillRevision | null {
       const skill = entry.resource;
       if (skill.kind !== "skill") return null;
-      const source = store.skillDirPath(skill.name);
+      // Bundle delivery updates the editable directory only after this transaction commits.
+      // Snapshot the immutable object registered for this revision, including its assets.
+      const source = pluginDigest
+        ? new PluginFiles(store).skillObject(pluginDigest, skill.name)
+        : store.skillDirPath(skill.name);
+      if (pluginDigest && pluginTree(source) !== pluginDigest) throw new Error("Plugin Skill revision digest mismatch");
       if (!existsSync(join(source, "SKILL.md"))) return null;
       if (!skill.linkedDir && lstatSync(source).isSymbolicLink()) return null;
       if (skill.assetFiles?.some((file) => !existsSync(join(source, assertSafeSkillRelPath(file))))) return null;

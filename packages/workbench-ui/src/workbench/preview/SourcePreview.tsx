@@ -50,8 +50,10 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useOptionalHostStore } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import { storeBuild } from "../../plugins/channel.ts";
 import { ShellContext, useCssZoom } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { useKeyboardValue } from "../../shell/keyboard.ts";
@@ -75,6 +77,7 @@ import {
   SelectionHandoffBar,
   selectionCopyItems,
 } from "./SelectionHandoffBar.tsx";
+import { SelectionTools, type ToolMenu } from "./SelectionTools.tsx";
 import {
   getLoadedLanguageForPath,
   matchLanguageForPath,
@@ -326,6 +329,10 @@ export default function SourcePreview({
   const sourceRootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const hostStore = useOptionalHostStore();
+  const selectionVersion = useRef(0);
+  const tools = useRef<ToolMenu | null>(null);
+  const textItems = useCallback(() => tools.current?.() ?? [], []);
   const pointerDraggingRef = useRef(false);
   const lineNumbersCompartment = useRef(new Compartment());
   const wrapCompartment = useRef(new Compartment());
@@ -701,6 +708,7 @@ export default function SourcePreview({
             }
           }
           if (update.docChanged || update.selectionSet) {
+            selectionVersion.current++;
             scheduleMetricsSync(update.view);
           }
         }),
@@ -1081,7 +1089,14 @@ export default function SourcePreview({
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!useSmartHandoff || !shell || !selectionPayload) return;
       const resolved = resolveHandoffTargets(shell, selectionPayload.sourceWorkspaceId, paneId);
-      if (!resolved.defaultTarget) return;
+      const actions = textItems();
+      if (!resolved.defaultTarget) {
+        if (actions.length) {
+          e.preventDefault();
+          shell.overlays.menu(e.currentTarget, actions, { point: { x: e.clientX, y: e.clientY } });
+        }
+        return;
+      }
       e.preventDefault();
       const copyRef = formatSelectionCopyRef(selectionPayload);
       const targetItems = buildSelectionTargetMenuItems({
@@ -1113,6 +1128,7 @@ export default function SourcePreview({
           },
         },
         ...selectionCopyItems(shell, selectionPayload),
+        ...actions,
         { sep: true },
         {
           label: t("sel.addTo", { target: shortTargetLabel(defTarget, t) }),
@@ -1134,7 +1150,7 @@ export default function SourcePreview({
       ];
       shell.overlays.menu(e.currentTarget, items, { point: { x: e.clientX, y: e.clientY } });
     },
-    [isVirtualKb, paneId, selectionPayload, shell, t, useSmartHandoff],
+    [isVirtualKb, paneId, selectionPayload, shell, t, useSmartHandoff, textItems],
   );
 
   return (
@@ -1245,8 +1261,18 @@ export default function SourcePreview({
         }
       />
 
+      {!storeBuild && hostStore && shell && selectionPayload ? (
+        <SelectionTools
+          workspace={selectionPayload.sourceWorkspaceId}
+          view={viewRef}
+          version={selectionVersion}
+          menu={tools}
+          overlays={shell.overlays}
+        />
+      ) : null}
       {useSmartHandoff ? (
         <SelectionHandoffBar
+          textItems={textItems}
           selection={selectionPayload}
           anchorRect={selectionRect}
           containerRef={sourceRootRef}

@@ -225,6 +225,9 @@ describe("no hardcoded Han characters in production UI, agent, engine & client s
     expect(lines.map((line) => HAN_RE.test(line))).toEqual([false, true, true]);
     expect(lines.map((line) => CJK_PUNCT_RE.test(line))).toEqual([false, true, true]);
     expect(stripCommentsPreservingLines(sample, "other.ts")).toContain(pattern);
+    const adjacent = stripCommentsPreservingLines(`const stop = ${pattern}; ${prose}`, LIVE_SPEECH);
+    expect(adjacent).not.toContain(pattern);
+    expect(adjacent).toContain(prose);
     expect(stripCommentsPreservingLines('phrase.startsWith("点击") && warn("请重试")', LIVE_SPEECH)).toMatch(
       /^ +&& warn\("请重试"\)$/,
     );

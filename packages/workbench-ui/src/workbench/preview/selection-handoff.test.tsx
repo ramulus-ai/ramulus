@@ -859,6 +859,9 @@ describe("SelectionHandoffBar, SnippetPopover, Diff & JSON preview UI integratio
     const onAddToChat = vi.fn();
     const onAskInFork = vi.fn(async (_q: ThreadSelectionQuote, _question: string) => {});
 
+    const openText = vi.fn();
+    const textForReply = vi.fn(() => openText);
+
     function ThreadHarness() {
       const containerRef = { current: null as HTMLDivElement | null };
       const scrollRef = { current: null as HTMLDivElement | null };
@@ -888,14 +891,17 @@ describe("SelectionHandoffBar, SnippetPopover, Diff & JSON preview UI integratio
               scrollRef.current = el;
             }}
           >
-            <div data-msg-turn-id="turn-7" data-msg-role="agent" data-msg-entry-id="entry-7">
-              <p data-testid="msg-p">Keep dependencies strictly one-way across layers.</p>
+            <div data-msg-turn-id="turn-7" data-msg-role="assistant" data-msg-entry-id="entry-7">
+              <p className="prose-a" data-testid="msg-p">
+                Keep dependencies strictly one-way across layers.
+              </p>
             </div>
           </div>
           <ThreadSelectionBar
             containerRef={containerRef}
             scrollRef={scrollRef}
             surface="conversation"
+            textForReply={textForReply}
             onAddToChat={onAddToChat}
             onAskInFork={onAskInFork}
             resolveTurnIndex={(id) => (id === "turn-7" ? 7 : null)}
@@ -940,6 +946,15 @@ describe("SelectionHandoffBar, SnippetPopover, Diff & JSON preview UI integratio
           </HostProvider>
         </I18nProvider>,
       );
+
+      selectMsgText();
+      fireEvent.click(await screen.findByRole("button", { name: "Text plugins" }));
+      expect(textForReply).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "entry-7", turnId: "turn-7" }),
+        "Keep dependencies strictly one-way",
+      );
+      expect(openText).toHaveBeenCalledOnce();
+      expect(onAddToChat).not.toHaveBeenCalled();
 
       // 1. Single Add to chat entry point (no duplicate Annotate pill); empty submit attaches bare quote
       selectMsgText();

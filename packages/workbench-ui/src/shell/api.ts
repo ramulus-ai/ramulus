@@ -12,6 +12,7 @@ import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
 import { isVirtualFileRoot } from "../model/file-reference.ts";
 import type { WorkbenchPlatform } from "../platform.ts";
+import { pluginPreview } from "../plugins/channel.ts";
 import type { SettingPageId } from "../settings/registry.ts";
 import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
 import { revokeDraftMaterialUrls } from "../state/draft-store.ts";
@@ -311,6 +312,8 @@ function pruneOrphanedTabState(
   // A reopened device tab must ask for a selection again.
   const deviceTabs = pruneRecord(st.deviceTabs, (k) => liveKeys.has(k));
   if (deviceTabs) patch.deviceTabs = deviceTabs;
+  const pluginTabs = pruneRecord(st.pluginTabs, (k) => liveKeys.has(k));
+  if (pluginTabs) patch.pluginTabs = pluginTabs;
   for (const entry of nextClosed) liveKeys.add(entry.key);
 
   const browsers = pruneRecord(st.browsers, (k) => liveKeys.has(k));
@@ -354,7 +357,7 @@ function tabBelongsToArchivedWorkspace(
     const wsId = sep < 0 ? rest : rest.slice(0, sep);
     return archivedWsIds.has(wsId);
   }
-  if (key.startsWith("file:") || key.startsWith("diff:")) {
+  if (key.startsWith("file:") || key.startsWith("diff:") || key.startsWith("plugin:")) {
     const rest = key.slice(key.indexOf(":") + 1);
     const sep = rest.indexOf(":");
     const wsId = sep < 0 ? rest : rest.slice(0, sep);
@@ -753,6 +756,7 @@ export function createShellApi(o: {
       });
     },
     go(dest) {
+      if (dest === "plugins" && !pluginPreview) return;
       if (dest === "companion" && !get().companionPreviewAccepted) {
         return api.requestCompanionPreview(() => api.go(dest));
       }
@@ -1279,12 +1283,14 @@ export function createShellApi(o: {
             if (to.key && isCompanionViewTabKey(to.key)) patch.companionView = companionViewOfTabKey(to.key);
           }
         }
-        if (s.dest !== to.dest && currentFormTier(undefined, api) === "mobile") {
+        // Plugins must still open as a More detail when a desktop history jump is followed by a resize.
+        if (s.dest !== to.dest && (to.dest === "plugins" || currentFormTier(undefined, api) === "mobile")) {
           const tab = mobileTabForDest(to.dest);
           patch.mobileTab = tab;
           patch.mobileReturnTab = null;
           patch.mobileView = tab === "more" ? "detail" : "hub";
         }
+        if (to.dest === "plugins" && !pluginPreview) valid = false;
         if (valid && !dests[to.dest].Single) {
           const g = group({ ...s, ...patch }, to.dest);
           const p = to.paneId ? findPane(g, to.paneId) : focusedPane(g);
@@ -1879,6 +1885,7 @@ function destOfKey(key: string): DestId {
       "context",
       "goal",
       "project",
+      "plugin",
     ].includes(t)
   ) {
     return "workbench";

@@ -17,7 +17,7 @@
 | Schema / 校验 | zod 4.6.7 |
 | Host 服务 | Hono 4.13.16 + `@hono/node-server` 2.1.8 |
 | 本地持久化 | SQLite，基于 `better-sqlite3` 13.0.3 |
-| 客户端通信 | 通过共享 Client SDK 使用 HTTP/SSE；Relay 与媒体传输采用 `@libp2p/*` Noise、`ws` 8.23.1、`werift` 0.29.2 |
+| 客户端通信 | 通过共享 Client SDK 使用 HTTP/SSE。Relay 与媒体传输采用 `@libp2p/*` Noise、`ws` 8.23.4、`werift` 0.29.2 |
 | Agent 协议 | `@agentclientprotocol/sdk` 2.0.1（ACP v1）；Codex app-server JSON-RPC、Claude Code stream-json 和 Pi RPC 直接对接 |
 | 前端 | React 19.3.0、React DOM 19.3.0 |
 | UI 样式 | 工作台设计变量与 CSS、共享 React 控件、内置 Fontsource 可变字体与图标素材 |

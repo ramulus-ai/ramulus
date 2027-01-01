@@ -690,6 +690,7 @@ describe("Host agent wiring parity regressions", () => {
     const noHttpServerNames = (noHttpSession.options.library?.servers ?? []).map((s) => s.name);
     // Because probed mcpCapabilities.http === false, HTTP router "ramulus" must NOT be injected; direct stdio server stays!
     expect(noHttpServerNames).not.toContain("ramulus");
+    expect(noHttpServerNames).not.toContain("ramulus-plugins");
     expect(noHttpServerNames).toContain("ramulus-local-tools");
 
     await cmd("agent.create", {
@@ -707,6 +708,7 @@ describe("Host agent wiring parity regressions", () => {
     // Control check: executor with probed mcpCapabilities.http === true DOES receive the HTTP router!
     expect(withHttpServerNames).toContain("ramulus");
     expect(withHttpServerNames).not.toContain("ramulus-local-tools");
+    expect(withHttpServerNames).not.toContain("ramulus-plugins");
   });
 
   it("propagates remembered fast mode across executor switch in execution-defaults and derives instructionDelivery from skillInjectionMode", () => {

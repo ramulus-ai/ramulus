@@ -168,6 +168,59 @@ export class Auth {
   private readonly sessionCache = new Map<string, { createdAt: number; lastSeenAt: number }>();
   private readonly dirtySessionTouches = new Map<string, number>();
   private touchFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly #browserWatches = new Map<string, { listeners: Set<() => void>; timer?: ReturnType<typeof setTimeout> }>();
+
+  /** One absolute expiry per observed session. Listening never extends its lifetime. */
+  watchBrowserSession(idHash: string, stop: () => void) {
+    const session = this.checkSessionHash(idHash) && this.sessionCache.get(idHash);
+    if (!session) {
+      stop();
+      return () => {};
+    }
+    let group = this.#browserWatches.get(idHash);
+    if (!group) {
+      group = { listeners: new Set() };
+      this.#browserWatches.set(idHash, group);
+      const deadline = session.createdAt + SESSION_MAX_AGE * 1000;
+      const schedule = () => {
+        const current = this.#browserWatches.get(idHash);
+        if (!current || current !== group) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return this.#endWatches(idHash);
+        current.timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+        current.timer.unref();
+      };
+      group.listeners.add(stop);
+      schedule();
+    } else group.listeners.add(stop);
+    return () => {
+      if (this.#browserWatches.get(idHash) !== group) return;
+      group.listeners.delete(stop);
+      if (group.listeners.size) return;
+      clearTimeout(group.timer);
+      this.#browserWatches.delete(idHash);
+    };
+  }
+
+  #endWatches(idHash: string) {
+    const group = this.#browserWatches.get(idHash);
+    if (!group) return;
+    this.#browserWatches.delete(idHash);
+    clearTimeout(group.timer);
+    for (const stop of group.listeners) {
+      try {
+        stop();
+      } catch {
+        // A failed subscriber cannot keep other consumers authorized.
+      }
+    }
+    group.listeners.clear();
+  }
+
+  close() {
+    this.flushSessionTouches();
+    for (const idHash of this.#browserWatches.keys()) this.#endWatches(idHash);
+  }
 
   private flushSessionTouches(): void {
     if (this.touchFlushTimer) {
@@ -275,13 +328,17 @@ export class Auth {
   /** Revokes the caller's own browser session and clears any active step-up state. */
   logoutSession(sessionId: string | undefined): boolean {
     if (!sessionId || !/^[A-Za-z0-9_-]{43}$/.test(sessionId)) return false;
-    const sessionHash = hash(sessionId);
+    return this.#revokeBrowser(hash(sessionId));
+  }
+
+  #revokeBrowser(sessionHash: string) {
+    const info = this.db.stmt<[string]>("DELETE FROM browser_sessions WHERE id_hash = ?").run(sessionHash);
     this.sessionCache.delete(sessionHash);
     this.dirtySessionTouches.delete(sessionHash);
     this.stepUpChallenges.delete(sessionHash);
     this.stepUpElevations.delete(sessionHash);
     this.stepUpStarts.delete(sessionHash);
-    const info = this.db.stmt<[string]>("DELETE FROM browser_sessions WHERE id_hash = ?").run(sessionHash);
+    this.#endWatches(sessionHash);
     this.confirmCookieUpgrade(sessionHash);
     return info.changes > 0;
   }
@@ -318,14 +375,7 @@ export class Auth {
       .stmt<[string], { id_hash: string }>("SELECT id_hash FROM browser_sessions WHERE substr(id_hash, 1, 16) = ?")
       .get(publicId.toLowerCase());
     if (!row) return false;
-    this.sessionCache.delete(row.id_hash);
-    this.dirtySessionTouches.delete(row.id_hash);
-    this.stepUpChallenges.delete(row.id_hash);
-    this.stepUpElevations.delete(row.id_hash);
-    this.stepUpStarts.delete(row.id_hash);
-    const info = this.db.stmt<[string]>("DELETE FROM browser_sessions WHERE id_hash = ?").run(row.id_hash);
-    this.confirmCookieUpgrade(row.id_hash);
-    return info.changes > 0;
+    return this.#revokeBrowser(row.id_hash);
   }
 
   /** Returns active (unexpired, unconsumed) step-up challenges for local-operator display ONLY. */

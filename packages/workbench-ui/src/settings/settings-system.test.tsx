@@ -27,6 +27,7 @@ import {
   parsePreferencesBundle,
   sanitizeRailPrefs,
   syncedPrefsEqual,
+  visibleRailDests,
 } from "../state/ui-store.ts";
 import { isAchromaticHex, preloadSettings, Workbench } from "../Workbench.tsx";
 import { SETTING_GROUPS, SETTING_PAGE_BY_ID, searchSettings, visibleSettingPages } from "./registry.ts";
@@ -1585,6 +1586,71 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(within(dlg).getByRole("button", { name: "跟随系统" }).getAttribute("aria-pressed")).toBe("true");
     } finally {
       app.dispose();
+    }
+  });
+
+  it("keeps Plugins visible on fresh and upgraded rails and respects explicit hiding", () => {
+    const previous = ["workbench", "computer", "history", "plans", "spec", "library"];
+    const rail = defaultPrefs().rail;
+    expect(visibleRailDests(rail)).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "plugins"]);
+    expect(visibleRailDests(applyRailPreset("focused", rail))).toContain("plugins");
+    expect(visibleRailDests(sanitizeRailPrefs({ order: previous }))).toEqual(visibleRailDests(rail));
+    const customized = sanitizeRailPrefs({ order: ["workbench", "library", "plugins"], hidden: ["plugins"] });
+    expect(visibleRailDests(customized)).not.toContain("plugins");
+    expect(visibleRailDests(customized, "plugins").slice(0, 3)).toEqual(["workbench", "library", "plugins"]);
+  });
+
+  it("restores Plugins as the active destination after a restart", () => {
+    const key = "settings.plugins.destination";
+    const initial = createUiStore(key);
+    initial.getState().set(() => ({ dest: "plugins" }));
+    initial.dispose();
+    const restored = createUiStore(key);
+    try {
+      expect(restored.getState().dest).toBe("plugins");
+      expect(restored.getState().mobileTab).toBe("more");
+      expect(restored.getState().mobileView).toBe("detail");
+    } finally {
+      restored.dispose();
+    }
+  });
+
+  it("restores More on phones after leaving Plugins and detail after opening it again", () => {
+    const key = "settings.plugins.more";
+    const setWidth = (value: number) =>
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value });
+    const width = window.innerWidth;
+    const detail = { dest: "plugins", mobileTab: "more", mobileReturnTab: "more", mobileView: "detail" } as const;
+    setWidth(390);
+    let store = createUiStore(key);
+    try {
+      store.getState().set(() => detail);
+      store.flush?.();
+      store
+        .getState()
+        .set((state) => ({ mobileView: "hub", mobileReturnTab: null, prefs: { ...state.prefs, zoom: 1.25 } }));
+      store.dispose();
+
+      setWidth(820);
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileTab: "more", mobileView: "hub" });
+      store.dispose();
+
+      setWidth(1440);
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileView: "detail" });
+      store.dispose();
+
+      setWidth(390);
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileTab: "more", mobileView: "hub" });
+      store.getState().set(() => detail);
+      store.dispose();
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileTab: "more", mobileView: "detail" });
+    } finally {
+      store.dispose();
+      setWidth(width);
     }
   });
 
