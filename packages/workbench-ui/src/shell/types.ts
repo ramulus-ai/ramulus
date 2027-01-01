@@ -60,8 +60,6 @@ export interface TabsDef {
 
 export interface RightDef {
   tabs: { id: string; icon: IconName; title: MessageKey; preload?: () => void }[];
-  /** Restrict selection without replacing the panel strip or losing the last unrestricted tab. */
-  only?: { id: string; reason: MessageKey };
   Render: ComponentType<{ tab: string; activeKey: string | null; seat: Seats["right"]; visible?: boolean }>;
   useCount?: (tab: string) => number;
 }
@@ -99,8 +97,6 @@ export interface DestDef {
   immersive?: boolean;
   tabs?: TabsDef;
   right?: RightDef;
-  /** A restricted resource can supply a narrower inspector while it has focus. */
-  rightForTab?: (key: string | null) => RightDef | undefined;
   Crumb: ComponentType<{ tabKey: string | null }>;
   TopActions?: ComponentType<{ tabKey: string | null }>;
   /** Destination-scoped control at the far edge of the title-bar row (search / new). */

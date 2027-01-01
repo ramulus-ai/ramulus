@@ -220,6 +220,10 @@ it("confirms a pending Host once with just the routes reviewed on this machine",
   const route = { kind: "lan" as const, origin: "https://studio.local" };
   const { update, enroll, onShared } = setup({ current, routes: [{ kind: "tailscale", origin }, route] });
   fireEvent.click(button("Review sharing"));
+  const patches = screen.getByRole("checkbox", { name: /Share Git patches/ });
+  expect(patches.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(patches);
+  expect(patches.getAttribute("aria-checked")).toBe("true");
   expect(screen.queryByRole("textbox")).toBeNull();
   fireEvent.click(screen.getByRole("checkbox", { name: "Docs" }));
   fireEvent.click(screen.getByText("Automatic").closest("summary")!);
@@ -234,6 +238,7 @@ it("confirms a pending Host once with just the routes reviewed on this machine",
   expect(update).toHaveBeenCalledWith(
     expect.objectContaining({
       registration: { ...registration, origin: route.origin, routes: [route] },
+      gitDiff: true,
       workspaceIds: ["workspace-id"],
       ceiling: "read",
     }),

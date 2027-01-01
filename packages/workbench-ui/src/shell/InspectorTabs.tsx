@@ -3,7 +3,6 @@ import { Icon } from "../icons.tsx";
 import type { DestDef, RightDef } from "./types.ts";
 
 export function rtabOf(dest: DestDef, stored: string | undefined): string {
-  if (dest.right?.only) return dest.right.only.id;
   const tabs = dest.right?.tabs ?? [];
   return tabs.find((x) => x.id === stored)?.id ?? tabs[0]?.id ?? "";
 }

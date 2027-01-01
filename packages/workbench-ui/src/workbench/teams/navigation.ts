@@ -16,6 +16,27 @@ import {
   useTeamSources,
 } from "./sessions.ts";
 
+export interface SharedInspector {
+  rows: SharedConversation[];
+  current: string | undefined;
+  source: TeamSource;
+  workspace: string;
+}
+
+export function sharedRun(row: SharedConversation) {
+  return row.thread.turns.find((turn) => turn.status === "running" || turn.status === "stopping");
+}
+
+export function sharedRuntimeLabel(row: SharedConversation) {
+  const turn = sharedRun(row) ?? row.thread.turns.at(-1);
+  const runtime = row.source.session?.view.runtime;
+  return [
+    runtime?.executor ?? row.source.host.name,
+    turn?.selection?.model ?? runtime?.model,
+    turn?.selection?.effort,
+  ].filter((v): v is string => !!v);
+}
+
 export interface SharedConversation extends ConversationSummary {
   thread: TeamThread;
   source: TeamSource;

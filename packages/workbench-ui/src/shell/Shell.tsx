@@ -294,9 +294,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const ui = useUiStore();
   const destId = useUi((s) => s.dest);
   const key = useActiveKey();
-  const definition = api.dests[destId];
-  const inspector = definition.rightForTab?.(key);
-  const dest = useMemo(() => (inspector ? { ...definition, right: inspector } : definition), [definition, inspector]);
+  const dest = api.dests[destId];
   const sheet = useUi((s) => s.sheet);
   const rightSheet = useUi((s) => s.rightSheet);
   const browsing = useUi((s) => s.browsing);
@@ -2837,7 +2835,7 @@ const RightHead = memo(function RightHead({
             tab={x}
             pressed={x.id === tab}
             buttonRef={setItemRef(x.id)}
-            onClick={() => !right.only && api.setRtab(x.id, { reveal: !onPin })}
+            onClick={() => api.setRtab(x.id, { reveal: !onPin })}
           />
         ))}
       </div>
@@ -2866,8 +2864,6 @@ function RightTabButton({
 }) {
   const t = useT();
   const count = dest.right?.useCount?.(tab.id) ?? 0;
-  const only = dest.right?.only;
-  const reason = only && only.id !== tab.id ? t(only.reason) : undefined;
   return (
     <button
       ref={buttonRef}
@@ -2876,12 +2872,11 @@ function RightTabButton({
       data-act="rtab"
       data-has-count={count > 0 ? "true" : undefined}
       aria-pressed={pressed}
-      disabled={!!reason}
-      data-tip={reason ?? (count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title))}
+      data-tip={count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title)}
       aria-label={t(tab.title)}
-      aria-description={reason ?? (count && dest.id === "companion" ? String(count) : undefined)}
-      onPointerEnter={() => !reason && tab.preload?.()}
-      onFocus={() => !reason && tab.preload?.()}
+      aria-description={count && dest.id === "companion" ? String(count) : undefined}
+      onPointerEnter={() => tab.preload?.()}
+      onFocus={() => tab.preload?.()}
       onClick={onClick}
     >
       <Icon name={tab.icon} cls="sm" />

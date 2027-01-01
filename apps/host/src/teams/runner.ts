@@ -2,7 +2,7 @@ import { lstatSync } from "node:fs";
 import { createConnection } from "node:net";
 import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
-import { AgentEvent, NativeRef, RequestAnswer, TeamId } from "@ramulus/core";
+import { AgentEvent, NativeRef, RequestAnswer, TeamId, TeamRuntime, TeamSelection } from "@ramulus/core";
 import { z } from "zod";
 import { nonce, requireTeam } from "./proofs.ts";
 
@@ -12,11 +12,13 @@ export const RunnerTurn = z.strictObject({
   turnId: TeamId,
   text: z.string().max(32000),
   ref: NativeRef.nullable(),
+  selection: TeamSelection.optional(),
 });
 export const RunnerAnswer = z.strictObject({ requestId: z.string(), answer: RequestAnswer });
 export type TeamRun = { stop: () => void; answer: (requestId: string, answer: RequestAnswer) => void };
 export interface TeamRunner {
   ready(): boolean;
+  describe?(): Promise<TeamRuntime | undefined>;
   start(turn: z.infer<typeof RunnerTurn>, event: (e: AgentEvent | null) => void): TeamRun;
 }
 export function runnerPayload(challenge: string, data: string) {
@@ -33,8 +35,44 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
       return false;
     }
   }
+  function authorize(socket: ReturnType<typeof createConnection>, challenge: string, payload: unknown) {
+    const data = JSON.stringify(payload);
+    socket.write(`${JSON.stringify({ id: nonce(), data, signature: sign(runnerPayload(challenge, data)) })}\n`);
+  }
+
+  // Old runners reject the signed description request without starting a turn.
+  // Cache across long polls and discard on socket replacement.
+  let cached: { identity: string; until: number; value: Promise<TeamRuntime | undefined> } | undefined;
+  async function describe() {
+    if (!path || !ready()) return;
+    const { dev, ino, ctimeMs } = lstatSync(path);
+    const identity = `${dev}:${ino}:${ctimeMs}`;
+    if (cached?.identity === identity && Date.now() < cached.until) return cached.value;
+    const socket = createConnection(path);
+    const lines = createInterface({ input: socket });
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => lines.close());
+    const deadline = setTimeout(() => socket.destroy(), 1500);
+    const value = (async () => {
+      try {
+        const iterator = lines[Symbol.asyncIterator]();
+        const challenge = TeamId.parse((await iterator.next()).value);
+        authorize(socket, challenge, { type: "describe" });
+        return TeamRuntime.parse(JSON.parse((await iterator.next()).value));
+      } catch {
+        return undefined;
+      } finally {
+        clearTimeout(deadline);
+        lines.close();
+        socket.destroy();
+      }
+    })();
+    cached = { identity, until: Date.now() + 30000, value };
+    return value;
+  }
   return {
     ready,
+    describe,
     start(turn, event) {
       requireTeam(path && ready(), 403);
       const socket = createConnection(path);
@@ -45,7 +83,6 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
         done = false;
       const deadline = setTimeout(() => socket.destroy(), 10000);
       let stopDeadline: ReturnType<typeof setTimeout> | undefined;
-      const id = nonce();
       socket.on("error", () => socket.destroy());
       socket.once("close", () => {
         clearTimeout(deadline);
@@ -62,8 +99,7 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
               socket.destroy();
               return;
             }
-            const data = JSON.stringify({ ...turn });
-            socket.write(`${JSON.stringify({ id, data, signature: sign(runnerPayload(challenge, data)) })}\n`);
+            authorize(socket, challenge, turn);
             started = true;
             clearTimeout(deadline);
             return;

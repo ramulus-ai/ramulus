@@ -163,11 +163,49 @@ describe("phone Workbench presentation", () => {
       act(() => ui.getState().set((s) => ({ right: true, rtab: { ...s.rtab, workbench: "changes" } })));
       const tabs = '.rtab-track[data-inspector="workbench"]';
       await waitFor(() => expect(el(tabs)).toBeTruthy());
-      expect(document.querySelectorAll(`${tabs} [data-act="rtab"]:disabled`)).toHaveLength(3);
-      expect(el(`${tabs} [aria-pressed="true"]`)?.textContent).toContain("文件");
-      expect(el(`${tabs} .num`)).toBeNull();
-      fireEvent.click(el(`${tabs} [aria-pressed="true"]`)!);
-      expect(ui.getState().rtab.workbench).toBe("changes");
+      const controls = document.querySelectorAll<HTMLButtonElement>(`${tabs} [data-act="rtab"]`);
+      expect(controls).toHaveLength(4);
+      expect(Array.from(controls).every((control) => !control.disabled)).toBe(true);
+      expect(controls[1]?.getAttribute("aria-pressed")).toBe("true");
+      expect(await screen.findByText("更新共享 Host 后可查看 Git 变更。")).toBeTruthy();
+      fireEvent.click(controls[2]!);
+      await waitFor(() => expect(el(".sess-panel")?.textContent).toContain("Studio"));
+      fireEvent.click(controls[3]!);
+      await waitFor(() => expect(el(".struct-scroll")?.textContent).toContain("Review notes"));
+      fireEvent.click(controls[0]!);
+      expect(ui.getState().rtab.workbench).toBe("files");
+      const session = directory.store.getState()[0]!.session!;
+      const changes = vi.fn().mockResolvedValue({
+        branch: "launch",
+        files: [{ path: "Guide.md", status: "M", area: "unstaged", additions: 1, deletions: 1, untracked: false }],
+      });
+      const diff = vi.fn();
+      session.connection.workspaceChanges = changes;
+      session.connection.workspaceDiff = diff;
+      const turn = session.view.threads[0]!.turns[0]!;
+      turn.children = [{ id: "check", parent: null, title: "Check spelling", status: "completed" }];
+      turn.status = "running";
+      session.view.capabilities = { tree: true, changes: true, gitDiff: false };
+      session.view.runtime = { executor: "codex", model: "normal", models: [{ id: "normal" }] };
+      act(() =>
+        directory.store.setState((sources) => sources.map((source) => ({ ...source, session: { ...session } })), true),
+      );
+      fireEvent.click(controls[2]!);
+      await waitFor(() => expect(el(".sess-panel .sess-item")?.textContent).toContain("Review notes"));
+      expect(el(".sess-panel")?.textContent).toContain("codex");
+      fireEvent.click(controls[3]!);
+      await waitFor(() => expect(el(".struct-scroll")?.textContent).toContain("Check spelling"));
+      fireEvent.click(controls[1]!);
+      await waitFor(() => expect(el(".cfile")?.textContent).toContain("Guide.md"));
+      expect(changes).toHaveBeenCalledExactlyOnceWith("shared", expect.anything());
+      expect(el(".commit-box")).toBeNull();
+      fireEvent.click(el(".cfile")!);
+      await waitFor(() =>
+        expect(session.connection.files).toHaveBeenCalledWith("shared", "Guide.md", expect.anything()),
+      );
+      expect(diff).not.toHaveBeenCalled();
+      fireEvent.click(el(thread)!);
+      await waitFor(() => expect(el(thread)?.getAttribute("aria-current")).toBe("true"));
       el(workspace)?.focus();
       fireEvent.keyDown(el(workspace)!, { key: "ArrowDown" });
       expect(document.activeElement).toBe(el(thread));

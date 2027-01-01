@@ -99,6 +99,7 @@ import {
 } from "./model/runtime-sessions.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
+import { useTeamChanges, useTeamFiles } from "./teams/files.ts";
 import { teamConversation, teamConversationMenu, teamProjectActions } from "./teams/navigation.ts";
 import {
   canStartThread,
@@ -335,16 +336,17 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           (ws && !item ? (session?.view.level === "read" ? ws.name : t("team.thread")) : team?.host.name));
       return {
         title: title || t(file ? "right.files" : "team.title"),
-        mark:
-          file && title ? (
-            <span className="fmark" aria-hidden="true">
-              <FileIcon name={title} />
-            </span>
-          ) : row ? (
-            <CreatorMark row={row} state={t(row.attention ? attentionKey(row.attention) : stateKey(row.state))} />
-          ) : (
-            <Icon name={file ? "file" : "agent"} cls="sm" />
-          ),
+        mark: session?.diffs.has(key) ? (
+          <Icon name="compare" cls="sm" />
+        ) : file && title ? (
+          <span className="fmark" aria-hidden="true">
+            <FileIcon name={title} />
+          </span>
+        ) : row ? (
+          <CreatorMark row={row} state={t(row.attention ? attentionKey(row.attention) : stateKey(row.state))} />
+        ) : (
+          <Icon name={file ? "file" : "agent"} cls="sm" />
+        ),
         badge:
           teamContext === "host" && title !== team?.host.name
             ? team?.host.name
@@ -1188,7 +1190,11 @@ function useCount(tab: string): number {
   const focusedTabKey = useUi((s) => (counted && s.dest === "workbench" ? activeKey(api.group(s)) : null));
   const enabled = counted && !focusedTabKey?.startsWith("team:");
   const workspaceId = useWorkbenchInspectorWorkspace(focusedTabKey, enabled).ws?.id;
-  return useHostTree((s) => {
+  const source = useTeamSource(focusedTabKey);
+  const { id, workspace } = teamTarget(focusedTabKey);
+  const access = useTeamFiles(id, workspace, source?.session);
+  const changes = useTeamChanges(tab === "changes" ? access : undefined, false, false);
+  const personal = useHostTree((s) => {
     if (!enabled) return 0;
     if (tab === "changes") {
       const files = workspaceId ? s.changesByWorkspace[workspaceId]?.data?.files : undefined;
@@ -1206,6 +1212,15 @@ function useCount(tab: string): number {
     ).length;
     return termCount + browserCount + compCount;
   });
+  if (!source?.session) return personal;
+  if (tab === "changes") return new Set(changes.data?.files.map((f) => f.path)).size;
+  return tab === "sessions"
+    ? source.session.view.threads.filter(
+        (th) =>
+          th.workspaceId === workspace &&
+          th.turns.some((turn) => turn.status === "running" || turn.status === "stopping"),
+      ).length
+    : 0;
 }
 
 function useTerminalCommands() {
@@ -1345,7 +1360,6 @@ const inspector: RightDef = {
   Render: WorkbenchRight,
   useCount,
 };
-const filesOnly: RightDef = { ...inspector, only: { id: "files", reason: "team.filesOnly" } };
 export function workbenchDest(): DestDef {
   return {
     id: "workbench",
@@ -1353,7 +1367,6 @@ export function workbenchDest(): DestDef {
     railLabel: "rail.workbench.short",
     icon: "panels",
     tree: "rails",
-    rightForTab: (key) => (key?.startsWith("team:") ? filesOnly : undefined),
     SidebarTop: WorkbenchSidebarTop,
     SidebarBody: WorkbenchSidebarBody,
     tabs: {

@@ -151,6 +151,7 @@ export function teamSyncPayload(issuer: string, teamId: string, enrollmentId: st
 export const TeamShareScope = z.strictObject({
   workspaceIds: z.array(TeamId).max(100),
   ceiling: z.enum(["read", "collaborate"]),
+  gitDiff: z.boolean().optional(),
   enabled: z.boolean(),
 });
 export const TeamSharingInput = z.strictObject({
@@ -186,12 +187,45 @@ export const TeamSession = z.object({
   sharingRevision: Revision,
 });
 export type TeamSession = z.infer<typeof TeamSession>;
+// A runner publishes only its approved choices. Neither accounts nor native session identifiers travel here.
+const ModelId = z
+  .string()
+  .min(1)
+  .max(200)
+  .regex(/^[^\p{Cc}]+$/u);
+export const TeamModel = z.strictObject({
+  id: ModelId,
+  efforts: z.array(TeamId).max(16).optional(),
+});
+export const TeamRuntime = z.strictObject({
+  executor: TeamId,
+  model: ModelId.nullable(),
+  models: z.array(TeamModel).max(128),
+});
+export type TeamRuntime = z.infer<typeof TeamRuntime>;
+export const TeamSelection = z.strictObject({ model: ModelId, effort: TeamId.optional() });
+export type TeamSelection = z.infer<typeof TeamSelection>;
+export function allowsTeamSelection(runtime: TeamRuntime, selection: TeamSelection) {
+  const model = runtime.models.find((entry) => entry.id === selection.model);
+  return !!model && (!selection.effort || !!model.efforts?.includes(selection.effort));
+}
+const TeamChild = z.object({
+  id: TeamId,
+  parent: TeamId.nullable(),
+  title: z.string().max(160),
+  status: z.enum(["running", "waiting", "idle", "completed", "failed", "interrupted"]),
+});
 const Message = z.string().trim().min(1).max(32000);
 const ThreadId = { threadId: TeamId };
 const Turn = { ...ThreadId, expectedTurnId: TeamId };
 export const TeamCommand = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("agent.create"), workspaceId: TeamId, text: Message }),
-  z.strictObject({ type: z.literal("agent.send"), ...ThreadId, text: Message }),
+  z.strictObject({
+    type: z.literal("agent.create"),
+    workspaceId: TeamId,
+    text: Message,
+    selection: TeamSelection.optional(),
+  }),
+  z.strictObject({ type: z.literal("agent.send"), ...ThreadId, text: Message, selection: TeamSelection.optional() }),
   z.strictObject({ type: z.literal("agent.followUp.edit"), ...Turn, text: Message }),
   z.strictObject({ type: z.literal("agent.followUp.withdraw"), ...Turn }),
   z.strictObject({ type: z.literal("agent.stop"), ...Turn }),
@@ -220,6 +254,8 @@ export const TeamTurn = z.object({
   startedByMemberId: TeamId,
   text: Message,
   reply: z.string(),
+  selection: TeamSelection.optional(),
+  children: z.array(TeamChild).max(128).optional(),
   at: Revision,
   status: z.enum(["queued", "running", "stopping", "completed", "failed", "interrupted", "unknown"]),
   requests: z.array(TeamRequest),
@@ -241,6 +277,8 @@ export const TeamSnapshot = z.object({
   sharingRevision: Revision,
   expiresAt: Revision,
   version: TeamId,
+  capabilities: z.object({ tree: z.boolean(), changes: z.boolean(), gitDiff: z.boolean() }).optional(),
+  runtime: TeamRuntime.optional(),
   workspaces: z.array(TeamSpace),
   members: z.array(TeamMember.pick({ memberId: true, name: true })),
   threads: z.array(TeamThread),
@@ -255,6 +293,14 @@ export type TeamReceipt = z.infer<typeof TeamReceipt>;
 export const TeamRead = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("snapshot"), after: TeamId.optional() }),
   z.strictObject({ type: z.literal("files"), workspaceId: TeamId, path: z.string().max(2048) }),
+  z.strictObject({ type: z.literal("tree"), workspaceId: TeamId }),
+  z.strictObject({ type: z.literal("changes"), workspaceId: TeamId }),
+  z.strictObject({
+    type: z.literal("diff"),
+    workspaceId: TeamId,
+    path: z.string().min(1).max(2048),
+    area: z.enum(["staged", "unstaged"]),
+  }),
   z.strictObject({ type: z.literal("receipt"), commandId: TeamId }),
   z.strictObject({ type: z.literal("command"), commandId: TeamId, command: TeamCommand }),
 ]);

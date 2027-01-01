@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -303,6 +304,114 @@ it("keeps both Hosts, team devices and local operator authority separate", async
   expect(replacement).toBeTruthy();
   await b.api.update({ ...resume, confirmRoots: { [b.workspaceId]: replacement! } });
   expect((await connected.files(b.workspaceId, "replacement")).text).toBe("private");
+}, 20000);
+
+it("indexes unexpanded shared directories and scopes Git status and patch reads to the grant", async () => {
+  const s = await directory();
+  const a = await setup(s);
+  const c = s.member.connect(await a.grant(s.member.memberId, "read"));
+  const root = join(a.dir, "Shared");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+  git("init", "-b", "main");
+  mkdirSync(join(root, "docs"));
+  writeFileSync(join(root, "docs", "guide.md"), "old\n");
+  git("add", "docs");
+  git("-c", "user.name=Demo", "-c", "user.email=demo@example.invalid", "commit", "-m", "seed");
+  writeFileSync(join(root, "docs", "guide.md"), "new\n");
+  writeFileSync(join(root, "credentials.json"), "hidden");
+  writeFileSync(join(root, ".env"), "secret");
+  symlinkSync(join(root, "docs"), join(root, "alias"));
+  linkSync(join(root, ".env"), join(root, "copy"));
+  expect((await c.snapshot()).capabilities).toEqual({ tree: true, changes: true, gitDiff: false });
+  expect(await c.workspaceFiles(a.workspaceId)).toEqual({
+    limited: false,
+    files: [{ name: "guide.md", path: "docs/guide.md", kind: "file", size: null }],
+  });
+  expect(await c.workspaceChanges(a.workspaceId)).toMatchObject({
+    branch: "main",
+    files: [{ path: "docs/guide.md", status: "M" }],
+  });
+  await expect(c.workspaceDiff(a.workspaceId, "docs/guide.md", "unstaged")).rejects.toMatchObject({ status: 403 });
+  const status = await a.api.status();
+  const privateId = status.workspaceOptions.find((w) => w.name === "Private")!.id;
+  await expect(c.workspaceFiles(privateId)).rejects.toMatchObject({ status: 404 });
+  await expect(c.workspaceChanges(privateId)).rejects.toMatchObject({ status: 404 });
+  await a.api.update({
+    enabled: true,
+    revision: status.revision,
+    registration: status.registration,
+    workspaceIds: [a.workspaceId],
+    ceiling: "read",
+    gitDiff: true,
+  });
+  const fresh = s.member.connect(await s.team());
+  expect((await fresh.snapshot()).capabilities?.gitDiff).toBe(true);
+  expect((await fresh.workspaceDiff(a.workspaceId, "docs/guide.md", "unstaged")).patch).toContain("-old\n+new");
+  for (const path of ["docs", "alias/guide.md", "../Private/file", ".env", "copy", "credentials.json"])
+    await expect(fresh.workspaceDiff(a.workspaceId, path, "unstaged")).rejects.toMatchObject({ status: 404 });
+  await a.grant(s.member.memberId, "none");
+  await expect(fresh.workspaceFiles(a.workspaceId)).rejects.toMatchObject({ status: 403 });
+}, 20000);
+
+it("validates the runner catalog, retains individual queued choices and projects only child lifecycle", async () => {
+  const s = await directory();
+  const pending: ((e: AgentEvent | null) => void)[] = [];
+  const starts: Parameters<TeamRunner["start"]>[0][] = [];
+  const runtime = {
+    executor: "codex",
+    model: "standard",
+    models: [{ id: "standard" }, { id: "large", efforts: ["high"] }],
+  };
+  const a = await setup(s, {
+    ready: () => true,
+    describe: async () => runtime,
+    start(turn, emit) {
+      pending.push(emit);
+      starts.push(turn);
+      return { stop: vi.fn(), answer: vi.fn() };
+    },
+  });
+  const c = s.member.connect(await a.grant(s.member.memberId, "collaborate"));
+  expect((await c.snapshot()).runtime).toEqual(runtime);
+  const create = { type: "agent.create", workspaceId: a.workspaceId, text: "hello" } as const;
+  for (const selection of [{ model: "private" }, { model: "standard", effort: "high" }])
+    await expect(c.command({ ...create, selection })).rejects.toMatchObject({ code: "team_model" });
+  expect(starts).toHaveLength(0);
+  const { threadId } = await c.command(create);
+  const selection = { model: "large", effort: "high" };
+  await c.command({ type: "agent.send", threadId, text: "test", selection });
+  pending[0]!({
+    type: "subagent.started",
+    subagentId: "native-private",
+    title: "Review",
+    parentToolCallId: null,
+    prompt: "private",
+  });
+  pending[0]!({
+    type: "subagent.started",
+    subagentId: "native-child",
+    title: "Check",
+    parentSubagentId: "native-private",
+    parentToolCallId: null,
+  });
+  pending[0]!({
+    type: "subagent.done",
+    subagentId: "native-child",
+    status: "completed",
+    summary: "private",
+    output: "private",
+  });
+  pending[0]!({ type: "turn.done", status: "completed", message: null });
+  const snapshot = await c.snapshot();
+  const children = snapshot.threads[0]?.turns[0]?.children;
+  expect(children).toMatchObject([
+    { title: "Review", status: "interrupted" },
+    { title: "Check", parent: children?.[0]?.id, status: "completed" },
+  ]);
+  expect(JSON.stringify(children)).not.toContain("private");
+  expect(starts[0]?.selection).toBeUndefined();
+  expect(starts[1]?.selection).toEqual(selection);
+  expect(snapshot.threads[0]?.turns[1]?.selection).toEqual(selection);
 }, 20000);
 
 it("attributes queued work, limits approvals and stops, and recovers receipts without replay", async () => {

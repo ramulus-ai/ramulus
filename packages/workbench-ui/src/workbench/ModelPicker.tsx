@@ -58,6 +58,8 @@ import { usePickerSearch } from "./use-picker-search.ts";
 
 export interface ModelChipProps {
   scopedCatalog?: boolean;
+  /** An injected catalog owns its own refresh and cannot fall back to the local executor. */
+  fixedCatalog?: boolean;
   agentId?: string | undefined;
   draftAuth?: AgentAuthOverride | null | undefined;
   exec: ExecutorInfo;
@@ -308,17 +310,20 @@ function ModelPopover(props: ModelPopoverProps) {
   const isPhone = env.formFactor === "phone";
   const host = useHostStore();
   const liveExec = useOptionalHostTree(
-    (s) => (host.executorsForWorkspace?.(p.workspaceId) ?? s.executors).find((e) => e.id === p.exec.id) ?? null,
+    (s) =>
+      p.fixedCatalog
+        ? null
+        : ((host.executorsForWorkspace?.(p.workspaceId) ?? s.executors).find((e) => e.id === p.exec.id) ?? null),
     null,
   );
-  const catalog = useActiveExecutorCatalog(liveExec, true, {
+  const catalog = useActiveExecutorCatalog(liveExec, !p.fixedCatalog, {
     hydrate: true,
     menu: true,
     workspaceId: p.workspaceId,
     agentId: p.agentId,
     draftAuth: p.draftAuth,
   });
-  const exec = catalog.exec ?? p.exec;
+  const exec = p.fixedCatalog ? p.exec : (catalog.exec ?? p.exec);
   const fallback = exec.readiness.catalogFallback;
   const notice = catalogStatus(fallback, t, useLocale());
   const reload = useReloadFeedback(exec.id);
@@ -342,6 +347,7 @@ function ModelPopover(props: ModelPopoverProps) {
     else if (wasLive.current) p.close();
   }, [liveExec, p.close]);
   const refreshModels = () => {
+    if (p.fixedCatalog) return;
     setRefreshFailed(false);
     void reload.run(async () => {
       if (catalog.refreshAccount) return catalog.refreshAccount();
@@ -379,7 +385,7 @@ function ModelPopover(props: ModelPopoverProps) {
     ? matchModelOption(p.pinnedDefault.model, exec.readiness.models)?.id
     : null;
   const hasKnownEfforts = modelHasKnownEfforts(m);
-  const dynamic = Boolean(p.workspaceId && exec.capabilities.modelEffortOptions);
+  const dynamic = Boolean(!p.fixedCatalog && p.workspaceId && exec.capabilities.modelEffortOptions);
   const needsDynamicFetch = Boolean(dynamic && m && !hasKnownEfforts);
   const native = useModelEffortOptions(
     p.workspaceId,
@@ -1100,7 +1106,7 @@ function ModelPopover(props: ModelPopoverProps) {
             <Icon name="undo" cls="sm" />
           </button>
         ) : null}
-        {host.refreshExecutorModels && !blocked ? (
+        {!p.fixedCatalog && host.refreshExecutorModels && !blocked ? (
           <ReloadButton
             phase={refreshing ? "spinning" : reload.phase}
             disabled={refreshing}

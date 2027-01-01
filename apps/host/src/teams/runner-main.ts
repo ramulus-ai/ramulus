@@ -4,7 +4,7 @@ import { chmodSync, readFileSync, realpathSync } from "node:fs";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { createAgentAdapters } from "@ramulus/agents";
-import type { AgentSession } from "@ramulus/core";
+import { type AgentSession, allowsTeamSelection, TeamRuntime } from "@ramulus/core";
 import { z } from "zod";
 import { nonce } from "./proofs.ts";
 import { RunnerAnswer, RunnerTurn, runnerPayload } from "./runner.ts";
@@ -13,8 +13,7 @@ const config = z
   .strictObject({
     socket: z.string().min(1),
     hostPublicKey: z.string(),
-    executor: z.string(),
-    model: z.string().nullable(),
+    ...TeamRuntime.partial({ models: true }).shape,
     workspaces: z.record(z.string(), z.string()),
   })
   .parse(JSON.parse(readFileSync(process.argv[2] ?? "", "utf8")));
@@ -23,6 +22,10 @@ if (!process.getuid?.() || process.env.RAMULUS_AGENT_TOKEN || process.env.RAMULU
 const key = createPublicKey({ type: "spki", format: "der", key: Buffer.from(config.hostPublicKey, "base64url") });
 const adapter = createAgentAdapters().find((a) => a.id === config.executor);
 if (!adapter || key.asymmetricKeyType !== "ed25519") throw new Error("Invalid team runner configuration");
+const runtime: TeamRuntime = { executor: config.executor, model: config.model, models: [...(config.models ?? [])] };
+if (config.model && !runtime.models.some((m) => m.id === config.model)) runtime.models.unshift({ id: config.model });
+if (new Set(runtime.models.map((m) => m.id)).size !== runtime.models.length) throw new Error("Duplicate team model");
+TeamRuntime.parse(runtime);
 const active = new Set<string>();
 process.umask(0o077);
 const server = createServer((socket) => {
@@ -49,13 +52,27 @@ const server = createServer((socket) => {
     if (first.done) return;
     const { signature, data } = z.object({ signature: z.string(), data: z.string() }).parse(JSON.parse(first.value));
     if (!verify(null, runnerPayload(challenge, data), key, Buffer.from(signature, "base64url"))) return;
-    const turn = RunnerTurn.parse(JSON.parse(data));
+    const input = JSON.parse(data);
+    if (input?.type === "describe") {
+      socket.end(`${JSON.stringify(runtime)}\n`);
+      return;
+    }
+    const turn = RunnerTurn.parse(input);
+    if (turn.selection && !allowsTeamSelection(runtime, turn.selection)) {
+      socket.end(`${JSON.stringify({ type: "turn.done", status: "failed", message: null })}\n`);
+      return;
+    }
     const dir = Object.hasOwn(config.workspaces, turn.workspaceId) && config.workspaces[turn.workspaceId];
     if (!dir || active.has(turn.threadId) || !adapter) return;
     active.add(turn.threadId);
     socket.setTimeout(0);
     try {
-      const options = { cwd: realpathSync(dir), permissionMode: "ask" as const, model: config.model, effort: null };
+      const options = {
+        cwd: realpathSync(dir),
+        permissionMode: "ask" as const,
+        model: turn.selection?.model ?? config.model,
+        effort: turn.selection?.effort ?? null,
+      };
       session = turn.ref ? await adapter.resume(turn.ref, options) : await adapter.start(options);
       if (finished || socket.destroyed) {
         await session.close();
@@ -85,6 +102,15 @@ const server = createServer((socket) => {
           await live.close();
           socket.end(`${JSON.stringify(event)}\n`);
           return;
+        }
+        if (event.type === "subagent.started" || event.type === "subagent.updated" || event.type === "subagent.done") {
+          const { type, subagentId, title } = event;
+          const lifecycle =
+            event.type === "subagent.started"
+              ? { parentSubagentId: event.parentSubagentId, parentToolCallId: null }
+              : { status: event.status, summary: null };
+          socket.write(`${JSON.stringify({ type, subagentId, title, ...lifecycle })}\n`);
+          continue;
         }
         if (
           [

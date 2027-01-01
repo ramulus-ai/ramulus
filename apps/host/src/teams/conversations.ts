@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   type AgentEvent,
+  allowsTeamSelection,
   type NativeRef,
   TEAM_PROTOCOL,
   type TeamCommand,
   type TeamReceipt,
+  type TeamRuntime,
   type TeamSnapshot,
   TeamThread,
   type TeamTurn,
@@ -17,6 +19,13 @@ type StoredTurn = TeamTurn & { owner: TeamPrincipal };
 type Thread = Omit<TeamThread, "turns"> & { turns: StoredTurn[]; ref: NativeRef | null };
 type StoredReceipt = TeamReceipt & { hash: string; authorityId: string; workspaceId: string };
 const pending = (t: StoredTurn) => t.status === "queued" || t.status === "running" || t.status === "stopping";
+
+function closeChildren(turn: StoredTurn) {
+  for (const child of turn.children ?? []) {
+    if (child.status === "running" || child.status === "waiting" || child.status === "idle")
+      child.status = "interrupted";
+  }
+}
 
 export class TeamConversations {
   private readonly repo: PolicyOptions["repo"];
@@ -63,6 +72,7 @@ export class TeamConversations {
         for (const t of th.turns)
           if (pending(t)) {
             t.status = t.status === "queued" ? "interrupted" : "unknown";
+            closeChildren(t);
             t.requests = [];
           }
       this.save();
@@ -103,6 +113,8 @@ export class TeamConversations {
       });
     }
     requireTeam(this.policy.current(actor), 403);
+    const runtime = await this.runtime();
+    requireTeam(this.policy.current(actor), 403);
     const workspaces = this.visible().map(({ id, name }) => ({ id, name }));
     const threads = this.threads
       .filter((th) => workspaces.some((w) => w.id === th.workspaceId))
@@ -121,9 +133,15 @@ export class TeamConversations {
       expiresAt: this.policy.expiresAt,
       members: this.policy.members,
       version: this.version,
+      capabilities: { tree: true, changes: true, gitDiff: !!this.policy.scope.gitDiff },
+      ...(runtime && { runtime }),
       workspaces,
       threads,
     };
+  }
+  private async runtime() {
+    if (this.policy.scope.ceiling !== "collaborate" || !this.runner.ready()) return;
+    return this.runner.describe?.().catch(() => undefined);
   }
   receipt(actor: TeamPrincipal, id: string, hash?: string): TeamReceipt {
     const hit = this.repo.getKv<StoredReceipt>(`team.receipt.${id}`);
@@ -132,11 +150,17 @@ export class TeamConversations {
     requireTeam(hash === undefined || hash === hit.hash, 409);
     return { commandId: id, threadId: hit.threadId, turnId: hit.turnId };
   }
-  execute(actor: TeamPrincipal, id: string, cmd: TeamCommand): TeamReceipt {
+  async execute(actor: TeamPrincipal, id: string, cmd: TeamCommand, recheck: () => void): Promise<TeamReceipt> {
     requireTeam(actor.level === "collaborate" && this.policy.current(actor));
     const hash = digest(JSON.stringify(cmd)),
       key = `team.receipt.${id}`;
     if (this.repo.getKv(key)) return this.receipt(actor, id, hash);
+    if ("selection" in cmd && cmd.selection) {
+      const runtime: TeamRuntime | undefined = await this.runtime();
+      recheck();
+      if (this.repo.getKv(key)) return this.receipt(actor, id, hash);
+      requireTeam(runtime && allowsTeamSelection(runtime, cmd.selection), 409, "team_model");
+    }
     const fresh = cmd.type === "agent.create";
     const now = Date.now();
     const thread: Thread | undefined = fresh
@@ -169,6 +193,7 @@ export class TeamConversations {
             startedByMemberId: actor.memberId,
             owner: actor,
             text: cmd.text,
+            ...(cmd.selection && { selection: cmd.selection }),
             reply: "",
             requests: [],
             status: "queued",
@@ -272,6 +297,7 @@ export class TeamConversations {
       if (this.closed || this.active.get(thread.threadId)?.turn !== t.turnId) return;
       if (!e || e.type === "turn.done") {
         t.status = e?.status ?? "unknown";
+        closeChildren(t);
         t.requests = [];
         this.active.delete(thread.threadId);
         if (!e) for (const queued of thread.turns) if (queued.status === "queued") queued.status = "interrupted";
@@ -291,6 +317,24 @@ export class TeamConversations {
           text.set(e.key, e.type === "text.delta" ? (text.get(e.key) ?? "") + e.delta : e.text);
           t.reply = Array.from(text.values()).join("\n").slice(0, 262144);
           break;
+        case "subagent.started":
+        case "subagent.updated":
+        case "subagent.done": {
+          // Retain hierarchy and lifecycle only, never native IDs, prompts, tools or output.
+          const id = digest(e.subagentId);
+          t.children ??= [];
+          const children = t.children;
+          let child = children.find((row) => row.id === id);
+          if (!child) {
+            if (children.length >= 128) return;
+            child = { id, parent: null, title: "", status: "running" };
+            children.push(child);
+          }
+          if (e.type === "subagent.started") child.parent = e.parentSubagentId ? digest(e.parentSubagentId) : null;
+          if (e.title) child.title = e.title.slice(0, 160);
+          if (e.type !== "subagent.started" && e.status) child.status = e.status;
+          break;
+        }
         case "permission.requested":
           t.requests.push({
             kind: "permission",
@@ -316,7 +360,14 @@ export class TeamConversations {
     };
     try {
       const run = this.runner.start(
-        { workspaceId: thread.workspaceId, threadId: thread.threadId, turnId: t.turnId, text: t.text, ref: thread.ref },
+        {
+          workspaceId: thread.workspaceId,
+          threadId: thread.threadId,
+          turnId: t.turnId,
+          text: t.text,
+          ref: thread.ref,
+          ...(t.selection && { selection: t.selection }),
+        },
         (e) => queueMicrotask(() => event(e)),
       );
       this.active.set(thread.threadId, { turn: t.turnId, run });

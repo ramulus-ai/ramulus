@@ -149,6 +149,8 @@ export function FileTreePanel({
   connectionLive,
   notice,
   workspace,
+  index,
+  statuses,
   tabKey,
   setFolderOpen,
   collapseAll,
@@ -164,6 +166,8 @@ export function FileTreePanel({
   connectionLive: boolean;
   notice?: ReactNode;
   workspace?: WorkspaceActions;
+  index?: WorkspaceActions["search"] | undefined;
+  statuses?: WorkspaceActions["gitStatusByPath"] | undefined;
   tabKey: (path: string) => string;
   setFolderOpen: (path: string, expanded: boolean) => void;
   collapseAll: () => void;
@@ -189,8 +193,8 @@ export function FileTreePanel({
     closing.current = null;
   }
   const connectionBlocked = !workspace && !connectionLive;
-  const search = workspace?.search;
-  const { dirtyPaths, gitStatusByPath, hasWriteAccess, canWrite, promptCreate } = workspace ?? {};
+  const search = workspace?.search ?? index;
+  const { dirtyPaths, gitStatusByPath = statuses, hasWriteAccess, canWrite, promptCreate } = workspace ?? {};
   const hasOpenFolders = Object.values(open).some(Boolean);
   const indexed = !!search;
   const files = search?.files;
@@ -241,7 +245,7 @@ export function FileTreePanel({
   );
 
   const reloadFeedback = useReloadFeedback(scope);
-  const refreshDisabled = workspace ? !!needle && !search?.live : connectionBlocked || !dirs[""] || !visible;
+  const refreshDisabled = needle && search ? !search.live : !workspace && (connectionBlocked || !dirs[""] || !visible);
   const reload = () => (needle && search ? search.retry() : refresh());
   const handleManualRefresh = () => {
     triggerHaptic(api.platform, api.ui, "light");
@@ -306,7 +310,7 @@ export function FileTreePanel({
         q={q}
         setQ={setQ}
         needle={needle}
-        label={t(workspace ? "right.filesFilter" : "team.filterFiles")}
+        label={t(indexed ? "right.filesFilter" : "team.filterFiles")}
         visibleTreeCount={visibleTreeCount}
         hasOpenFolders={hasOpenFolders}
         collapseAll={collapseAll}

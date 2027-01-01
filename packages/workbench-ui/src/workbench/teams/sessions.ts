@@ -1,5 +1,5 @@
 import { createResourceCache, createTeamConnection, HostRequestError, type TeamConnection } from "@ramulus/client";
-import type { TeamHostEntry, TeamSnapshot, TeamThread } from "@ramulus/core";
+import type { ChangeArea, TeamHostEntry, TeamSelection, TeamSnapshot, TeamThread } from "@ramulus/core";
 import { useEffect } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
@@ -33,6 +33,9 @@ export function createTeamViewState() {
   return {
     resources: createResourceCache({ maxEntries: 128, defaultStaleTimeMs: 10_000 }),
     paths: new Map<string, string>(),
+    refs: new Map<string, string>(),
+    diffs: new Map<string, ChangeArea>(),
+    selections: createStore<Record<string, TeamSelection | undefined>>(() => ({})),
     lastDraft: new Map<string, string>(),
     drafts: createStore<Record<string, Draft>>(() => ({})),
   };

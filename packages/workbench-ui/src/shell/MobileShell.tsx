@@ -4220,7 +4220,6 @@ export function MobileInspectorSheet({
               pressed={tab.id === activeTab}
               buttonRef={tabsThumb.setItemRef(tab.id)}
               onClick={() => {
-                if (right.only) return;
                 tab.preload?.();
                 triggerHaptic(api.platform, api.ui, "selection");
                 api.setRtab(tab.id);
@@ -4293,8 +4292,6 @@ function MobileRightTabButton({
 }) {
   const t = useT();
   const count = dest.right?.useCount?.(tab.id) ?? 0;
-  const only = dest.right?.only;
-  const reason = only && only.id !== tab.id ? t(only.reason) : undefined;
   const companion = dest.id === "companion";
   return (
     <button
@@ -4305,8 +4302,7 @@ function MobileRightTabButton({
       aria-pressed={pressed}
       onClick={onClick}
       aria-label={companion ? t(tab.title) : undefined}
-      disabled={!!reason}
-      aria-description={reason ?? (count && companion ? String(count) : undefined)}
+      aria-description={count && companion ? String(count) : undefined}
     >
       {companion ? <Icon name={tab.icon} cls="sm" /> : null}
       <span>{t(companion && tab.id === "work" ? "companion.panel.workShort" : tab.title)}</span>

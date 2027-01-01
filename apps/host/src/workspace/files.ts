@@ -216,6 +216,10 @@ export async function listDir(root: string, rel: string): Promise<FileEntry[]> {
 }
 
 export interface ReadWorkspaceTreeOptions {
+  /** Apply a narrower sharing policy before descending into a directory. */
+  include?: (name: string, relativePath: string) => boolean;
+  followLinks?: boolean;
+  maxDirectories?: number;
   maxFiles?: number;
   maxDepth?: number;
   signal?: AbortSignal;
@@ -249,6 +253,7 @@ export async function readWorkspaceTree(
     depth: number;
   }
 
+  let queued = 1;
   let frontier: WalkDir[] = [{ abs: realRoot, rel: "", depth: 0 }];
 
   while (frontier.length > 0 && !truncated) {
@@ -259,10 +264,15 @@ export async function readWorkspaceTree(
       const batch = frontier.slice(i, i + TREE_WALK_CONCURRENCY);
       const scanned = await Promise.all(
         batch.map(async (dir) => {
+          const strict = options.followLinks === false;
+          if (strict && (await realpath(dir.abs).catch(() => null)) !== dir.abs)
+            return { dir, st: null, dirents: null };
           const [st, dirents] = await Promise.all([
             stat(dir.abs).catch(() => null),
             readdir(dir.abs, { withFileTypes: true }).catch(() => null),
           ]);
+          if (strict && (await realpath(dir.abs).catch(() => null)) !== dir.abs)
+            return { dir, st: null, dirents: null };
           return { dir, st, dirents };
         }),
       );
@@ -272,10 +282,12 @@ export async function readWorkspaceTree(
         for (const d of dirents) {
           if (HIDDEN.has(d.name)) continue;
           const childRel = dir.rel ? `${dir.rel}/${d.name}` : d.name;
+          if (options.include && !options.include(d.name, childRel)) continue;
           const childAbs = join(dir.abs, d.name);
           if (d.isDirectory()) {
             if (TREE_SKIP_DIRS.has(d.name)) continue;
-            if (dir.depth < maxDepth) {
+            if (dir.depth < maxDepth && queued < (options.maxDirectories ?? Infinity)) {
+              queued++;
               nextFrontier.push({ abs: childAbs, rel: childRel, depth: dir.depth + 1 });
             } else {
               truncated = true;
@@ -290,7 +302,7 @@ export async function readWorkspaceTree(
             files.push(childRel);
             continue;
           }
-          if (d.isSymbolicLink()) {
+          if (d.isSymbolicLink() && options.followLinks !== false) {
             const target = await realpath(childAbs).catch(() => null);
             if (!target || !isInside(realRoot, target)) continue;
             const targetStat = await lstat(target).catch(() => null);

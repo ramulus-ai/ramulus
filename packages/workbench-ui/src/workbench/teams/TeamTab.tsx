@@ -1,11 +1,17 @@
 import { HostRequestError } from "@ramulus/client";
-import type { TeamCommand, TeamTurn } from "@ramulus/core";
+import {
+  allowsTeamSelection,
+  type ExecutorInfo,
+  type TeamCommand,
+  type TeamRuntime,
+  type TeamTurn,
+} from "@ramulus/core";
 import { formatTime } from "@ramulus/i18n/runtime";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../../i18n.tsx";
-import { Icon } from "../../icons.tsx";
+import { ExecMark, Icon } from "../../icons.tsx";
 import { useShell, useTabHidden } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { useUi } from "../../state/ui-store.ts";
@@ -17,6 +23,8 @@ import { useComposerPicker, useComposerTriggerState } from "../ComposerTriggerPo
 import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
 import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
+import { DiffView } from "../lazy-surfaces.ts";
+import { ModelChip } from "../ModelPicker.tsx";
 import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
 import { fileMentionToken } from "../model/mentions.ts";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
@@ -26,7 +34,7 @@ import { useFileTriggers } from "../use-composer-triggers.ts";
 import { useThreadSearch } from "../use-thread-search.ts";
 import { useTeamAttribution, useTeamMessages } from "./attribution.tsx";
 import { errorText } from "./error.ts";
-import { useTeamFileSearch } from "./files.ts";
+import { teamFileHandoff, useTeamFileSearch, useTeamFiles } from "./files.ts";
 import { teamProjectActions } from "./navigation.ts";
 import {
   currentTeamGrant,
@@ -48,8 +56,10 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
     locale = useLocale();
   const directory = useTeamDirectory(),
     source = useTeamSource(tabKey);
-  const { workspace, file } = teamTarget(tabKey);
+  const { workspace, file, id } = teamTarget(tabKey);
   const session = source?.session;
+  const access = useTeamFiles(id, workspace, session);
+  const hidden = useTabHidden();
   const current = session?.view.workspaces.find((ws) => ws.id === workspace);
   const destination = source && session?.view.workspaces.length && !workspace ? defaultTab(source) : null;
   useLayoutEffect(() => {
@@ -84,6 +94,7 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
       />
     );
   const path = file ? session.paths.get(tabKey) : undefined;
+  const area = session.diffs.get(tabKey);
   const view = session.view;
   const scopeKey = JSON.stringify([tabKey, view.authorityId, view.sharingRevision, view.level]);
   return (
@@ -93,7 +104,17 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
           {t("team.offline", { time: formatTime(view.expiresAt, locale) })}
         </div>
       )}
-      {file ? (
+      {path && area && access?.gitDiff ? (
+        <DiffView
+          key={scopeKey}
+          ws={teamTab(id, workspace)}
+          path={path}
+          area={area}
+          hidden={hidden}
+          {...(paneId ? { paneId } : {})}
+          shared={{ access, live: !source.offline, add: teamFileHandoff(api, tabKey, session) }}
+        />
+      ) : file ? (
         path ? (
           <TeamFile
             offline={!!source.offline}
@@ -105,7 +126,7 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
           />
         ) : (
           <div className="empty-note">
-            <button type="button" className="btn" onClick={() => api.setRight(true)}>
+            <button type="button" className="btn" onClick={() => api.setRtab("files")}>
               {t("right.files")}
             </button>
           </div>
@@ -115,6 +136,41 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
       )}
     </>
   );
+}
+
+function runnerExecutor({ executor, model, models }: TeamRuntime): ExecutorInfo {
+  return {
+    id: executor,
+    name: executor,
+    kind: "external",
+    protocol: "team.v1",
+    readiness: {
+      status: "ready",
+      version: null,
+      binary: null,
+      message: null,
+      loginCommand: null,
+      models: models.map(({ id, efforts }) => ({
+        id,
+        label: id,
+        efforts: efforts ?? [],
+        effortsKnown: true,
+        defaultEffort: null,
+        isDefault: id === model,
+      })),
+    },
+    capabilities: {
+      permissionRequests: true,
+      permissionModes: ["ask"],
+      questions: true,
+      plans: false,
+      cancel: true,
+      steer: false,
+      resume: true,
+      fork: false,
+      modelCatalog: true,
+    },
+  };
 }
 
 const empty: Draft = { text: "" };
@@ -138,8 +194,8 @@ function TeamSessionView({
   const thread = view.threads.find((th) => th.workspaceId === workspace && th.threadId === item);
   const canWrite = view.level === "collaborate";
   useLayoutEffect(() => {
-    if (!hidden && focused && canWrite && (!item || thread)) session.lastDraft.set(workspace, tabKey);
-  }, [session, workspace, tabKey, item, thread, hidden, focused, canWrite]);
+    if (!hidden && focused && (!item || thread)) session.lastDraft.set(workspace, tabKey);
+  }, [session, workspace, tabKey, item, thread, hidden, focused]);
   const members = new Map(view.members.map((m) => [m.memberId, m.name]));
   const name = (id: string, raw = false) => {
     const value = members.get(id) ?? t("team.former");
@@ -349,7 +405,7 @@ function TeamSessionView({
           title={t(item ? "team.threadPending" : "team.noThreads")}
           actions={
             !item && !canWrite ? (
-              <button type="button" className="btn" onClick={() => api.setRight(true)}>
+              <button type="button" className="btn" onClick={() => api.setRtab("files")}>
                 <Icon name="folder" cls="sm" />
                 {t("right.files")}
               </button>
@@ -393,6 +449,10 @@ function DraftCommands({
   const hidden = useTabHidden();
   const draft = useStore(session.drafts, (s) => s[target] ?? empty);
   const { item, workspace } = teamTarget(target);
+  const runtime = session.view.runtime;
+  const exec = useMemo(() => (runtime?.models.length ? runnerExecutor(runtime) : null), [runtime]);
+  const preferred = useStore(session.selections, (state) => state[workspace]);
+  const selection = runtime && preferred && allowsTeamSelection(runtime, preferred) ? preferred : undefined;
   const start = !item;
   const surface = useComposerSurface({ editorRef, fold: !start, getText: () => draft.text });
   const { previewMode, setPreviewMode } = surface;
@@ -404,7 +464,9 @@ function DraftCommands({
   const send = () => {
     if (!valid || locked) return;
     void submit(
-      item ? { type: "agent.send", threadId: item, text } : { type: "agent.create", workspaceId: workspace, text },
+      item
+        ? { type: "agent.send", threadId: item, text, ...(selection && { selection }) }
+        : { type: "agent.create", workspaceId: workspace, text, ...(selection && { selection }) },
     );
   };
   useEffect(() => {
@@ -489,16 +551,37 @@ function DraftCommands({
           </PermissionButton>
         ),
         executor: source && (
-          <ProfileButton
-            label={source.host.name}
-            data-tip={t("project.openWorkspace")}
-            aria-label={`${source.team} · ${source.host.name} · ${t("project.openWorkspace")}`}
-            onClick={(event) =>
-              api.overlays.menu(event.currentTarget, teamProjectActions(api, source).menu(), { align: "end" })
-            }
-          >
-            <Icon name="server" cls="sm" />
-          </ProfileButton>
+          <>
+            <ProfileButton
+              label={runtime?.executor ?? source.host.name}
+              data-tip={t("project.openWorkspace")}
+              aria-label={`${source.team} · ${source.host.name} · ${t("project.openWorkspace")}`}
+              onClick={(event) =>
+                api.overlays.menu(event.currentTarget, teamProjectActions(api, source).menu(), { align: "end" })
+              }
+            >
+              {runtime ? <ExecMark executor={runtime.executor} /> : <Icon name="server" cls="sm" />}
+            </ProfileButton>
+            {runtime && exec && (
+              <ModelChip
+                fixedCatalog
+                allowNativeDefault={runtime.model === null}
+                scopedCatalog
+                key={JSON.stringify(runtime)}
+                workspaceId={teamTab(source.id, workspace)}
+                exec={exec}
+                modelId={selection?.model ?? runtime.model}
+                effort={selection?.effort ?? null}
+                onPick={({ model, effort }) => {
+                  const live = currentTeamGrant(api, source.id, session);
+                  if (!live?.view.runtime || live.view.level !== "collaborate") return;
+                  const next = model ? { model, ...(effort && { effort }) } : undefined;
+                  if (next && !allowsTeamSelection(live.view.runtime, next)) return;
+                  session.selections.setState({ [workspace]: next });
+                }}
+              />
+            )}
+          </>
         ),
         submit: {
           sending: !!draft.busy,

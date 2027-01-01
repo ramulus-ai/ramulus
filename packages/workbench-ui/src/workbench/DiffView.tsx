@@ -47,6 +47,7 @@ import {
   SelectionHandoffBar,
 } from "./preview/SelectionHandoffBar.tsx";
 import { usePreviewKeyboard } from "./preview/use-preview-keyboard.ts";
+import { type SharedChanges, useTeamChanges } from "./teams/files.ts";
 import "./changes.css";
 import { type DiffHunk, parseUnifiedDiff } from "./preview/diff.ts";
 import { type DiffLayout, VirtualizedDiff, type VirtualizedDiffHandle } from "./preview/VirtualizedDiff.tsx";
@@ -62,7 +63,9 @@ export function DiffView({
   commit,
   paneId,
   hidden = false,
+  shared,
 }: {
+  shared?: Pick<SharedChanges, "access" | "live" | "add">;
   ws: string;
   path: string;
   area: ChangeArea;
@@ -75,18 +78,22 @@ export function DiffView({
   const tier = useFormTier();
   const env = useDeviceEnvironment();
   const t = useT();
+  const access = shared?.access;
   const isCommitDiff = Boolean(commit);
-  const openChangePlugins = useChangePlugins(isCommitDiff || hidden ? null : ws);
+  const openChangePlugins = useChangePlugins(access || isCommitDiff || hidden ? null : ws);
   const format = binaryFilePreview(path);
-  const binaryPreview = !isCommitDiff && !!format && format.mime !== "image/svg+xml";
+  const binaryPreview = !access && !isCommitDiff && !!format && format.mime !== "image/svg+xml";
   const isVirtualKb = env.input.keyboardMode === "virtual";
-  const workspace = useHostTree((s) => s.workspaces.find((w) => w.id === ws));
-  const connection = useHostTree((s) => host.connectionForWorkspace?.(ws) ?? s.connection);
-  const changesData = useHostTree((s) => (isCommitDiff ? null : (s.changesByWorkspace[ws]?.data ?? null)));
-  const live = connection === "live";
+  const workspace = useHostTree((s) => (access ? undefined : s.workspaces.find((w) => w.id === ws)));
+  const connection = useHostTree((s) => (access ? null : (host.connectionForWorkspace?.(ws) ?? s.connection)));
+  const live = shared?.live ?? connection === "live";
+  const teamChanges = useTeamChanges(access, !hidden, live);
+  const personalChanges = useHostTree((s) => (access || isCommitDiff ? null : s.changesByWorkspace[ws]?.data));
+  const changesData = access ? teamChanges.data : personalChanges;
   const unauthorized = connection === "unauthorized";
   const [mutating, setMutating] = useState(false);
   const canWrite =
+    !shared &&
     !isCommitDiff &&
     !workspace?.unavailable &&
     !workspace?.archived &&
@@ -95,12 +102,12 @@ export function DiffView({
     Boolean(host.client.stageChanges);
 
   useEffect(() => {
-    if (isCommitDiff || hidden || !live || workspace?.unavailable) return;
+    if (access || isCommitDiff || hidden || !live || workspace?.unavailable) return;
     const release = host.watchWorkspaceChanges?.(ws);
     // A restored tab can be the first Git reader, before the Changes sidebar mounts.
     if (binaryPreview) host.loadWorkspaceChanges(ws, { whileObserved: true });
     return release;
-  }, [binaryPreview, hidden, host, isCommitDiff, live, workspace?.unavailable, ws]);
+  }, [access, binaryPreview, hidden, host, isCommitDiff, live, workspace?.unavailable, ws]);
 
   useEffect(() => {
     // Warm the viewer alongside the patch, but wait for the patch before reading any file bytes.
@@ -164,22 +171,26 @@ export function DiffView({
   const prevEntry = currentIdx > 0 ? orderedFiles[currentIdx - 1] : null;
   const nextEntry = currentIdx >= 0 && currentIdx < orderedFiles.length - 1 ? orderedFiles[currentIdx + 1] : null;
 
+  const changeKey = useCallback(
+    (area: ChangeArea, path: string) => (access ? access.tabKey(path, area) : diffKey(ws, area, path)),
+    [access, ws],
+  );
   // When a file is toggled between staged/unstaged from the Changes sidebar, follow it smoothly
   // instead of stranding the open diff tab on "This change is no longer present."
   useEffect(() => {
     if (isCommitDiff || hidden || !changesData || hasCurrentArea || !hasOpposite) return;
-    api.replaceKey(diffKey(ws, area, path), diffKey(ws, oppositeArea, path));
-  }, [api, area, changesData, hasCurrentArea, hasOpposite, hidden, isCommitDiff, oppositeArea, path, ws]);
+    api.replaceKey(changeKey(area, path), changeKey(oppositeArea, path));
+  }, [api, area, changesData, hasCurrentArea, hasOpposite, hidden, isCommitDiff, oppositeArea, path, changeKey]);
 
-  const currentTabKey = commit ? commitDiffKey(ws, commit, path) : diffKey(ws, area, path);
+  const currentTabKey = commit ? commitDiffKey(ws, commit, path) : changeKey(area, path);
 
   const openChangedEntry = useCallback(
     (entry: { area: ChangeArea; path: string }) => {
-      const nextKey = commit ? commitDiffKey(ws, commit, entry.path) : diffKey(ws, entry.area, entry.path);
+      const nextKey = commit ? commitDiffKey(ws, commit, entry.path) : changeKey(entry.area, entry.path);
       if (paneId) api.replaceKey(currentTabKey, nextKey);
       else api.openTab(nextKey, { dest: api.ui.getState().dest === "companion" ? "companion" : "workbench" });
     },
-    [api, commit, currentTabKey, paneId, ws],
+    [api, commit, currentTabKey, paneId, ws, changeKey],
   );
 
   const defaultDiffLayout = useUi((s) => s.prefs.editor.diffLayout);
@@ -273,17 +284,19 @@ export function DiffView({
         : null
       : `diff:${ws}:${area}:${path}`;
   const resource = useHostResource<{ patch: string | null }>(
-    host,
+    access ?? host,
     diffResourceKey,
     (signal) =>
-      commit && host.client.workspaceCommitDiff
-        ? host.client.workspaceCommitDiff(ws, commit, path, signal)
-        : host.client.workspaceDiff(ws, path, area, signal),
+      access
+        ? access.connection.workspaceDiff(access.workspace, path, area, signal)
+        : commit && host.client.workspaceCommitDiff
+          ? host.client.workspaceCommitDiff(ws, commit, path, signal)
+          : host.client.workspaceDiff(ws, path, area, signal),
     {
       staleTimeMs: isCommitDiff ? 300_000 : DIFF_RESOURCE_STALE_MS,
       tags: diffTags,
       enabled: live && !hidden,
-      keepPreviousData: true,
+      keepPreviousData: !access,
     },
   );
 
@@ -322,7 +335,7 @@ export function DiffView({
       host.primeWorkspaceChanges?.(ws, fresh);
       const nowInOpposite = fresh.files.some((f) => f.area === oppositeArea && f.path === path);
       if (nowInOpposite) {
-        api.replaceKey(diffKey(ws, area, path), diffKey(ws, oppositeArea, path));
+        api.replaceKey(changeKey(area, path), changeKey(oppositeArea, path));
       } else {
         void resource.refresh(true);
       }
@@ -331,7 +344,7 @@ export function DiffView({
     } finally {
       setMutating(false);
     }
-  }, [api, area, canWrite, host, mutating, oppositeArea, path, resource.refresh, t, ws]);
+  }, [api, area, canWrite, changeKey, host, mutating, oppositeArea, path, resource.refresh, t, ws]);
 
   const discardCurrent = useCallback(async () => {
     if (!canWrite || mutating || area !== "unstaged" || !host.client.discardChanges) return;
@@ -361,13 +374,13 @@ export function DiffView({
 
   const openAtLine = useCallback(
     (line?: number) => {
-      if (line && line > 0) requestFileLine(ws, path, line);
-      api.openTab(fileKey(ws, path), {
+      if (!access && line && line > 0) requestFileLine(ws, path, line);
+      api.openTab(access ? access.tabKey(path) : fileKey(ws, path), {
         dest: api.ui.getState().dest === "companion" ? "companion" : "workbench",
         beside: paneId ? { paneId } : true,
       });
     },
-    [api, paneId, path, ws],
+    [api, paneId, path, ws, access],
   );
 
   const jumpHunk = (dir: -1 | 1) => {
@@ -564,6 +577,10 @@ export function DiffView({
   };
 
   const giveDiffToAgent = () => {
+    if (shared) {
+      shared.add?.(path);
+      return;
+    }
     if (!workspace || workspace.archived) return;
     const resolved = resolveHandoffTargets(api, ws, paneId);
     if (!resolved.defaultTarget) return;
@@ -590,15 +607,23 @@ export function DiffView({
 
   const handleSendHunk = useCallback(
     (hunk: DiffHunk, anchor: HTMLElement) => {
-      if (!canSendToAgent) return;
-      const resolved = resolveHandoffTargets(api, ws, paneId);
-      if (!resolved.defaultTarget) return;
+      if (!canSendToAgent && !shared?.add) return;
       const payload = buildDiffHunkSelection({
         sourceWorkspaceId: ws,
         path,
         hunk,
         sourceBranch: workspace?.branch ?? null,
       });
+      if (shared) {
+        shared.add?.(path, {
+          ...payload,
+          fromLine: payload.fromLine ?? 1,
+          toLine: payload.toLine ?? payload.fromLine ?? 1,
+        });
+        return;
+      }
+      const resolved = resolveHandoffTargets(api, ws, paneId);
+      if (!resolved.defaultTarget) return;
       const copyRef = formatSelectionCopyRef(payload);
       const items = buildSelectionTargetMenuItems({
         api,
@@ -621,16 +646,16 @@ export function DiffView({
       });
       if (items.length > 0) api.overlays.menu(anchor, items, { align: "end" });
     },
-    [api, canSendToAgent, paneId, path, t, workspace?.branch, ws],
+    [api, canSendToAgent, paneId, path, t, workspace?.branch, ws, shared],
   );
 
   const prefetchEntry = useCallback(
     (entry: { area: ChangeArea; path: string } | null | undefined) => {
-      if (!entry) return;
+      if (!entry || access) return;
       if (commit) prefetchWorkspaceCommitDiff(host, ws, commit, entry.path, { priority: "hover" });
       else prefetchWorkspaceDiff(host, ws, entry.area, entry.path, { priority: "hover" });
     },
-    [commit, host, ws],
+    [commit, host, ws, access],
   );
 
   // Quietly pre-warm ±1 adjacent files once the current diff settles so prev/next stepping feels instant over Relay.
@@ -694,11 +719,11 @@ export function DiffView({
         disabled: currentEntry?.status === "D",
         run: () => openAtLine(),
       },
-      ...(!commit && currentEntry?.status !== "D" ? fileRevealItems(api, ws, path) : []),
+      ...(!access && !commit && currentEntry?.status !== "D" ? fileRevealItems(api, ws, path) : []),
       {
         label: t("file.giveToAgent"),
         icon: "agent",
-        disabled: !workspace || workspace.archived,
+        disabled: shared ? !shared.add : !workspace || workspace.archived,
         run: giveDiffToAgent,
       },
       {
@@ -886,7 +911,7 @@ export function DiffView({
           data-tip={t("common.more")}
           aria-label={t("common.more")}
           aria-haspopup="menu"
-          onPointerEnter={() => prefetchWorkspaceFile(host, ws, path, { priority: "hover" })}
+          onPointerEnter={access ? undefined : () => prefetchWorkspaceFile(host, ws, path, { priority: "hover" })}
           onClick={(e) => openDiffMenu(e.currentTarget)}
         >
           <Icon name="more" cls="sm" />
@@ -976,7 +1001,7 @@ export function DiffView({
                 onSearchMatchesChange={handleMatchesChange}
                 onActiveHunkChange={setActiveHunk}
                 onOpenLine={openAtLine}
-                onSendHunk={canSendToAgent ? handleSendHunk : undefined}
+                onSendHunk={canSendToAgent || shared?.add ? handleSendHunk : undefined}
                 truncatedLabel={t("changes.diffLimited", { n: DISPLAY_LINES })}
               />
             ) : (

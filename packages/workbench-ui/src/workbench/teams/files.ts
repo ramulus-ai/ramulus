@@ -1,6 +1,7 @@
-import type { FileEntry } from "@ramulus/core";
+import type { ChangeArea, FileEntry } from "@ramulus/core";
 import { useEffect, useMemo, useState } from "react";
 import { useT } from "../../i18n.tsx";
+import { useHostResource } from "../../model/use-host-resource.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { focusComposerForTarget } from "../actions.tsx";
 import { appendQuote } from "../message-draft.ts";
@@ -39,17 +40,29 @@ export function teamFileHandoff(api: ShellApi, key: string, session: TeamSession
 // Shared paths only live in the grant's in-memory map. Dragging or restoring
 // a tab can expose an opaque reference, never a path or a personal file key.
 export function useTeamFiles(id: string, workspace: string, session: TeamSession | undefined) {
-  const { connection, paths, resources } = session ?? {};
+  const { connection, paths, refs, diffs, resources } = session ?? {};
+  const indexed = !!session?.view.capabilities?.tree;
+  const changes = !!session?.view.capabilities?.changes;
+  const gitDiff = !!session?.view.capabilities?.gitDiff;
   return useMemo(
     () =>
-      connection && paths && resources
+      connection && paths && refs && diffs && resources
         ? {
             resources,
-            tabKey(path: string) {
-              for (const [key, value] of paths)
-                if (value === path && teamTarget(key).workspace === workspace) return key;
+            connection,
+            workspace,
+            scope: teamTab(id, workspace),
+            indexed,
+            changes,
+            gitDiff,
+            tabKey(path: string, area?: ChangeArea) {
+              const key = JSON.stringify([workspace, path, area]);
+              const existing = refs.get(key);
+              if (existing) return existing;
               const ref = teamTab(id, workspace, `~${crypto.randomUUID()}`);
               paths.set(ref, path);
+              refs.set(key, ref);
+              if (area) diffs.set(ref, area);
               return ref;
             },
             async list(path: string, signal: AbortSignal): Promise<FileEntry[]> {
@@ -64,10 +77,55 @@ export function useTeamFiles(id: string, workspace: string, session: TeamSession
             errorText,
           }
         : undefined,
-    [connection, paths, resources, id, workspace],
+    [connection, paths, refs, diffs, resources, id, workspace, indexed, changes, gitDiff],
   );
 }
 
+export type SharedChanges = {
+  access: TeamFileAccess;
+  live: boolean;
+  read: ReturnType<typeof useTeamChanges>;
+  add: ReturnType<typeof teamFileHandoff>;
+  activePath: string | null;
+};
+
+export type TeamFileAccess = NonNullable<ReturnType<typeof useTeamFiles>>;
+
+export function useTeamIndex(access: TeamFileAccess | undefined, enabled: boolean, live: boolean) {
+  const t = useT();
+  const result = useHostResource(
+    access,
+    access?.indexed ? `tree:${access.workspace}` : null,
+    async (signal) => {
+      if (!access) throw new Error(t("team.disconnected"));
+      return access.connection.workspaceFiles(access.workspace, signal);
+    },
+    { enabled: enabled && live, formatError: (reason) => errorText(t, reason) },
+  );
+  return {
+    files: result.data?.files ?? null,
+    limited: !!result.data?.limited,
+    refreshing: result.refreshing,
+    live,
+    error: result.error ?? (!result.data && !live ? t("team.disconnected") : null),
+    retry: result.refresh,
+  };
+}
+
+export function useTeamChanges(access: TeamFileAccess | undefined, enabled: boolean, live: boolean) {
+  const t = useT();
+  return useHostResource(
+    access,
+    access?.changes ? `changes:${access.workspace}` : null,
+    async (signal) => {
+      if (!access) throw new Error(t("team.disconnected"));
+      return access.connection.workspaceChanges(access.workspace, signal);
+    },
+    { enabled: enabled && live, formatError: (reason) => errorText(t, reason) },
+  );
+}
+
+// Older Hosts only support directory reads.
 // Use the same directory keys and single-flight reads as the inspector. Only
 // descend into cached folders that are still reachable from the current root.
 export function useTeamFileSearch(
@@ -82,9 +140,10 @@ export function useTeamFileSearch(
   const t = useT();
   const [result, setResult] = useState<{ access: typeof access; files: FileEntry[] | null; error: string | null }>();
   const ready = enabled && !!workspace && !!session?.view.workspaces.some((ws) => ws.id === workspace);
+  const index = useTeamIndex(ready ? access : undefined, ready, live);
   const [attempt, retry] = useState(0);
   useEffect(() => {
-    if (!ready || !access) {
+    if (!ready || !access || access.indexed) {
       setResult(undefined);
       return;
     }
@@ -124,6 +183,7 @@ export function useTeamFileSearch(
       controller.abort();
     };
   }, [ready, access, prefix, live, attempt, t]);
+  if (ready && access?.indexed) return { ...index, access };
   const current = ready && result?.access === access ? result : undefined;
   return {
     files: current?.files ?? null,

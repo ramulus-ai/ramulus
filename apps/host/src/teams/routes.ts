@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { z } from "zod";
-import { teamFiles } from "./files.ts";
+import { teamChanges, teamDiff, teamFiles, teamTree } from "./files.ts";
 import type { TeamHost } from "./host.ts";
 import { requireTeam, TeamFault } from "./proofs.ts";
 
@@ -43,7 +43,7 @@ export function teamRoutes(team: TeamHost) {
     const op = TeamRead.parse(data);
     switch (op.type) {
       case "command":
-        return c.json(chats.execute(actor, op.commandId, op.command));
+        return c.json(await chats.execute(actor, op.commandId, op.command, () => policy.check(token, actor)));
       case "receipt":
         return c.json(chats.receipt(actor, op.commandId));
       case "snapshot": {
@@ -51,9 +51,21 @@ export function teamRoutes(team: TeamHost) {
         policy.check(token, actor);
         return c.json(view);
       }
+      case "tree":
+      case "changes":
+      case "diff":
       case "files": {
         const root = chats.root(op.workspaceId);
-        const files = await teamFiles(root, op.path);
+        if (op.type === "diff") requireTeam(policy.scope.gitDiff);
+        const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(15000)]);
+        const files =
+          op.type === "tree"
+            ? await teamTree(root, signal)
+            : op.type === "changes"
+              ? await teamChanges(root, signal)
+              : op.type === "diff"
+                ? await teamDiff(root, op.path, op.area, signal)
+                : await teamFiles(root, op.path);
         policy.check(token, actor);
         requireTeam(root === chats.root(op.workspaceId), 404);
         return c.json(files);

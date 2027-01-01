@@ -1,4 +1,5 @@
 import {
+  type ChangeArea,
   TEAM_ENDPOINT,
   TEAM_PROTOCOL,
   type TeamChange,
@@ -16,11 +17,15 @@ import {
   TeamSession,
   TeamSnapshot,
   TeamUpdate,
+  WorkspaceChanges,
+  WorkspaceDiff,
+  WorkspaceTree,
 } from "@ramulus/core";
 import { base64url, exportJWK, SignJWT } from "jose";
 import { z } from "zod";
 import { HostRequestError } from "./errors.ts";
 import { routeUnavailable, selectAutomaticHostRoute, verifyHostIdentityProof } from "./remote-host.ts";
+import { projectWorkspaceTree } from "./workspace-files.ts";
 
 const payloadHash = async (text: string) =>
   base64url.encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))));
@@ -207,6 +212,12 @@ export function createTeamConnection(
     snapshot: (after?: string, signal?: AbortSignal) => request({ type: "snapshot", after }, TeamSnapshot, signal),
     files: (workspaceId: string, path: string, signal?: AbortSignal) =>
       request({ type: "files", workspaceId, path }, TeamFiles, signal),
+    workspaceFiles: (workspaceId: string, signal?: AbortSignal) =>
+      request({ type: "tree", workspaceId }, WorkspaceTree, signal).then(projectWorkspaceTree),
+    workspaceChanges: (workspaceId: string, signal?: AbortSignal) =>
+      request({ type: "changes", workspaceId }, WorkspaceChanges, signal),
+    workspaceDiff: (workspaceId: string, path: string, area: ChangeArea, signal?: AbortSignal) =>
+      request({ type: "diff", workspaceId, path, area }, WorkspaceDiff, signal),
     receipt: (commandId: string) => request({ type: "receipt", commandId }, TeamReceipt),
     command: async (command: TeamCommand, commandId: string = crypto.randomUUID()) => {
       try {

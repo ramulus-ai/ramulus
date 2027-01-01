@@ -99,6 +99,9 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
   const connection: TeamConnection = {
     activeOrigin: undefined,
     connect: vi.fn(),
+    workspaceChanges: vi.fn(),
+    workspaceDiff: vi.fn(),
+    workspaceFiles: vi.fn(),
     snapshot: vi.fn(),
     files: vi.fn(async (_id: string, path: string) =>
       path ? { text: "File contents", entries: [] } : { text: null, entries: [{ name: "notes.md", directory: false }] },
@@ -142,7 +145,13 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
     <I18nProvider i18n={i18n}>
       <ShellContext.Provider value={api}>
         <UiContext.Provider value={api.ui}>
-          <TeamTab key={key} tabKey={key} />
+          {view.runtime ? (
+            <OverlayProvider>
+              <TeamTab key={key} tabKey={key} />
+            </OverlayProvider>
+          ) : (
+            <TeamTab key={key} tabKey={key} />
+          )}
           {files && <WorkbenchRight activeKey={key} seat="dock" tab="files" />}
         </UiContext.Provider>
       </ShellContext.Provider>
@@ -437,14 +446,10 @@ it("keeps queue actions under the initiator's message and out of other members' 
   );
 });
 
-it("keeps the same inspector and files tab when the grant limits the available panels", () => {
+it("uses the same four inspector panels for all conversations", () => {
   const dest = workbenchDest();
-  const scoped = dest.rightForTab?.(active);
-  expect(scoped?.Render).toBe(dest.right?.Render);
-  expect(scoped?.tabs).toBe(dest.right?.tabs);
-  expect(scoped?.only?.id).toBe("files");
-  expect(rtabOf({ ...dest, right: scoped! }, "changes")).toBe("files");
-  expect(rtabOf(dest, "changes")).toBe("changes");
+  expect(dest.right?.tabs.map((tab) => tab.id)).toEqual(["files", "changes", "sessions", "tree"]);
+  for (const tab of dest.right!.tabs) expect(rtabOf(dest, tab.id)).toBe(tab.id);
 });
 
 it("shares the editor menu and send shortcut without offering personal tools", () => {
@@ -468,6 +473,65 @@ it("shares the editor menu and send shortcut without offering personal tools", (
   expect(queue.getAttribute("data-kbd")).toBe("↵");
   expect(queue.closest(".composer")).toBe(editor.closest(".composer"));
   expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("shares the recursive index between the file inspector and mentions without expanding a directory", async () => {
+  const { api, connection, session, go, openTab } = renderWorkspace("one", "collaborate");
+  session.view.capabilities = { tree: true, changes: true, gitDiff: false };
+  vi.mocked(connection.workspaceFiles).mockResolvedValue({
+    files: [{ kind: "file", name: "Guide.md", path: "docs/Guide.md", size: null }],
+    limited: false,
+  });
+  vi.mocked(connection.workspaceChanges).mockResolvedValue({ branch: "main", files: [] });
+  go(active, true);
+  await screen.findByRole("treeitem", { name: "notes.md" });
+  expect(connection.workspaceFiles).not.toHaveBeenCalled();
+  const filter = screen.getByRole("textbox", { name: api.t("right.filesFilter") });
+  fireEvent.change(filter, { target: { value: "guide" } });
+  fireEvent.click(await screen.findByRole("treeitem", { name: "docs/Guide.md" }));
+  const key = openTab.mock.calls.at(-1)?.[0];
+  expect(key).toMatch(/^team:id:w:~/);
+  expect(key).not.toContain("Guide");
+  expect(session.paths.get(key)).toBe("docs/Guide.md");
+  fireEvent.click(document.querySelector("[data-composer-mention]")!);
+  fireEvent.click(await screen.findByRole("option"));
+  expect(session.drafts.getState()[active]?.text.trim()).toBe("@docs/Guide.md");
+  expect(connection.workspaceFiles).toHaveBeenCalledExactlyOnceWith("w", expect.anything());
+  expect(connection.workspaceChanges).toHaveBeenCalledTimes(1);
+  expect(connection.files).toHaveBeenCalledTimes(1);
+});
+
+it("sends only a choice still offered by the shared runner and keeps it out of other workspaces", async () => {
+  const { connection, session, go } = renderWorkspace("one", "collaborate");
+  const selection = { model: "review", effort: "high" };
+  session.view.runtime = {
+    executor: "codex",
+    model: "normal",
+    models: [{ id: "normal" }, { id: "review", efforts: ["high"] }],
+  };
+  act(() => session.selections.setState({ w: selection }));
+  go(draftKey);
+  expect(document.querySelector(".composer .chip.model")?.textContent).toContain("review");
+  writeDraft(screen.getByRole("textbox"), "Check");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() =>
+    expect(connection.command).toHaveBeenCalledWith(
+      { type: "agent.create", workspaceId: "w", text: "Check", selection },
+      expect.any(String),
+    ),
+  );
+  go(teamTab("id", "design"));
+  expect(document.querySelector(".composer .chip.model")?.textContent).toContain("normal");
+  session.view.runtime.models = [{ id: "normal" }];
+  go(draftKey);
+  writeDraft(screen.getByRole("textbox"), "Again");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() =>
+    expect(connection.command).toHaveBeenLastCalledWith(
+      { type: "agent.create", workspaceId: "w", text: "Again" },
+      expect.any(String),
+    ),
+  );
 });
 
 it("offers loaded workspace files through the same picker without a second directory read", async () => {

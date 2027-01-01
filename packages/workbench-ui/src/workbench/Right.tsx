@@ -11,6 +11,7 @@ import {
   type Agent,
   type AgentContextView,
   type Assignment,
+  type ChangedFile,
   type FileEntry,
   formatNativeSessionUri,
   type Workspace,
@@ -85,6 +86,7 @@ import {
   resolveAgentAuth,
 } from "./model/agent-auth.ts";
 import { buildAgentOwnershipIndex, formatWorktreeOwnershipTooltip } from "./model/agent-ownership.ts";
+import { requestConversationJump } from "./model/conversation-jump.ts";
 import { findWorktreeFamily } from "./model/file-navigation.ts";
 import { scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
 import {
@@ -102,8 +104,15 @@ import { PERM_ICON } from "./PermPicker.tsx";
 import { fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
-import { teamFileHandoff, useTeamFiles } from "./teams/files.ts";
+import { type SharedChanges, teamFileHandoff, useTeamChanges, useTeamFiles, useTeamIndex } from "./teams/files.ts";
+import {
+  type SharedInspector,
+  sharedRuntimeLabel,
+  teamConversation,
+  teamConversationMenu,
+} from "./teams/navigation.ts";
 import { teamTab, teamTarget, useTeamSource } from "./teams/sessions.ts";
+import { CreatorMark } from "./teams/TeamMarks.tsx";
 
 const MAX_PENDING_FILE_PATHS = 256;
 const REVEAL_REVALIDATE_DELAY_MS = 180;
@@ -148,38 +157,60 @@ type InspectorProps = {
 };
 
 export const WorkbenchRight = memo(function WorkbenchRight(props: InspectorProps) {
-  const { activeKey, seat, visible = true } = props;
+  const { activeKey, seat, visible = true, tab } = props;
   const source = useTeamSource(activeKey);
   const { id, workspace } = teamTarget(activeKey);
   const api = useShell();
   const session = source?.session;
   const access = useTeamFiles(id, workspace, session);
+  const live = !!session && !source?.offline;
+  const space = session?.view.workspaces.find((ws) => ws.id === workspace);
+  const read = useTeamChanges(space ? access : undefined, visible && (tab === "files" || tab === "changes"), live);
   const t = useT();
   if (!activeKey?.startsWith("team:")) return <WorkspaceControls {...props} />;
-  const space = session?.view.workspaces.find((ws) => ws.id === workspace);
   if (!source || !session || !space || !access)
     return <div className="empty-note">{t(source?.connecting ? "team.loading" : "team.disconnected")}</div>;
   const { authorityId, level, sharingRevision } = session.view;
   const scope = teamTab(id, workspace);
+  const members = new Map(session.view.members.map((member) => [member.memberId, member.name]));
+  const rows = session.view.threads
+    .filter((thread) => thread.workspaceId === workspace)
+    .map((thread) =>
+      teamConversation(
+        source,
+        session.view,
+        space,
+        thread,
+        members.get(thread.createdByMemberId) ?? t("team.former"),
+        t("team.thread"),
+      ),
+    );
+  const current = session.paths.has(activeKey) ? session.lastDraft.get(workspace) : activeKey;
+  const add = teamFileHandoff(api, activeKey, session);
+  const activePath = session.paths.get(activeKey) ?? null;
   return (
     <InspectorPanels
       key={JSON.stringify([scope, authorityId, sharingRevision, level])}
-      tab="files"
+      tab={tab}
+      shared={{ changes: { access, read, live, add, activePath }, rows, current, source, workspace }}
       visible={visible}
       name={space.name}
       description={`${source.team} / ${source.host.name}`}
       badges={
-        <span className="ref">
-          <Icon name="read" cls="xs" />
-          {t("team.read")}
-        </span>
+        read.data?.branch ? (
+          <span className="ref">
+            <Icon name="branch" />
+            <span>{read.data.branch}</span>
+          </span>
+        ) : undefined
       }
       files={{
         wsId: scope,
         access,
-        live: !source.offline,
-        add: teamFileHandoff(api, activeKey, session),
-        activeFilePath: session.paths.get(activeKey) ?? null,
+        live,
+        add,
+        changedFiles: read.data?.files,
+        activeFilePath: activePath,
         overlay: seat !== "dock",
       }}
     />
@@ -569,6 +600,7 @@ function InspectorPanels({
   name,
   description,
   workspace,
+  shared,
   files,
   badges,
   banner,
@@ -577,6 +609,7 @@ function InspectorPanels({
   visible: boolean;
   name: string;
   description: string;
+  shared?: SharedInspector & { changes: SharedChanges };
   workspace?: { ws: Workspace; wsRemote: boolean; activeAgentId: string | null; activeDiffKey: string | null };
   files: Omit<WorkspaceFilesProps, "visible"> | Omit<RestrictedFilesProps, "visible">;
   badges?: ReactNode;
@@ -660,33 +693,39 @@ function InspectorPanels({
             key: "files",
             render: (panelVisible) => <FilesPanel {...files} visible={panelVisible} />,
           },
-          ...(workspace ? additionalPanels(workspace, files.overlay) : []),
+          {
+            key: "changes",
+            render: (panelVisible) => {
+              if (shared && !shared.changes.access.changes)
+                return <div className="empty-note">{t("team.oldHost")}</div>;
+              return (
+                <ChangesPanel
+                  workspace={workspace?.ws}
+                  shared={shared?.changes}
+                  activeKey={workspace?.activeDiffKey ?? null}
+                  overlay={files.overlay}
+                  visible={panelVisible}
+                />
+              );
+            },
+          },
+          {
+            key: "sessions",
+            render: (panelVisible) => <SessionsPanel ws={workspace?.ws} shared={shared} visible={panelVisible} />,
+          },
+          {
+            key: "tree",
+            render: (panelVisible) =>
+              shared ? (
+                <SharedStructure {...shared} />
+              ) : (
+                <AgentStructure activeAgentId={workspace?.activeAgentId ?? null} visible={panelVisible} />
+              ),
+          },
         ]}
       />
     </div>
   );
-}
-
-function additionalPanels(
-  { ws, activeAgentId, activeDiffKey }: { ws: Workspace; activeAgentId: string | null; activeDiffKey: string | null },
-  overlay: boolean,
-) {
-  return [
-    {
-      key: "changes",
-      render: (panelVisible: boolean) => (
-        <ChangesPanel workspace={ws} activeKey={activeDiffKey} overlay={overlay} visible={panelVisible} />
-      ),
-    },
-    {
-      key: "sessions",
-      render: (panelVisible: boolean) => <SessionsPanel ws={ws} visible={panelVisible} />,
-    },
-    {
-      key: "tree",
-      render: (panelVisible: boolean) => <AgentStructure activeAgentId={activeAgentId} visible={panelVisible} />,
-    },
-  ] as const;
 }
 
 function isExpandedPath(path: string, open: Record<string, boolean>, prefix: string): boolean {
@@ -719,6 +758,7 @@ type WorkspaceFilesProps = FilePanelBase & {
   onSendToChat?: ((entry: FileEntry) => void) | undefined;
 };
 type RestrictedFilesProps = FilePanelBase & {
+  changedFiles: ChangedFile[] | undefined;
   add: ReturnType<typeof teamFileHandoff>;
   access: NonNullable<ReturnType<typeof useTeamFiles>>;
   live: boolean;
@@ -748,9 +788,13 @@ function fileChatItems(
 function ReadOnlyFiles(props: RestrictedFilesProps) {
   const api = useShell();
   const { tree, openItems } = useDirectoryTree(props, props.access, props.live);
+  const search = useTeamIndex(props.access, props.visible && !!tree.model.needle, props.live);
+  const statuses = useGitStatuses(props.changedFiles);
   return (
     <FileTreePanel
       {...tree}
+      index={props.access.indexed ? search : undefined}
+      statuses={statuses}
       buildMenuItems={(entry) => [
         ...fileChatItems(
           api,
@@ -770,7 +814,7 @@ function ReadOnlyFiles(props: RestrictedFilesProps) {
 }
 
 // Each source owns its directory cache. A restricted listing has no personal
-// change subscription, persisted expansion state or workspace index.
+// change subscription or persisted expansion state.
 function useDirectoryTree(
   { wsId, visible, activeFilePath, overlay }: FilePanelBase,
   source: HostStore | RestrictedFilesProps["access"],
@@ -818,7 +862,7 @@ function useDirectoryTree(
   const refreshAfterRead = useRef(new Set<string>());
   const subsRef = useRef<Map<string, () => void>>(new Map());
   const mountedRef = useRef(true);
-  const model = useFileTree(dirs, open, dirPrefix, !!host);
+  const model = useFileTree(dirs, open, dirPrefix, !!host || !!access?.indexed);
   // Never commit rows (or a deferred search) from the previous checkout
   // under the incoming branch name. Keep the panel and filter input mounted.
   const sameScope = dirScope.host === host && dirScope.wsId === wsId;
@@ -1194,6 +1238,14 @@ function useDirectoryTree(
   };
 }
 
+function useGitStatuses(changedFiles: ChangedFile[] | null | undefined) {
+  return useMemo(() => {
+    const map = new Map<string, GitFileStatus>();
+    for (const row of changedFiles ?? [])
+      if (!map.has(row.path) || row.area === "unstaged") map.set(row.path, row.status);
+    return map;
+  }, [changedFiles]);
+}
 function WorkspaceFiles({
   wsId,
   wsPath,
@@ -1223,13 +1275,7 @@ function WorkspaceFiles({
   const hasWriteAccess = !unavailable && !archived && (host.canWriteWorkspace?.(wsId) ?? true);
   const canWrite = hasWriteAccess && connection === "live";
 
-  const gitStatusByPath = useMemo(() => {
-    const map = new Map<string, GitFileStatus>();
-    for (const row of changedFiles ?? []) {
-      if (!map.has(row.path) || row.area === "unstaged") map.set(row.path, row.status);
-    }
-    return map;
-  }, [changedFiles]);
+  const gitStatusByPath = useGitStatuses(changedFiles);
 
   useEffect(() => {
     if (visible) scheduleWorkbenchIdlePrewarm({ files: true });
@@ -1764,66 +1810,20 @@ const AgentStructure = memo(function AgentStructure({
   const forks = agents.filter((other) => !other.archived && other.forkOf === a.id);
 
   const execTokens = [label.execName(a.executor), a.model, a.effort].filter((v): v is string => Boolean(v));
-  const execParts = execTokens.join(" · ");
-  const execLead = execTokens.slice(0, -1).join(" · ");
-  const execTail = execTokens[execTokens.length - 1] ?? "";
 
   return (
     <div className="struct-scroll">
-      <section
-        className="struct-card struct-hero"
-        aria-label={a.title}
-        draggable
-        onDragStart={(ev) => ev.dataTransfer.setData(TAB_DRAG_TYPE, agentKey(a.id))}
-        onContextMenu={(ev) => {
-          ev.preventDefault();
-          openAgentMenu(a, ev.currentTarget, { x: ev.clientX, y: ev.clientY });
-        }}
-      >
-        <div className="struct-hero-top">
-          <span className="struct-hero-mark" aria-hidden="true">
-            <AgentMark agent={a} label={label.mark(a)} stateLabel={label.state(a)} />
-          </span>
-          <div className="struct-hero-copy">
-            <h3 className="struct-hero-title" title={a.title}>
-              {a.title}
-            </h3>
-            <div className="struct-hero-sub">
-              <span className="struct-hero-exec" title={execParts}>
-                {execLead ? `${execLead} · ` : ""}
-                <span className="struct-hero-exec-tail">
-                  {execTail}
-                  {a.executor !== "ramulus" ? (
-                    <span
-                      className="struct-info-hint"
-                      data-tip={t("right.externalNote")}
-                      title={t("right.externalNote")}
-                    >
-                      <Icon name="info" cls="xs" />
-                    </span>
-                  ) : null}
-                </span>
-              </span>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="ibtn sm struct-hero-more"
-            aria-label={t("agent.actions")}
-            aria-haspopup="menu"
-            data-tip={t("agent.actions")}
-            onClick={(ev) => openAgentMenu(a, ev.currentTarget)}
-          >
-            <Icon name="more" cls="sm" />
-          </button>
-        </div>
-
-        <div className="struct-hero-pills">
-          <span className="struct-status-pill" data-tone={statusTone}>
-            <span className="struct-status-dot" aria-hidden="true" />
-            <span>{label.state(a)}</span>
-          </span>
-          {originAgent ? (
+      <StructureHero
+        title={a.title}
+        execTokens={execTokens}
+        external={a.executor !== "ramulus"}
+        tabKey={agentKey(a.id)}
+        mark={<AgentMark agent={a} label={label.mark(a)} stateLabel={label.state(a)} />}
+        state={label.state(a)}
+        statusTone={statusTone}
+        onMenu={(anchor, point) => openAgentMenu(a, anchor, point)}
+        origin={
+          originAgent ? (
             <button
               type="button"
               className="struct-origin-pill is-link"
@@ -1838,9 +1838,9 @@ const AgentStructure = memo(function AgentStructure({
             <span className="struct-origin-pill" title={delegatedByTitle ? originText : t("right.whyRoot")}>
               <span className="ell">{originText}</span>
             </span>
-          )}
-        </div>
-
+          )
+        }
+      >
         <div className="struct-hero-refs">
           {entityCopyItems(api, { kind: "agent", agentId: a.id }).map((item) => (
             <button
@@ -1887,35 +1887,28 @@ const AgentStructure = memo(function AgentStructure({
             <Icon name="chev" cls="xs struct-inspect-chev" />
           </button>
         </div>
-      </section>
+      </StructureHero>
 
       {showTreeCard ? (
-        <section className="struct-card struct-tree-card" aria-label={t("right.treeSection")}>
-          <div className="struct-card-head">
-            <Icon name="tree" cls="xs" />
-            <strong>{t("right.treeSection")}</strong>
-            <span className="struct-count-pill num">{rows.length}</span>
-            {relatedAsgn ? (
-              <button
-                type="button"
-                className="struct-head-btn"
-                onClick={() => api.openTab(graphKey(relatedAsgn.coordinationId), { dest: "workbench", beside: true })}
-              >
-                <Icon name="diagram" cls="xs" />
-                <span>{t("right.openGraph")}</span>
-                <Icon name="arrowDiag" cls="xs" />
-              </button>
-            ) : null}
-          </div>
-          <div
-            className="ftree struct-tree"
-            role="tree"
-            aria-label={t("right.structure")}
-            onKeyDown={(ev) => treeKeyDown(ev)}
-          >
-            {rows}
-          </div>
-        </section>
+        <StructureTree
+          rows={rows}
+          action={
+            <>
+              {" "}
+              {relatedAsgn ? (
+                <button
+                  type="button"
+                  className="struct-head-btn"
+                  onClick={() => api.openTab(graphKey(relatedAsgn.coordinationId), { dest: "workbench", beside: true })}
+                >
+                  <Icon name="diagram" cls="xs" />
+                  <span>{t("right.openGraph")}</span>
+                  <Icon name="arrowDiag" cls="xs" />
+                </button>
+              ) : null}{" "}
+            </>
+          }
+        />
       ) : null}
 
       {owned.length > 0 ? (
@@ -2235,6 +2228,210 @@ const AgentStructure = memo(function AgentStructure({
   );
 });
 
+function SharedStructure({ rows, current }: SharedInspector) {
+  const api = useShell(),
+    t = useT();
+  const row = rows.find((r) => r.id === current);
+  const [selected, select] = useState<string | null>(null);
+  if (!row)
+    return (
+      <EmptyState
+        surface="rail"
+        scene="conversation"
+        title={t("right.structureEmptyTitle")}
+        body={t("right.structureEmpty")}
+      />
+    );
+  const menu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
+    api.overlays.menu(anchor, teamConversationMenu(api, row), { ...(point ? { point } : { align: "end" }) });
+  const state = t(row.attention ? attentionKey(row.attention) : stateKey(row.state));
+  const tabKey = row.id;
+  const mark = <CreatorMark row={row} state={state} />;
+  const nodes: ReactNode[] = [];
+  const children = new Map(
+    row.thread.turns.flatMap((turn, i) =>
+      (turn.children ?? []).map((child) => [child.id, { ...child, turnIndex: i + 1 }] as const),
+    ),
+  );
+  const byParent = new Map<string | null, string[]>();
+  for (const child of children.values()) {
+    const parent = child.parent && children.has(child.parent) ? child.parent : null;
+    const group = byParent.get(parent);
+    if (group) group.push(child.id);
+    else byParent.set(parent, [child.id]);
+  }
+  const seen = new Set<string>();
+  function append(id: string | null, depth: number) {
+    for (const key of byParent.get(id) ?? []) {
+      const child = children.get(key);
+      if (!child || seen.has(key)) continue;
+      seen.add(child.id);
+      nodes.push(
+        <StructureRow
+          key={child.id}
+          tabKey={tabKey}
+          agent={{
+            title: child.title || t("team.child"),
+            state: child.status === "completed" ? "done" : child.status,
+            attention: null,
+          }}
+          current={selected === child.id}
+          depth={depth}
+          mark={<Icon name="agent" cls="sm" />}
+          onSelect={() => {
+            select(child.id);
+            api.openTab(tabKey, { dest: "workbench" });
+            requestConversationJump({ agentId: tabKey, targetPane: api.group().focus, turnIndex: child.turnIndex });
+          }}
+        />,
+      );
+      append(child.id, depth + 1);
+    }
+  }
+  append(null, 1);
+  for (const child of children.values()) if (!seen.has(child.id)) append(child.parent, 1);
+  nodes.unshift(
+    <StructureRow
+      key={row.id}
+      agent={row}
+      tabKey={row.id}
+      mark={mark}
+      depth={0}
+      current={!selected || !children.has(selected)}
+      onOpenMenu={menu}
+      onSelect={() => {
+        select(null);
+        api.openTab(row.id, { dest: "workbench" });
+      }}
+    />,
+  );
+  return (
+    <div className="struct-scroll">
+      <StructureHero
+        title={row.title}
+        mark={mark}
+        state={state}
+        tabKey={row.id}
+        execTokens={sharedRuntimeLabel(row)}
+        external
+        statusTone={
+          row.attention ? "attention" : row.state === "running" ? "running" : row.state === "done" ? "ok" : "error"
+        }
+        onMenu={menu}
+        origin={<span className="struct-origin-pill">{t("team.by", { name: row.author })}</span>}
+      />
+      {nodes.length > 1 && <StructureTree rows={nodes} />}
+    </div>
+  );
+}
+
+function StructureHero({
+  title,
+  tabKey,
+  mark,
+  execTokens,
+  external,
+  state,
+  statusTone,
+  origin,
+  onMenu,
+  children,
+}: {
+  title: string;
+  tabKey: string;
+  mark: ReactNode;
+  execTokens: string[];
+  external: boolean;
+  state: string;
+  statusTone: string;
+  origin: ReactNode;
+  onMenu: (anchor: HTMLElement, point?: { x: number; y: number }) => void;
+  children?: ReactNode;
+}) {
+  const t = useT();
+  const execParts = execTokens.join(" · ");
+  const execLead = execTokens.slice(0, -1).join(" · ");
+  const execTail = execTokens[execTokens.length - 1] ?? "";
+
+  return (
+    <section
+      className="struct-card struct-hero"
+      aria-label={title}
+      draggable
+      onDragStart={(ev) => ev.dataTransfer.setData(TAB_DRAG_TYPE, tabKey)}
+      onContextMenu={(ev) => {
+        ev.preventDefault();
+        onMenu(ev.currentTarget, { x: ev.clientX, y: ev.clientY });
+      }}
+    >
+      <div className="struct-hero-top">
+        <span className="struct-hero-mark" aria-hidden="true">
+          {mark}
+        </span>
+        <div className="struct-hero-copy">
+          <h3 className="struct-hero-title" title={title}>
+            {title}
+          </h3>
+          <div className="struct-hero-sub">
+            <span className="struct-hero-exec" title={execParts}>
+              {execLead ? `${execLead} · ` : ""}
+              <span className="struct-hero-exec-tail">
+                {execTail}
+                {external ? (
+                  <span className="struct-info-hint" data-tip={t("right.externalNote")} title={t("right.externalNote")}>
+                    <Icon name="info" cls="xs" />
+                  </span>
+                ) : null}
+              </span>
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="ibtn sm struct-hero-more"
+          aria-label={t("agent.actions")}
+          aria-haspopup="menu"
+          data-tip={t("agent.actions")}
+          onClick={(ev) => onMenu(ev.currentTarget)}
+        >
+          <Icon name="more" cls="sm" />
+        </button>
+      </div>
+
+      <div className="struct-hero-pills">
+        <span className="struct-status-pill" data-tone={statusTone}>
+          <span className="struct-status-dot" aria-hidden="true" />
+          <span>{state}</span>
+        </span>
+
+        {origin}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function StructureTree({ rows, action }: { rows: ReactNode[]; action?: ReactNode }) {
+  const t = useT();
+  return (
+    <section className="struct-card struct-tree-card" aria-label={t("right.treeSection")}>
+      <div className="struct-card-head">
+        <Icon name="tree" cls="xs" />
+        <strong>{t("right.treeSection")}</strong>
+        <span className="struct-count-pill num">{rows.length}</span>
+        {action}
+      </div>
+      <div
+        className="ftree struct-tree"
+        role="tree"
+        aria-label={t("right.structure")}
+        onKeyDown={(ev) => treeKeyDown(ev)}
+      >
+        {rows}
+      </div>
+    </section>
+  );
+}
 const StructureAgentRow = memo(function StructureAgentRow({
   agent: x,
   depth: d,
@@ -2252,6 +2449,40 @@ const StructureAgentRow = memo(function StructureAgentRow({
   label: ReturnType<typeof useAgentLabel>;
   onOpenMenu: (agent: Agent, anchor: HTMLElement, point?: { x: number; y: number }) => void;
 }) {
+  return (
+    <StructureRow
+      agent={x}
+      tabKey={agentKey(x.id)}
+      depth={d}
+      current={current}
+      menuOpen={menuOpen}
+      branch={branch}
+      mark={<AgentMark agent={x} label={label.mark(x)} stateLabel={label.state(x)} />}
+      onOpenMenu={(anchor, point) => onOpenMenu(x, anchor, point)}
+    />
+  );
+});
+function StructureRow({
+  agent: x,
+  tabKey,
+  depth: d,
+  current,
+  menuOpen,
+  branch,
+  mark,
+  onOpenMenu,
+  onSelect,
+}: {
+  agent: Pick<Agent, "title" | "state" | "attention"> & { archived?: boolean };
+  tabKey: string;
+  depth: number;
+  current: boolean;
+  menuOpen?: boolean;
+  branch?: string | null;
+  mark: ReactNode;
+  onOpenMenu?: (anchor: HTMLElement, point?: { x: number; y: number }) => void;
+  onSelect?: () => void;
+}) {
   const api = useShell();
   const t = useT();
   const rowRef = useRef<HTMLDivElement>(null);
@@ -2260,16 +2491,16 @@ const StructureAgentRow = memo(function StructureAgentRow({
   const longPress = useTouchDragLongPress({
     dragToward: "left",
     getDragPayload: () => ({
-      tabKey: agentKey(x.id),
+      tabKey: tabKey,
       title: x.title,
       fromPaneId: null,
-      mention: parseTabKeyMention(agentKey(x.id), api.host.getState()),
+      mention: tabKey.startsWith("team:") ? null : parseTabKeyMention(tabKey, api.host.getState()),
       origin: "right-sheet",
     }),
     onLongPress: ({ x: px, y: py }) => {
       const el = rowRef.current;
       if (!el) return;
-      onOpenMenu(x, el, { x: px, y: py });
+      onOpenMenu?.(el, { x: px, y: py });
     },
     haptic: (cue) => triggerHaptic(api.platform, api.ui, cue),
   });
@@ -2288,7 +2519,7 @@ const StructureAgentRow = memo(function StructureAgentRow({
       aria-level={d + 1}
       aria-current={current ? true : undefined}
       draggable
-      onDragStart={(ev) => ev.dataTransfer.setData(TAB_DRAG_TYPE, agentKey(x.id))}
+      onDragStart={(ev) => ev.dataTransfer.setData(TAB_DRAG_TYPE, tabKey)}
       onPointerDown={(ev) => {
         if ((ev.target as Element | null)?.closest(".frow-acts")) return;
         longPress.onPointerDown(ev);
@@ -2298,24 +2529,24 @@ const StructureAgentRow = memo(function StructureAgentRow({
       onPointerCancel={longPress.onPointerCancel}
       onClick={(ev) => {
         if ((ev.target as Element).closest(".frow-acts")) return;
-        api.openTab(agentKey(x.id), { dest: "workbench", beside: true });
+        if (onSelect) onSelect();
+        else api.openTab(tabKey, { dest: "workbench", beside: true });
       }}
       onContextMenu={(ev) => {
         ev.preventDefault();
-        onOpenMenu(x, ev.currentTarget, { x: ev.clientX, y: ev.clientY });
+        onOpenMenu?.(ev.currentTarget, { x: ev.clientX, y: ev.clientY });
       }}
       onKeyDown={(ev) => {
         if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
-          api.openTab(agentKey(x.id), { dest: "workbench", beside: true });
+          if (onSelect) onSelect();
+          else api.openTab(tabKey, { dest: "workbench", beside: true });
         }
       }}
     >
       <TreeGuides visualDepth={visualDepth} />
       <span className="row-pill">
-        <span className="id">
-          <AgentMark agent={x} label={label.mark(x)} stateLabel={label.state(x)} />
-        </span>
+        <span className="id">{mark}</span>
         <span className="lbl">
           <span className="t" title={x.title}>
             {x.title}
@@ -2334,22 +2565,24 @@ const StructureAgentRow = memo(function StructureAgentRow({
             t(stateKey(x.state))
           )}
         </span>
-        <span className="frow-acts">
-          <button
-            type="button"
-            className="ibtn sm"
-            tabIndex={-1}
-            aria-label={t("agent.actions")}
-            aria-haspopup="menu"
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onOpenMenu(x, ev.currentTarget);
-            }}
-          >
-            <Icon name="more" cls="sm" />
-          </button>
-        </span>
+        {onOpenMenu && (
+          <span className="frow-acts">
+            <button
+              type="button"
+              className="ibtn sm"
+              tabIndex={-1}
+              aria-label={t("agent.actions")}
+              aria-haspopup="menu"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onOpenMenu?.(ev.currentTarget);
+              }}
+            >
+              <Icon name="more" cls="sm" />
+            </button>
+          </span>
+        )}
       </span>
     </div>
   );
-});
+}

@@ -28,7 +28,7 @@ import {
 import { monogramOf } from "./browser/model.ts";
 import { InspectorLoading } from "./InspectorLoading.tsx";
 import { agentKey, keyArg, keyType, termKey } from "./keys.ts";
-import { useAgentLabel } from "./labels.ts";
+import { attentionKey, stateKey, useAgentLabel } from "./labels.ts";
 import { buildAgentOwnershipIndex } from "./model/agent-ownership.ts";
 import {
   collectUnboundRuntimeSessions,
@@ -38,6 +38,13 @@ import {
   sortRuntimeSessions,
 } from "./model/runtime-sessions.ts";
 import { openWebLink } from "./model/web-links.ts";
+import {
+  type SharedInspector,
+  sharedRun,
+  sharedRuntimeLabel,
+  teamConversationMenu,
+  teamWorkspaceActions,
+} from "./teams/navigation.ts";
 
 function serverOriginKey(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null;
@@ -170,7 +177,156 @@ const DevServerRow = memo(function DevServerRow({
   );
 });
 
-export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }: { ws: Workspace; visible?: boolean }) {
+function SessionRow({
+  item,
+  fallbackOwnerTag,
+  browserErrors = 0,
+  onMenu,
+  onOpen,
+  onEnd,
+}: {
+  item: Pick<RuntimeSessionView, "title" | "subtitle" | "icon" | "tone" | "browser">;
+  fallbackOwnerTag?: string | null;
+  browserErrors?: number;
+  onOpen: () => void;
+  onMenu: (anchor: HTMLElement) => void;
+  onEnd?: () => void;
+}) {
+  const t = useT();
+  return (
+    <div className="sess-item-row">
+      <button type="button" className="sess-item-main" onClick={onOpen}>
+        <span
+          ref={item.tone === "acting" ? trackMotionVisibility : undefined}
+          className="sess-item-ic"
+          data-tone={item.tone}
+          aria-hidden="true"
+        >
+          {item.browser?.favicon ? (
+            <SafeFavicon src={item.browser.favicon} fallback={item.icon} className="sess-item-fav" />
+          ) : (
+            <Icon name={item.icon} cls="sm" />
+          )}
+          <span className="sess-item-dot" />
+        </span>
+        <span className="sess-item-copy">
+          <span className="sess-item-title-row">
+            <span className="sess-item-title">{item.title}</span>
+            {fallbackOwnerTag ? <span className="sess-owner-pill">{fallbackOwnerTag}</span> : null}
+          </span>
+          <span className="sess-item-sub">
+            <span className="sess-item-sub-text">{item.subtitle}</span>
+            {browserErrors > 0 ? <span className="sess-err-badge">{browserErrors}</span> : null}
+          </span>
+        </span>
+      </button>
+
+      <div className="sess-item-acts">
+        {onEnd && (
+          <button
+            type="button"
+            className="ibtn sm"
+            data-tip={t("sessions.endSession")}
+            aria-label={t("sessions.endSession")}
+            onClick={onEnd}
+          >
+            <Icon name="x" cls="xs" />
+          </button>
+        )}
+        <button
+          type="button"
+          className="ibtn sm"
+          aria-label={t("common.more")}
+          aria-haspopup="menu"
+          onClick={(e) => onMenu(e.currentTarget)}
+        >
+          <Icon name="more" cls="xs" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export const SessionsPanel = memo(function SessionsPanel({
+  ws,
+  shared,
+  visible = true,
+}: {
+  ws: Workspace | undefined;
+  shared?: SharedInspector | undefined;
+  visible?: boolean;
+}) {
+  const api = useShell(),
+    t = useT();
+  if (ws) return <WorkspaceSessions ws={ws} visible={visible} />;
+  if (!shared) return null;
+  const { source, workspace, current, rows } = shared;
+  const runtime = source.session?.view.runtime;
+  const { create } = teamWorkspaceActions(api, source, workspace);
+  const runs = rows.filter(sharedRun);
+  return (
+    <div className="sess-panel">
+      {create && (
+        <div className="sess-launch-bar">
+          <button type="button" className="btn sm sess-launch-btn" onClick={create}>
+            <Icon name="plus" cls="xs" />
+            {t("wb.view.start")}
+          </button>
+        </div>
+      )}
+      <section className="sess-group-card">
+        <div className="sess-group-head">
+          <Icon name="server" cls="xs" />
+          <strong>{source.host.name}</strong>
+          <span className="sess-count-pill">{runs.length}</span>
+        </div>
+        {runtime && (
+          <div className="sess-item-sub">
+            <span className="sess-item-sub-text">{[runtime.executor, runtime.model].filter(Boolean).join(" · ")}</span>
+          </div>
+        )}
+        <div className="sess-list">
+          {runs.map((row) => {
+            const turn = sharedRun(row);
+            if (!turn) return null;
+            const author =
+              source.session?.view.members.find((m) => m.memberId === turn.startedByMemberId)?.name ?? t("team.former");
+            const state =
+              turn.status === "stopping"
+                ? t("team.stopping")
+                : t(row.attention ? attentionKey(row.attention) : stateKey(row.state));
+            return (
+              <div key={row.id} className={row.id === current ? "sess-item is-active" : "sess-item"}>
+                <SessionRow
+                  item={{
+                    icon: "agent",
+                    title: row.title,
+                    tone: row.attention ? "attention" : "running",
+                    subtitle: [state, ...sharedRuntimeLabel(row)].join(" · "),
+                  }}
+                  fallbackOwnerTag={author}
+                  onOpen={() => api.openTab(row.id, { dest: "workbench" })}
+                  onMenu={(anchor) => api.overlays.menu(anchor, teamConversationMenu(api, row), { align: "end" })}
+                />
+              </div>
+            );
+          })}
+        </div>
+      </section>
+      {!runs.length && (
+        <EmptyState surface="rail" scene="conversation" title={t("team.runsEmpty")} body={t("team.runsHint")} />
+      )}
+    </div>
+  );
+});
+
+const WorkspaceSessions = memo(function WorkspaceSessions({
+  ws,
+  visible = true,
+}: {
+  ws: Workspace;
+  visible?: boolean;
+}) {
   const api = useShell();
   const host = useHostStore();
   const t = useT();
@@ -467,54 +623,14 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
         key={item.tabKey}
         className={`sess-item${active ? " is-active" : ""}${item.needsAttention ? " is-attention" : ""}${isFresh ? " is-fresh" : ""}`}
       >
-        <div className="sess-item-row">
-          <button type="button" className="sess-item-main" onClick={() => openSession(item)}>
-            <span
-              ref={item.tone === "acting" ? trackMotionVisibility : undefined}
-              className="sess-item-ic"
-              data-tone={item.tone}
-              aria-hidden="true"
-            >
-              {item.kind === "browser" && item.browser?.favicon ? (
-                <SafeFavicon src={item.browser.favicon} fallback={item.icon} className="sess-item-fav" />
-              ) : (
-                <Icon name={item.icon} cls="sm" />
-              )}
-              <span className="sess-item-dot" />
-            </span>
-            <span className="sess-item-copy">
-              <span className="sess-item-title-row">
-                <span className="sess-item-title">{item.title}</span>
-                {fallbackOwnerTag ? <span className="sess-owner-pill">{fallbackOwnerTag}</span> : null}
-              </span>
-              <span className="sess-item-sub">
-                <span className="sess-item-sub-text">{item.subtitle}</span>
-                {browserErrors > 0 ? <span className="sess-err-badge">{browserErrors}</span> : null}
-              </span>
-            </span>
-          </button>
-
-          <div className="sess-item-acts">
-            <button
-              type="button"
-              className="ibtn sm"
-              data-tip={t("sessions.endSession")}
-              aria-label={t("sessions.endSession")}
-              onClick={() => endSession(item)}
-            >
-              <Icon name="x" cls="xs" />
-            </button>
-            <button
-              type="button"
-              className="ibtn sm"
-              aria-label={t("common.more")}
-              aria-haspopup="menu"
-              onClick={(e) => openMenu(e.currentTarget, item)}
-            >
-              <Icon name="more" cls="xs" />
-            </button>
-          </div>
-        </div>
+        <SessionRow
+          item={item}
+          fallbackOwnerTag={fallbackOwnerTag}
+          browserErrors={browserErrors}
+          onMenu={(anchor) => openMenu(anchor, item)}
+          onOpen={() => openSession(item)}
+          onEnd={() => endSession(item)}
+        />
 
         {!hideAgentOwnerChip && ownerAgent ? (
           <div className="sess-owner-row">
