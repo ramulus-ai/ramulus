@@ -544,15 +544,15 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     const qoderCfg = additionalAcpAgents.find((c) => c.id === "qoder")!;
     const devinCfg = additionalAcpAgents.find((c) => c.id === "devin")!;
 
-    const qoderApiKey = await qoderCfg.probeLogin!("/bin/true", { QODER_API_KEY: "qdr_test" });
+    const qoderApiKey = await qoderCfg.probeLogin!(process.execPath, { QODER_API_KEY: "qdr_test" });
     expect(qoderApiKey.state).toBe("ready");
     expect(qoderApiKey.auth?.canLogout).toBe(false);
 
-    const devinApiKey = await devinCfg.probeLogin!("/bin/true", { DEVIN_API_KEY: "apk_test" });
+    const devinApiKey = await devinCfg.probeLogin!(process.execPath, { DEVIN_API_KEY: "apk_test" });
     expect(devinApiKey.state).toBe("ready");
     expect(devinApiKey.auth?.canLogout).toBe(false);
 
-    const fakeQoder = join(dir, "qodercli");
+    const fakeQoder = join(dir, "qodercli.mjs");
     writeFileSync(
       fakeQoder,
       `#!/usr/bin/env node
@@ -576,7 +576,7 @@ console.log(JSON.stringify({ logged_in: true, email: "qoder@example.com", plan: 
     expect(qoderReport.auth?.canLogout).toBe(true);
     expect(qoderReport.auth?.accounts[0]).toMatchObject({ email: "qoder@example.com", plan: "Pro" });
 
-    const fakeDevin = join(dir, "devin");
+    const fakeDevin = join(dir, "devin.mjs");
     writeFileSync(
       fakeDevin,
       `#!/usr/bin/env node
@@ -709,7 +709,7 @@ console.log("Logged in (via Devin).\\n  Email: devin@example.com\\n  Tier: Devin
       join(isoKimi, "config.toml"),
       '[providers."managed:kimi-code"]\ntype = "kimi"\napi_key = ""\n\n[providers."managed:kimi-code".oauth]\nstorage = "file"\nkey = "oauth/kimi-code"\n',
     );
-    const fakeKimi = join(dir, "kimi");
+    const fakeKimi = join(dir, "kimi.mjs");
     writeFileSync(
       fakeKimi,
       `#!/usr/bin/env node

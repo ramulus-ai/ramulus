@@ -911,7 +911,8 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(platform, /cli-sessions\.test\.ts/);
   assert.match(platform, /diagnoses an invalid explicit CODEX_HOME/);
   assert.match(platform, /keeps unverified login separate/);
-  assert.match(platform, /ignores Windows login output/);
+  const authMethods = readFileSync(new URL("../../packages/agents/src/auth-methods.test.ts", import.meta.url), "utf8");
+  assert.match(authMethods, /ignores Windows login output/);
   assert.match(platform, /Windows terminal creation recovery/);
   assert.match(platform, /executors\.test\.ts -t 'Windows cold discovery'/);
   assert.match(platform, /probe\.test\.ts -t 'bounded native discovery'/);
@@ -927,8 +928,11 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(platform, /makes managed MinGit\|terminal OSC 7/);
   for (const os of ["windows", "macos"]) {
     const job = platform.split(`\n  ${os}:\n`)[1].split(/\n {2}[\w-]+:\n/)[0];
-    assert.match(job, /src\/cli-sessions\.test\.ts/);
-    assert.match(job, /src\/auth-methods\.test\.ts/);
+    for (const suite of ["cli-sessions", "auth-methods"]) {
+      const command = job.split("\n").find((line) => line.includes(`src/${suite}.test.ts`));
+      assert.ok(command?.includes("pnpm --filter @ramulus/agents test"), `${os} missing ${suite}`);
+      assert.doesNotMatch(command, /\s(?:-t|--testNamePattern)(?:[=\s]|$)/, `${os} filters ${suite}`);
+    }
     const accounts = job.split("\n").find((line) => line.includes("src/agents/profile-launch.test.ts"));
     assert.ok(accounts?.includes("pnpm --filter @ramulus/host test"), os);
     for (const file of [
