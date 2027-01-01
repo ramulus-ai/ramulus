@@ -1272,25 +1272,6 @@
   color: var(--status-attention);
   background: color-mix(in oklab, var(--status-attention) 9%, transparent);
 }
-.trigger-pop .mention-ic.tp-ico.is-git {
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-mark);
-  font-family: var(--font-mono);
-  font-size: var(--text-micro);
-  font-weight: var(--weight-semibold);
-  color: var(--status-attention);
-  background: color-mix(in oklab, var(--status-attention) 11%, transparent);
-}
-.trigger-pop .mention-ic.tp-ico.is-git[data-status="A"],
-.trigger-pop .mention-ic.tp-ico.is-git[data-status="U"] {
-  color: var(--diff-added-text);
-  background: var(--diff-added);
-}
-.trigger-pop .mention-ic.tp-ico.is-git[data-status="D"] {
-  color: var(--diff-removed-text);
-  background: var(--diff-removed);
-}
 .trigger-pop .mention-ic.tp-ico .tp-tok-svg {
   width: 15px;
   height: 15px;

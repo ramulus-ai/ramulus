@@ -163,7 +163,7 @@ import { PlanDock } from "./PlanDock.tsx";
 import { useImageLightbox } from "./rich/ImageLightbox.tsx";
 import { isLocalMediaHost, isSaveDataEnabled, shouldLoadFullInlineAttachment } from "./rich/image-policy.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
-import { UserMessageContent } from "./UserMessageContent.tsx";
+import { CompactInlineText, UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 import { useComposerDictation } from "./use-composer-dictation.ts";
 import {
@@ -2208,7 +2208,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 return (
                   <div key={item.id} className="outbox-row" data-status={item.status}>
                     <div className="outbox-copy">
-                      <span className="outbox-text ell">{item.text || "—"}</span>
+                      <span className="outbox-text ell">
+                        <CompactInlineText text={item.text || "—"} mentions={item.mentions} />
+                      </span>
                       {(isFailed || unconfirmed) && item.error ? (
                         <span className="outbox-err ell" role="alert">
                           {item.error}
@@ -2641,10 +2643,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         }
                       }}
                     >
-                      <span className={`material-symbol${isFileSnippet ? " is-file-icon" : ""}`}>
+                      <span className={`material-symbol${isFileSnippet || mat.kind === "file" ? " is-file-icon" : ""}`}>
                         {mat.kind === "file" && mat.status === "uploading" ? (
                           <span className="spin" />
-                        ) : isFileSnippet ? (
+                        ) : isFileSnippet || mat.kind === "file" ? (
                           <FileIcon name={snippetBaseName} />
                         ) : (
                           <Icon name={iconName} />

@@ -46,7 +46,7 @@ import {
 } from "react";
 import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import type { MarkdownMedia } from "../markdown-media.ts";
 import { fileRevealItems, resolveLocalWorkspaceFilePath } from "../model/file-reveal.ts";
@@ -72,6 +72,7 @@ import { observeReadingOffset } from "../ui/virtual-scroll.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { JumpToLatest } from "../workbench/JumpToLatest.tsx";
 import { openWebLink } from "../workbench/model/web-links.ts";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { RevealFileButton } from "../workbench/rich/FileActions.tsx";
 import { type LightboxImageItem, useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
@@ -109,6 +110,7 @@ import { InlinePreview, inlineKind, MediaPending, mediaTarget, useInlineMedia } 
 import { useCompanionStatus } from "./CompanionList.tsx";
 import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import { CompanionPermissionCard, type CompanionPermissionCardProps } from "./CompanionPermissionCard.tsx";
+import { CompanionReferenceIcon } from "./CompanionReferenceIcon.tsx";
 import { CompanionWorkerCard } from "./CompanionWorkerCard.tsx";
 import {
   type CompanionSavedScrollAnchor,
@@ -264,25 +266,6 @@ function formatBytes(bytes?: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function refIcon(kind: CompanionMessageRef["kind"]): IconName {
-  switch (kind) {
-    case "matter":
-      return "goal";
-    case "delegation":
-      return "child";
-    case "agent":
-      return "agent";
-    case "file":
-      return "file";
-    case "diff":
-      return "compare";
-    case "coordination":
-      return "tree";
-    case "spec":
-      return "spec";
-  }
-}
-
 function refLabel(ref: CompanionMessageRef): string {
   switch (ref.kind) {
     case "matter":
@@ -372,7 +355,7 @@ function FileCaption({
   return (
     <>
       <span className="companion-artifact-file-ic" data-kind={previewKind} aria-hidden="true">
-        <Icon name={companionArtifactIcon(previewKind)} cls="sm" />
+        <InlineFileIcon path={name} fallback={companionArtifactIcon(previewKind)} />
       </span>
       <span className="companion-artifact-file-copy">
         <b className="ell">{name}</b>
@@ -1280,7 +1263,9 @@ function MessageQuote({
       <span className="companion-msg-quote-bar" aria-hidden="true" />
       <span className="companion-msg-quote-copy">
         <b className="ell">{quote.author}</b>
-        <span className="ell">{quote.excerpt}</span>
+        <span className="ell">
+          <ReferenceText text={quote.excerpt} />
+        </span>
       </span>
     </button>
   );
@@ -2837,7 +2822,7 @@ export const CompanionStream = memo(function CompanionStream({
                     ) : Array.isArray(item.payload.attachments) ? (
                       item.payload.attachments.map((att) => (
                         <span key={att.id} className="companion-artifact-file ell">
-                          {att.name}
+                          <InlineFileIcon path={att.name} /> {att.name}
                         </span>
                       ))
                     ) : null}
@@ -3478,7 +3463,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
             <div className="companion-refs-row is-user">
               {withOccurrenceKeys(visibleRefs, refIdentity).map(({ item: ref, key }) => (
                 <button key={key} type="button" className="companion-ref-pill" onClick={() => onOpenMessageRef(ref)}>
-                  <Icon name={refIcon(ref.kind)} cls="xs" />
+                  <CompanionReferenceIcon reference={ref} />
                   <span className="ell">{refLabel(ref)}</span>
                 </button>
               ))}
@@ -3639,7 +3624,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               <div className="companion-refs-row">
                 {withOccurrenceKeys(visibleRefs, refIdentity).map(({ item: ref, key }) => (
                   <button key={key} type="button" className="companion-ref-pill" onClick={() => onOpenMessageRef(ref)}>
-                    <Icon name={refIcon(ref.kind)} cls="xs" />
+                    <CompanionReferenceIcon reference={ref} />
                     <span className="ell">{refLabel(ref)}</span>
                   </button>
                 ))}

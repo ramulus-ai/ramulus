@@ -9,7 +9,7 @@ import { type CompanionArtifact, type CompanionTurn, companionFsWorkspaceId } fr
 import { useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
@@ -482,7 +482,10 @@ export function CompanionTurnDetailView(
                   className="companion-turn-art-chip"
                   onClick={() => setPreviewArtifact(art)}
                 >
-                  <Icon name={companionArtifactIcon(classifyCompanionArtifactPreview(art))} cls="xs" />
+                  <InlineFileIcon
+                    path={art.name}
+                    fallback={companionArtifactIcon(classifyCompanionArtifactPreview(art))}
+                  />
                   <span className="ell">{art.name}</span>
                   <span className="num dim">{formatImageBytes(art.sizeBytes)}</span>
                 </button>

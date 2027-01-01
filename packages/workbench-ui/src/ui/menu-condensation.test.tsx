@@ -3,6 +3,7 @@ import type { Agent, BrowserSession, ComputerSession, ExecutorInfo, Project, Wor
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentLogo } from "../assets.ts";
 import { I18nProvider } from "../i18n.tsx";
 import {
   agentMenuItems,
@@ -330,8 +331,9 @@ describe("Menu normalization and scenario-based condensation", () => {
     expect(actionableCount(topbarItems)).toBeLessThanOrEqual(7);
   });
 
-  it("offers the same full ID and URI directly in browser and computer menus", () => {
-    const api = makeFakeApi();
+  it("previews browser and computer references while copying each full URI", () => {
+    const writeClipboardText = vi.fn(async (_text: string) => {});
+    const api = makeFakeApi({ writeClipboardText });
     const browser = { id: "br-123", workspaceId: "w-1" } as BrowserSession;
     const computer = { id: "cs-456", workspaceId: "w-1" } as ComputerSession;
     for (const surface of ["sidebar", "tab", "topbar"] as const) {
@@ -342,7 +344,10 @@ describe("Menu normalization and scenario-based condensation", () => {
         [computerItems, computer.id, "computer"],
       ] as const) {
         const actions = items.filter((it) => it.preview);
-        expect(actions.map((it) => it.preview)).toEqual([id, `ramulus://${kind}/${id}`]);
+        expect(actions[0]?.preview).toBe(id);
+        expect(actions[1]?.previewContent).toBeDefined();
+        actions[1]?.run?.();
+        expect(writeClipboardText).toHaveBeenLastCalledWith(`ramulus://${kind}/${id}`);
         expect(actions.every((it) => it.run && !it.submenu && !it.disabled)).toBe(true);
       }
     }
@@ -355,7 +360,7 @@ describe("Menu normalization and scenario-based condensation", () => {
     expect(hasMention(agentMenuItems(api, sampleAgent(), { surface: "topbar" }))).toBe(true);
   });
 
-  it("keeps full Agent references visible and copies the native ID from Export & copy in the sidebar", () => {
+  it("renders the Agent title and copies its link separately from the Agent and native IDs", () => {
     const writeClipboardText = vi.fn(async (_text: string) => {});
     const api = makeFakeApi({ writeClipboardText });
     const nativeId = "7200eb2a-4699-43a0-9984-66a23eba223f";
@@ -365,14 +370,18 @@ describe("Menu normalization and scenario-based condensation", () => {
         <MenuBody items={items} close={vi.fn()} />
       </I18nProvider>,
     );
-    for (const [name, value] of [
-      [api.t("agent.copyAgentId"), "a-1"],
-      [api.t("sessions.copyUri"), "ramulus://agent/a-1"],
-    ] as const) {
-      const button = screen.getByRole("menuitem", { name });
-      expect(button.querySelector("code")?.textContent).toBe(value);
-      expect(button.getAttribute("aria-haspopup")).toBeNull();
-    }
+    const id = screen.getByRole("menuitem", { name: api.t("agent.copyAgentId") });
+    expect(id.querySelector("code")?.textContent).toBe("a-1");
+    const link = screen.getByRole("menuitem", { name: "复制链接" });
+    expect(link.querySelector(".inline-material.is-agent")?.textContent).toBe("Refine overflow menus");
+    expect(link.querySelector(".im-ico .logo img")?.getAttribute("src")).toBe(agentLogo("codex")?.src);
+    expect(link.querySelector(".im-status-dot")?.getAttribute("data-tone")).toBe("ok");
+    expect(link.getAttribute("aria-description")).toBe("Refine overflow menus");
+    expect(link.outerHTML).not.toContain("ramulus://");
+    expect(link.querySelector("a, button")).toBeNull();
+    fireEvent.click(link);
+    expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith("ramulus://agent/a-1");
+    writeClipboardText.mockClear();
     expect(screen.queryByText(nativeId)).toBeNull();
     expect(screen.queryByRole("menuitem", { name: api.t("agent.copyNativeSessionId") })).toBeNull();
     fireEvent.click(screen.getByRole("menuitem", { name: api.t("agent.menu.exportCopy") }));

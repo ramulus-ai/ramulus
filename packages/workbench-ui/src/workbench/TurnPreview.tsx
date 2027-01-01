@@ -1,4 +1,4 @@
-import type { Item, Turn } from "@ramulus/core";
+import { degradeRamulusMarkup, type Item, type Turn } from "@ramulus/core";
 import { useMemo } from "react";
 import { useHostStore, useStreamingItem } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -6,6 +6,7 @@ import { Icon } from "../icons.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { previewLines, turnPreview } from "./model/turn-navigation.ts";
+import { ReferenceText } from "./ReferenceText.tsx";
 
 interface TurnPreviewProps {
   agentId: string;
@@ -82,10 +83,16 @@ export function TurnPreviewCard({
         onClick={onJump}
         disabled={!local && !live}
         aria-label={t("context.consumerJumpTip", { n: index })}
-        aria-description={loading ? t("conv.loading") : `${title} · ${excerpt}`}
+        aria-description={loading ? t("conv.loading") : degradeRamulusMarkup(`${title} · ${excerpt}`, "plain")}
         aria-busy={loading}
       >
-        {preview || unavailable ? <strong dir="auto">{title}</strong> : <span className="skel turn-preview-title" />}
+        {preview || unavailable ? (
+          <strong dir="auto">
+            <ReferenceText text={title} />
+          </strong>
+        ) : (
+          <span className="skel turn-preview-title" />
+        )}
         {loading ? (
           <span className="turn-preview-loading" role="status" aria-label={t("conv.loading")}>
             <span className="skel" />
@@ -94,7 +101,7 @@ export function TurnPreviewCard({
           </span>
         ) : (
           <span className="turn-preview-answer" dir="auto">
-            {excerpt}
+            <ReferenceText text={excerpt} />
           </span>
         )}
       </button>

@@ -2,7 +2,7 @@
 import type { HostStore } from "@ramulus/client";
 import type { Agent, AgentState, ExecutorInfo } from "@ramulus/core";
 import { type Context, createContext, memo, useContext, useEffect, useId, useState, useSyncExternalStore } from "react";
-import { type AgentLogo, agentLogo, fileIconSources, providerLogo } from "./assets.ts";
+import { type AgentLogo, agentLogo, fileIconId, fileIconImages, providerLogo } from "./assets.ts";
 import {
   BRAND_EMBLEM_VIEWBOX,
   BRAND_MARK_BRANCH_PATH,
@@ -470,13 +470,18 @@ export function ProviderLogo({
 
 /** Theme-aware file-type icon matching the `.ftree .fi img.dk` / `.lt` convention. */
 export function FileIcon({ name }: { name: string }) {
-  const { dark, light } = fileIconSources(name);
-  if (!light) return <img className="rm-ficon" src={dark} alt="" draggable={false} />;
+  return fileIconImages(name).map(({ className, src }) => (
+    <img key={className} className={className} src={src} alt="" draggable={false} />
+  ));
+}
+
+/** Standalone tool locations and saved outputs share the same marks as inline file mentions. */
+export function InlineFileIcon({ path, fallback }: { path: string; fallback?: IconName }) {
+  if (fallback && fileIconId(path) === "file") return <Icon name={fallback} cls="sm" />;
   return (
-    <>
-      <img className="rm-ficon dk" src={dark} alt="" draggable={false} />
-      <img className="rm-ficon lt" src={light} alt="" draggable={false} />
-    </>
+    <span className="im-ico im-file-icon" aria-hidden="true">
+      <FileIcon name={path} />
+    </span>
   );
 }
 

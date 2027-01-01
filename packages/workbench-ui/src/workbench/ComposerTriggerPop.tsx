@@ -284,13 +284,9 @@ export function ComposerTriggerPop({
                     onSelect(cand);
                   }}
                 >
-                  {cand.kind === "file" && cand.tone === "file" && !isDiff ? (
+                  {cand.kind === "file" ? (
                     <span className="mention-ic fmark tp-ico is-file">
-                      <FileIcon name={cand.label} />
-                    </span>
-                  ) : isDiff ? (
-                    <span className="mention-ic tp-ico is-git" data-status={cand.gitStatus ?? "M"}>
-                      {cand.gitStatus ?? "M"}
+                      <FileIcon name={cand.ref} />
                     </span>
                   ) : cand.kind === "agent" && cand.agent ? (
                     <span className="mention-ic tp-ico is-agent">
@@ -336,7 +332,8 @@ export function ComposerTriggerPop({
                         {(cand.additions ?? 0) > 0 ? <span className="tp-diff-add">+{cand.additions}</span> : null}
                         {(cand.deletions ?? 0) > 0 ? <span className="tp-diff-del">−{cand.deletions}</span> : null}
                       </span>
-                    ) : cand.badge ? (
+                    ) : null}
+                    {cand.badge ? (
                       <span
                         className={`mention-badge tp-badge is-${cand.badgeTone ?? "muted"}`}
                         data-tone={cand.badgeTone}
