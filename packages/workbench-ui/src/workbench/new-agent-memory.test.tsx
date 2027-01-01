@@ -115,6 +115,65 @@ function closeDraftSession(session: ReturnType<typeof createStudyDraft>) {
 }
 
 describe("New Agent memory, draft persistence, and recovery", () => {
+  it.each(["needs-login", "error"] as const)(
+    "keeps the selected sign-in on the welcome card and preserves unrelated failures (%s)",
+    async (status) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await client.snapshot();
+      snapshot.agentProfiles = [];
+      snapshot.vaultCredentials = [];
+      snapshot.accountPools = [];
+      snapshot.executorBindings = [];
+      const codex = snapshot.executors.find((e) => e.id === "codex")!;
+      snapshot.executors = [...snapshot.executors.filter((e) => e !== codex), codex];
+      for (const exec of snapshot.executors) {
+        exec.readiness.status = exec === codex ? status : "needs-login";
+        exec.readiness.message = exec.readiness.status === "error" ? "Runtime unavailable" : "Sign-in required";
+        exec.readiness.loginCommand = `${exec.id} login`;
+        if (exec.auth && exec.readiness.status === "needs-login") {
+          exec.auth.state = "unauthenticated";
+          exec.auth.accounts = [];
+          exec.auth.activeAccountId = null;
+        }
+      }
+      // A catalog retry must read the same failure as the initial inventory.
+      const store = createHostStore(
+        {
+          ...client,
+          snapshot: async () => snapshot,
+          refreshExecutor: async (id) => snapshot.executors.find((exec) => exec.id === id) ?? null,
+        },
+        { treeCacheKey: null },
+      );
+      const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        await openNewAgentTab();
+        const draft = activeNewWrap()!;
+        await waitFor(() => expect(draft.querySelector(".chip.prof")?.textContent).toContain("Codex"));
+        const editor = draft.querySelector(".ProseMirror")!;
+        fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Keep this draft" }));
+        const card = draft.querySelector<HTMLElement>(".zero-agent-card")!;
+        expect(card).not.toBeNull();
+        if (status === "needs-login") {
+          const first = card.querySelector<HTMLElement>(".zero-agent-row")!;
+          expect(first.textContent).toContain("Codex");
+          expect(within(first).getByRole("button", { name: "登录" })).toBeTruthy();
+          expect(draft.querySelector(".blocked-note")).toBeNull();
+          expect(draft.textContent).not.toContain("codex login");
+        } else {
+          expect(draft.querySelector(".blocked-note")?.textContent).toContain("Runtime unavailable");
+        }
+        expect(editor.textContent).toBe("Keep this draft");
+        expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(true);
+      } finally {
+        view.unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it.each(["workspace", "executor", "scoped", "delayed", "failed"] as const)(
     "keeps a plain native draft quiet after an explicit pick, except for a configured destination (%s)",
     async (scenario) => {

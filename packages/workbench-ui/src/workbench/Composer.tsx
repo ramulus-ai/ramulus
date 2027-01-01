@@ -296,6 +296,8 @@ export interface ComposerProps {
   defaultForExecutorPick?: (executor: ExecutorInfo) => string | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
+  /** The welcome card already offers sign-in for this executor. */
+  loginActionVisible?: boolean;
   reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
   reviewAccountSend?: SubmitMeta["reviewAccountSend"];
   onCompact?: (instructions?: string) => Promise<void> | void;
@@ -636,7 +638,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     gates.send.enabled || (exec?.readiness.status === "needs-login" && p.independentCredential === true);
   const probing = exec?.readiness.status === "probing";
   const showProbe = useDelayedPending(probing);
-  const showReadiness = !sendReady && !!exec && (!probing || showProbe);
+  const showReadiness =
+    !sendReady &&
+    !!exec &&
+    (!probing || showProbe) &&
+    !(p.loginActionVisible && exec.readiness.status === "needs-login");
   // Preserve the stored selection (including native nulls). Catalog values are presentation only.
   const selection = p.current ?? prefs;
   const model = resolveModel(exec, selection.model, selection.effort);

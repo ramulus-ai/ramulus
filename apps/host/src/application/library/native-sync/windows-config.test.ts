@@ -67,14 +67,31 @@ it("keeps the instruction block hash stable when both file and input use CRLF", 
   expect(mergeMarkerBlock(result.nextContent, null).nextContent).toBe(source);
 });
 
-it("syncs a Windows MCP entry across BOM and CRLF config files without dropping a user-owned server", async () => {
+it.each(["default", "HERMES_HOME"] as const)(
+  "syncs Windows BOM and CRLF files without dropping a user-owned server or editing another Hermes login (%s)",
+  syncWindowsConfig,
+);
+
+async function syncWindowsConfig(location: "default" | "HERMES_HOME") {
   const root = mkdtempSync(join(tmpdir(), "windows-sync-"));
   const home = join(root, "home");
-  for (const dir of [".hermes", ".claude", ".codex"]) mkdirSync(join(home, dir), { recursive: true });
+  const local = join(home, "AppData", "Local");
+  const unixHome = join(home, ".hermes");
+  const windowsHome = join(local, "hermes");
+  const customHome = join(home, "团队 登录");
+  const hermes = location === "HERMES_HOME" ? customHome : process.platform === "win32" ? windowsHome : unixHome;
+  const homes = [unixHome, windowsHome, customHome];
+  for (const dir of [...homes, join(home, ".claude"), join(home, ".codex")]) mkdirSync(dir, { recursive: true });
+  const otherConfigs = homes.filter((dir) => dir !== hermes).map((dir) => join(dir, "config.yaml"));
+  const untouched = `${bom}model: personal\r\n`;
+  for (const file of otherConfigs) writeFileSync(file, untouched);
+  const checkOtherLogins = () => {
+    for (const file of otherConfigs) expect(readFileSync(file, "utf8")).toBe(untouched);
+  };
   const files = {
     claude: join(home, ".claude.json"),
     codex: join(home, ".codex", "config.toml"),
-    hermes: join(home, ".hermes", "config.yaml"),
+    hermes: join(hermes, "config.yaml"),
   };
   writeFileSync(files.claude, `${bom}{\r\n  "mcpServers": { "mine": { "command": "local" } }\r\n}\r\n`);
   writeFileSync(files.codex, `${bom}[mcp_servers.mine]\r\ncommand = 'local'\r\n`);
@@ -98,7 +115,14 @@ it("syncs a Windows MCP entry across BOM and CRLF config files without dropping 
       webDist: null,
       hostName: "Windows config test",
     },
-    { adapters: [], probeOnStart: false, nativeSyncHome: home },
+    {
+      adapters: [],
+      probeOnStart: false,
+      nativeSyncHome: home,
+      ...(location === "HERMES_HOME"
+        ? { env: { HOME: home, USERPROFILE: home, LOCALAPPDATA: local, HERMES_HOME: customHome, PATH: "" } }
+        : {}),
+    },
   );
   try {
     const executors = ["claude", "codex", "hermes"] as const;
@@ -156,6 +180,7 @@ it("syncs a Windows MCP entry across BOM and CRLF config files without dropping 
       await host.nativeSync.syncNow("test");
     };
     await configure(true);
+    checkOtherLogins();
     const snapshot = () =>
       [...Object.values(files), projectToml, projectJson].map((file) => readFileSync(file, "utf8"));
     for (const file of [projectToml, projectJson]) expect(readFileSync(file, "utf8")).toContain("project-demo");
@@ -176,8 +201,10 @@ it("syncs a Windows MCP entry across BOM and CRLF config files without dropping 
       expect(parseMcpFromNativeFile(path, format, "mine")).toMatchObject({ command: "local" });
     }
     await host.nativeSync.syncNow("repeat");
+    checkOtherLogins();
     expect(snapshot()).toEqual(synced);
     await configure(false);
+    checkOtherLogins();
     for (const text of snapshot()) {
       expectWindowsText(text);
       expect(text).toContain("mine");
@@ -187,4 +214,4 @@ it("syncs a Windows MCP entry across BOM and CRLF config files without dropping 
     await host.close();
     rmSync(root, { force: true, recursive: true, maxRetries: 3 });
   }
-});
+}

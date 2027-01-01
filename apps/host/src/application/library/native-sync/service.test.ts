@@ -1586,10 +1586,11 @@ it("preserves Vault-backed MCPs during deduplication, deduplicates project-synce
 it("manages Hermes YAML & Goose YAML MCP sync, headers, clash/user_modified detection, unmanaged removal, and clean withdrawal", async () => {
   const root = mkdtempSync(join(tmpdir(), "ramulus-ns-yaml-"));
   const home = join(root, "home");
-  mkdirSync(join(home, ".hermes"), { recursive: true });
+  const hermesHome = process.platform === "win32" ? join(home, "AppData", "Local", "hermes") : join(home, ".hermes");
+  mkdirSync(hermesHome, { recursive: true });
   mkdirSync(join(home, ".config", "goose"), { recursive: true });
 
-  const hermesYaml = join(home, ".hermes", "config.yaml");
+  const hermesYaml = join(hermesHome, "config.yaml");
   writeFileSync(
     hermesYaml,
     `model: nous-hermes\nmcp_servers:\n  user-hermes:\n    url: "https://user.hermes.example/mcp"\n  remove-me-hermes:\n    command: "npx"\n    args: ["-y", "stale-hermes"]\n`,

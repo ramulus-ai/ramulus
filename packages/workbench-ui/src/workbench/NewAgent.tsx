@@ -972,7 +972,10 @@ export function NewAgentDraft({
     executors.some(
       (e) => e.readiness.status === "ready" || e.readiness.status === "partial" || e.readiness.status === "probing",
     );
-  const needsLoginQuick = executors.filter((e) => e.readiness.status === "needs-login").slice(0, 3);
+  const needsLoginQuick = executors
+    .filter((e) => e.readiness.status === "needs-login")
+    .sort((a, b) => Number(b.id === activeExec?.id) - Number(a.id === activeExec?.id))
+    .slice(0, 3);
   const flagshipMissing = executors
     .filter((e) => e.kind === "external" && e.readiness.status === "not-installed")
     .sort((a, b) => {
@@ -1631,6 +1634,7 @@ export function NewAgentDraft({
       accountProfile={accountProfile}
       draftAuth={staleChoice ? null : activeOverride?.target}
       independentCredential={independentCredential}
+      loginActionVisible={!!zeroReadyCard && !openingPrompt && needsLoginQuick.some((e) => e.id === activeExec?.id)}
       reviewCarriedCreate={async (receipt) => {
         if (!supportsCarry || (!isMobileHub && api.activeKey() !== tabKey)) return false;
         const reference = receipt.result?.targetReference;
