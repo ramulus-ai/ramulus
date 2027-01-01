@@ -11,22 +11,14 @@ import { ShellContext } from "../../shell/context.ts";
 import { primaryModifier } from "../../shell/navigation.test-support.ts";
 import { swipeStart } from "../../shell/swipe.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
-import type { ComposerEditorProps } from "../LazyComposerEditor.tsx";
 import { type Draft, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
 import { TeamInspector } from "./TeamFiles.tsx";
 import { TeamTab } from "./TeamTab.tsx";
 
-vi.mock("../LazyComposerEditor.tsx", () => ({
-  LazyComposerEditor: ({ value, ariaLabel, disabled, onKeyDown, onChange }: ComposerEditorProps) => (
-    <textarea
-      value={value}
-      disabled={disabled}
-      aria-label={ariaLabel}
-      onKeyDown={(event) => onKeyDown?.(event.nativeEvent)}
-      onChange={(event) => onChange(event.target.value, [])}
-    />
-  ),
-}));
+function writeDraft(editor: HTMLElement, text: string) {
+  fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: text }));
+}
+
 const active = teamTab("id", "w", "thread");
 const draftKey = teamTab("id", "w");
 
@@ -37,7 +29,7 @@ it("replaces only the team draft tab after the Host accepts the first message", 
   expect(screen.getByRole("heading").querySelector("b")?.textContent).toBe("Workspace");
   expect(screen.getByRole("textbox").closest(".newwrap .dock .composer")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Send" }).querySelector(".send-l")?.textContent).toBe("Start");
-  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Start" } });
+  writeDraft(screen.getByRole("textbox"), "Start");
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => expect(replaceKey).toHaveBeenCalledWith(draftKey, active));
   expect(connection.command).toHaveBeenCalledWith(
@@ -210,29 +202,29 @@ it("queues for a peer, preserving the draft until a lost receipt is recovered", 
   expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
   const command = vi.mocked(connection.command);
   command.mockRejectedValueOnce(new HostRequestError(503, "team_unknown", "team_unknown"));
-  const input = screen.getByRole("textbox") as HTMLTextAreaElement;
-  fireEvent.change(input, { target: { value: "Next" } });
+  const input = screen.getByRole("textbox");
+  writeDraft(input, "Next");
   fireEvent.click(screen.getByRole("button", { name: "Queue" }));
   const check = await screen.findByRole("button", { name: "Check receipt" });
-  expect(input.value).toBe("Next");
-  expect(input.disabled).toBe(true);
+  expect(input.textContent).toBe("Next");
+  expect(input.getAttribute("aria-disabled")).toBe("true");
   expect(command).toHaveBeenCalledWith({ type: "agent.send", threadId: "thread", text: "Next" }, expect.any(String));
   fireEvent.click(check);
-  await waitFor(() => expect(input.value).toBe(""));
-  expect(input.disabled).toBe(false);
+  await waitFor(() => expect(input.textContent).toBe(""));
+  expect(input.getAttribute("aria-disabled")).toBe("false");
   expect(connection.receipt).toHaveBeenCalledWith(command.mock.calls[0]?.[1]);
   expect(command).toHaveBeenCalledTimes(1);
 });
 
 it("keeps a separate draft for new conversations while browsing a shared file", async () => {
   const { connection, go, openTab, api } = renderWorkspace("one", "collaborate");
-  const draft = () => screen.getByRole("textbox") as HTMLTextAreaElement;
-  fireEvent.change(draft(), { target: { value: "In thread" } });
+  const draft = () => screen.getByRole("textbox");
+  writeDraft(draft(), "In thread");
   expect(newTeamTab(api, active, "split")).toBe(true);
   expect(openTab).toHaveBeenCalledWith(draftKey, { dest: "workbench", paneId: "split" });
   go(draftKey);
-  expect(draft().value).toBe("");
-  fireEvent.change(draft(), { target: { value: "New draft" } });
+  expect(draft().textContent).toBe("");
+  writeDraft(draft(), "New draft");
   go(draftKey, true);
   fireEvent.click(await screen.findByRole("treeitem", { name: "notes.md" }));
   const [file, options] = openTab.mock.calls.at(-1) ?? [];
@@ -243,16 +235,16 @@ it("keeps a separate draft for new conversations while browsing a shared file", 
   expect(screen.queryByRole("textbox")).toBeNull();
   await waitFor(() => expect(connection.files).toHaveBeenCalledWith("w", "notes.md", expect.anything()));
   go(draftKey);
-  expect(draft().value).toBe("New draft");
+  expect(draft().textContent).toBe("New draft");
   go(active);
-  expect(draft().value).toBe("In thread");
+  expect(draft().textContent).toBe("In thread");
   expect(connection.command).not.toHaveBeenCalled();
 });
 
 it("keeps IME composition and line breaks out of the send queue", async () => {
   const { connection } = renderWorkspace("one", "collaborate");
   const input = screen.getByRole("textbox");
-  fireEvent.change(input, { target: { value: "Ready" } });
+  writeDraft(input, "Ready");
   fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
   fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
   fireEvent.keyDown(input, { key: "Enter", repeat: true });
@@ -263,10 +255,10 @@ it("keeps IME composition and line breaks out of the send queue", async () => {
 
 it("lets a disconnected member draft without sending or answering", () => {
   const { connection } = renderWorkspace("two", "collaborate", true);
-  const input = screen.getByRole("textbox") as HTMLTextAreaElement;
-  fireEvent.change(input, { target: { value: "Draft" } });
+  const input = screen.getByRole("textbox");
+  writeDraft(input, "Draft");
   fireEvent.keyDown(input, { key: "Enter" });
-  expect(input.value).toBe("Draft");
+  expect(input.textContent).toBe("Draft");
   expect((screen.getByRole("button", { name: "Queue" }) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole("button", { name: "Allow once" }) as HTMLButtonElement).disabled).toBe(true);
   expect(connection.command).not.toHaveBeenCalled();
@@ -274,16 +266,16 @@ it("lets a disconnected member draft without sending or answering", () => {
 
 it("restores the matching draft when switching workspaces and never reuses it in a different workspace", () => {
   const { connection, go } = renderWorkspace("one", "collaborate");
-  const input = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+  const input = () => screen.getByRole("textbox");
   const design = teamTab("id", "design");
-  fireEvent.change(input(), { target: { value: "Existing thread" } });
+  writeDraft(input(), "Existing thread");
   go(design);
-  expect(input().value).toBe("");
-  fireEvent.change(input(), { target: { value: "Design draft" } });
+  expect(input().textContent).toBe("");
+  writeDraft(input(), "Design draft");
   go(active);
-  expect(input().value).toBe("Existing thread");
+  expect(input().textContent).toBe("Existing thread");
   go(design);
-  expect(input().value).toBe("Design draft");
+  expect(input().textContent).toBe("Design draft");
   expect(connection.command).not.toHaveBeenCalled();
 });
 
@@ -390,8 +382,7 @@ it("keeps queue actions under the initiator's message and out of other members' 
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   const edit = screen.getByRole("textbox", { name: "Edit" });
   expect(edit.closest("form")?.previousElementSibling).toBe(screen.getByText("Alex (you)").parentElement);
-  if (edit instanceof HTMLTextAreaElement) fireEvent.change(edit, { target: { value: "Updated" } });
-  else fireEvent(edit, new CustomEvent("ramulus:set-value", { detail: "Updated" }));
+  writeDraft(edit, "Updated");
   fireEvent.submit(edit.closest("form")!);
   await screen.findByRole("button", { name: "Edit" });
   expect(connection.command).toHaveBeenCalledWith(
@@ -513,7 +504,7 @@ it("shares editor expansion, write and preview modes without enabling private li
   const { api, session, connection } = renderWorkspace("one", "collaborate");
   const input = screen.getByRole("textbox");
   const value = "**Review**\n\n[link](file:///private)\n![image](https://example.org/asset.png)";
-  fireEvent.change(input, { target: { value } });
+  writeDraft(input, value);
   const composer = input.closest(".composer")!;
   expect(composer.getAttribute("data-target")).toBe(active);
   fireEvent.click(screen.getByRole("button", { name: "Expand editor" }));
@@ -557,14 +548,14 @@ it.each(["read", "collaborate"] as const)(
     const user = screen.getByRole("article", { name: "Robin" });
     const answer = screen.getByRole("article", { name: "Agent" });
     for (const row of [user, answer]) {
-      fireEvent.click(within(row).getByRole("button", { name: "More" }));
+      fireEvent.click(within(row).getByRole("button", { name: "More actions" }));
       const items = menu.mock.calls.at(-1)![1];
       expect(items.map((item) => item.label)).toEqual(
         level === "read" ? ["Copy message", "Find in chat"] : ["Copy message", "Quote in reply", "Find in chat"],
       );
     }
     if (level === "collaborate") {
-      fireEvent.change(screen.getByRole("textbox"), { target: { value: "Draft" } });
+      writeDraft(screen.getByRole("textbox"), "Draft");
       act(() => {
         menu.mock.calls
           .at(-1)![1]
@@ -591,7 +582,7 @@ it("offers to restore a withdrawal only after its receipt, preserving a later dr
   const [message, options] = vi.mocked(api.overlays.toast).mock.calls[0]!;
   expect(message).toBe("Queued message withdrawn");
   expect(options?.action?.label).toBe("Put back in input");
-  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Later draft" } });
+  writeDraft(screen.getByRole("textbox"), "Later draft");
   act(() => {
     options?.action?.run();
   });
@@ -615,4 +606,44 @@ it("ignores stale restoration actions after a team disconnect", async () => {
   });
   expect(session.drafts.getState()[active]?.text).toBe("");
   expect(api.ui.getState().drafts[active]).toBeUndefined();
+});
+
+it("recalls only this member's sent prompts and leaves later edits alone", () => {
+  const { session, go, connection } = renderWorkspace("one", "collaborate");
+  const thread = session.view.threads[0]!;
+  const first = thread.turns[0]!;
+  thread.turns = [
+    {
+      ...first,
+      turnId: "sent",
+      authorMemberId: "one",
+      startedByMemberId: "one",
+      text: "My message",
+      status: "completed",
+      requests: [],
+    },
+    first,
+    {
+      ...first,
+      turnId: "queued",
+      authorMemberId: "one",
+      startedByMemberId: "one",
+      text: "Not sent",
+      status: "queued",
+      requests: [],
+    },
+  ];
+  go(active);
+  const input = screen.getByRole("textbox");
+  const up = () => fireEvent.keyDown(input, { key: "ArrowUp", code: "ArrowUp" });
+  up();
+  expect(input.textContent).toBe("My message");
+  up();
+  expect(input.textContent).toBe("My message");
+  fireEvent.keyDown(input, { key: "ArrowDown", code: "ArrowDown" });
+  expect(input.textContent).toBe("");
+  writeDraft(input, "In progress");
+  up();
+  expect(input.textContent).toBe("In progress");
+  expect(connection.command).not.toHaveBeenCalled();
 });
