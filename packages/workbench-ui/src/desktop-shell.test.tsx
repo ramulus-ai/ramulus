@@ -108,8 +108,8 @@ function createMockDesktopHarness(opts?: {
         check: checkUpdate,
         download: downloadUpdate,
         install: installUpdate,
-        dismiss: async () => {
-          updateStatus = { ...updateStatus, shouldNotify: false };
+        setReminder: async ({ action }) => {
+          updateStatus = { ...updateStatus, reminder: action, shouldNotify: false, installOnQuit: false };
           for (const listener of updateListeners) listener(updateStatus);
           return updateStatus;
         },
@@ -613,8 +613,12 @@ describe("Desktop Shell UI: Preferences, Updater, Tray Activity, Deep Links, Ope
       await within(details).findByText("Restore reconnect");
       expect(details.querySelector(".set-nav-about .set-nav-dot")).toBeTruthy();
       fireEvent.click(within(details).getByRole("button", { name: "稍后" }));
-      await within(details).findByText("已关闭此版本提醒");
+      await within(details).findByText("本次运行期间不再提醒此版本");
       expect(details.querySelector(".set-nav-about .set-nav-dot")).toBeNull();
+      expect(within(details).queryByRole("button", { name: "稍后" })).toBeNull();
+      fireEvent.click(within(details).getByRole("button", { name: "跳过此版本" }));
+      await within(details).findByText("已关闭此版本提醒");
+      expect(within(details).queryByRole("button", { name: "跳过此版本" })).toBeNull();
       expect(within(details).getByRole("button", { name: "重启并更新" })).toBeTruthy();
       fireEvent.click(within(details).getByRole("button", { name: "关闭设置" }));
       await waitFor(() => expect(details.isConnected).toBe(false), { timeout: 10_000 });
@@ -622,6 +626,7 @@ describe("Desktop Shell UI: Preferences, Updater, Tray Activity, Deep Links, Ope
       act(() => harness.emitMenu("open-updates"));
       const review = await screen.findByRole("dialog", { name: "设置" });
       await within(review).findByText("Restore reconnect");
+      expect(within(review).getByText("已关闭此版本提醒")).toBeTruthy();
       expect(harness.spies.installUpdate).not.toHaveBeenCalled();
       fireEvent.click(within(review).getByRole("button", { name: "重启并更新" }));
       await waitFor(() => expect(harness.spies.installUpdate).toHaveBeenCalledTimes(1));

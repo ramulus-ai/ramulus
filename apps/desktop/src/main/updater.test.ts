@@ -302,6 +302,79 @@ function setupNightly(
   };
 }
 
+it.each(["later", "skip"] as const)("honors %s across Nightly polls and only persists a skip", async (action) => {
+  const { controller, backend, manifest, saveHistory, onStatusChange } = setupNightly("notify");
+  await vi.advanceTimersByTimeAsync(10_000);
+  const request = { channel: "nightly", version: manifest.version, urgency: "normal", action } as const;
+  expect(controller.setReminder(request)).toMatchObject({ reminder: action, shouldNotify: false });
+  expect(onStatusChange).toHaveBeenLastCalledWith(expect.objectContaining({ reminder: action, shouldNotify: false }));
+  controller.setPolicy({ updateChannel: "stable", updateMode: "auto" });
+  await vi.advanceTimersByTimeAsync(15 * 60_000);
+  expect(backend.checkForUpdates).toHaveBeenCalledTimes(2);
+  expect(backend.downloadUpdate).not.toHaveBeenCalled();
+  expect(controller.status()).toMatchObject({ reminder: action, shouldNotify: false });
+  controller.stop();
+
+  const history = saveHistory.mock.lastCall![0];
+  expect(history.dismissed).toBe(action === "skip" ? `nightly:${manifest.version}:normal` : undefined);
+  const next = setupNightly("notify", undefined, { history });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(next.controller.status().shouldNotify).toBe(action === "later");
+  expect(next.controller.status().reminder).toBe(action === "skip" ? "skip" : undefined);
+  const ready = await next.controller.download("nightly", manifest.version);
+  expect(ready).toMatchObject({ state: "downloaded", shouldNotify: true });
+  expect(ready.reminder).toBeUndefined();
+  expect(next.saveHistory.mock.lastCall![0].dismissed).toBeUndefined();
+});
+
+it.each(["later", "skip"] as const)(
+  "prevents installation on quit after %s, even for a quiet download",
+  async (action) => {
+    const { controller, backend, manifest } = setupNightly("auto");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(controller.status()).toMatchObject({ state: "downloaded", shouldNotify: false, installOnQuit: true });
+    expect(controller.status().reminder).toBeUndefined();
+    controller.setReminder({ channel: "nightly", version: manifest.version, urgency: "normal", action });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(controller.shouldInstallOnQuit()).toBe(false);
+    expect(controller.status().installOnQuit).toBeUndefined();
+    expect(controller.installOnQuit()).toBe(false);
+    expect(backend.quitAndInstall).not.toHaveBeenCalled();
+    expect(await controller.revalidateForInstall()).toBe(true);
+    expect(controller.install()).toBe(true);
+  },
+);
+
+it("binds choices to the displayed channel, version and urgency and never confirms a failed save", async () => {
+  const { controller, manifest, saveHistory, updateInfo } = setupNightly("notify");
+  await controller.check();
+  const request = { channel: "nightly", version: manifest.version, urgency: "normal", action: "skip" } as const;
+  expect(() => controller.setReminder({ ...request, channel: "beta" })).toThrow();
+  expect(() => controller.setReminder({ ...request, version: "1.2.3-nightly.2" })).toThrow();
+  saveHistory.mockReturnValueOnce(false);
+  expect(() => controller.setReminder(request)).toThrow();
+  expect(controller.status().shouldNotify).toBe(true);
+  controller.setReminder({ ...request, action: "later" });
+  controller.setReminder(request);
+  expect(() => controller.setReminder({ ...request, action: "later" })).toThrow();
+  expect(controller.status().reminder).toBe("skip");
+  updateInfo.releaseName = "[important] Nightly fixes";
+  expect(await controller.check()).toMatchObject({ urgency: "important", shouldNotify: true });
+  expect(() => controller.setReminder(request)).toThrow();
+  expect(controller.status().reminder).toBeUndefined();
+});
+
+it.each(["later", "skip"] as const)("still announces a newer release after %s", async (action) => {
+  const { controller, fixture } = setup("notify");
+  await controller.check();
+  controller.setReminder({ channel: "stable", version: "0.1.1", urgency: "normal", action });
+  const newer = officialFixture("0.1.2");
+  fixture.options.fetchOfficialManifest.mockResolvedValueOnce(newer.manifest);
+  fixture.info = newer.info;
+  expect(await controller.check()).toMatchObject({ availableVersion: "0.1.2", shouldNotify: true });
+  expect(controller.status().reminder).toBeUndefined();
+});
+
 it("offers saved progress in manual mode only while the updater can resume", async () => {
   const directory = await mkdtemp(join(tmpdir(), "nightly-offer-"));
   const { backend, controller, asset } = setupNightly("manual", undefined, { partialDirectory: directory });

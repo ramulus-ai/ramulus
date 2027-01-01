@@ -561,6 +561,7 @@ const bridge: RamulusDesktopBridge = {
       check: () => ipcRenderer.invoke("ramulus:desktop-updater-check"),
       download: (channel, version) => ipcRenderer.invoke("ramulus:desktop-updater-download", channel, version),
       install: () => ipcRenderer.invoke("ramulus:desktop-updater-install"),
+      setReminder: (request) => ipcRenderer.invoke("ramulus:desktop-updater-reminder", request),
       dismiss: () => ipcRenderer.invoke("ramulus:desktop-updater-dismiss"),
       onStatus: (listener) => {
         const handler = (_event: Electron.IpcRendererEvent, status: DesktopUpdateStatus) => {

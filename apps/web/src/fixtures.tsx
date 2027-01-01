@@ -719,12 +719,15 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
         return updateStatus;
       },
       async download(channel, version) {
-        if (channel === updateStatus.channel && version === updateStatus.availableVersion)
-          emit({ ...updateStatus, state: "downloaded" });
+        if (channel === updateStatus.channel && version === updateStatus.availableVersion) {
+          const { reminder: _reminder, ...offer } = updateStatus;
+          emit({ ...offer, state: "downloaded", shouldNotify: true });
+        }
         return updateStatus;
       },
-      async dismiss() {
-        emit({ ...updateStatus, shouldNotify: false });
+      async setReminder({ action, channel, version }) {
+        if (channel === updateStatus.channel && version === updateStatus.availableVersion)
+          emit({ ...updateStatus, reminder: action, shouldNotify: false, installOnQuit: false });
         return updateStatus;
       },
       async install() {
