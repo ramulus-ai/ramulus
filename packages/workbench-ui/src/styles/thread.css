@@ -19,6 +19,11 @@
   flex-direction: column;
   overflow: clip;
 }
+/* A short thread has no way to scroll its first message out from under a recovery notice. */
+.conv .scroll-stage[data-scroll-top="false"][data-scroll-bottom="false"] > .conv-history-recovery.thread-cache-banner {
+  top: auto;
+  bottom: 10px;
+}
 .conv-swr-bar {
   position: absolute;
   top: 0;
