@@ -37,6 +37,7 @@ export interface LightboxImageItem {
   onLocate?: (() => void) | undefined;
   onReveal?: (() => void) | undefined;
   onQuote?: (() => void) | undefined;
+  onQuoteMarkup?: ((data: Blob, name: string) => Promise<void>) | undefined;
 }
 
 export type ImageSelection = number | ((index: number) => number);
