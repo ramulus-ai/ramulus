@@ -2,6 +2,7 @@
 // On phones the slider dots are the steps, so the value stays above the finger.
 
 import {
+  type AgentAuthOverride,
   type ExecutorInfo,
   type ModelOption,
   matchModelOption,
@@ -55,6 +56,9 @@ import { useModelEffortOptions } from "./use-model-effort-options.ts";
 import { usePickerSearch } from "./use-picker-search.ts";
 
 export interface ModelChipProps {
+  scopedCatalog?: boolean;
+  agentId?: string | undefined;
+  draftAuth?: AgentAuthOverride | null | undefined;
   exec: ExecutorInfo;
   workspaceId: string;
   modelId: string | null;
@@ -147,13 +151,15 @@ export interface ModelChipHandle {
 
 // The overlay lives outside the chip's React subtree. Publish just the changing
 // selection so the open menu keeps its own search, focus and scroll position.
-type PickerSelection = Pick<ModelChipProps, "modelId" | "effort" | "pinnedDefault"> & { fast: ModelChipProps["fast"] };
+type PickerSelection = Pick<ModelChipProps, "modelId" | "effort" | "pinnedDefault" | "draftAuth" | "agentId"> & {
+  fast: ModelChipProps["fast"];
+};
 
 export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function ModelChip(p, ref) {
   const overlays = useOverlays();
   const t = useT();
   const btnRef = useRef<HTMLButtonElement>(null);
-  const { modelId, effort, fast, pinnedDefault } = p;
+  const { modelId, effort, fast, pinnedDefault, draftAuth, agentId } = p;
   const latestOnPickRef = useRef(p.onPick);
   latestOnPickRef.current = p.onPick;
   const menu = useRef<{
@@ -169,8 +175,8 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
       open.close();
       return;
     }
-    open.selection.setState({ modelId, effort, fast, pinnedDefault });
-  }, [p.workspaceId, p.exec.id, modelId, effort, fast, pinnedDefault]);
+    open.selection.setState({ modelId, effort, fast, pinnedDefault, draftAuth, agentId });
+  }, [p.workspaceId, p.exec.id, modelId, effort, fast, pinnedDefault, draftAuth, agentId]);
   useLayoutEffect(() => () => menu.current?.close(), []);
   const resolved = resolveModel(p.exec, p.modelId, p.effort);
   const m = resolved.model ?? undefined;
@@ -178,7 +184,7 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
   // display name, never stale capabilities or another selection's settings.
   const lastName = useRef<{ workspace: string; executor: string; id: string | null; label: string } | null>(null);
   const previous = lastName.current;
-  const confirmed = m ? modelDisplayName(m, null, "") : null;
+  const confirmed = m ? modelDisplayName(m, null, "") : p.scopedCatalog ? p.modelId : null;
   const sameSelection =
     previous?.workspace === p.workspaceId && previous.executor === p.exec.id && previous.id === p.modelId;
   useLayoutEffect(() => {
@@ -212,7 +218,14 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
     const anchor = opts?.anchor ?? btnRef.current;
     if (!anchor) return;
     const align = opts?.align ?? p.align ?? "center";
-    const selection = createStore<PickerSelection>(() => ({ modelId, effort, fast, pinnedDefault }));
+    const selection = createStore<PickerSelection>(() => ({
+      modelId,
+      effort,
+      fast,
+      pinnedDefault,
+      draftAuth,
+      agentId,
+    }));
     const closeMenu = overlays.popover(
       anchor,
       (close) => (
@@ -286,11 +299,17 @@ function ModelPopover(props: ModelPopoverProps) {
     (s) => (host.executorsForWorkspace?.(p.workspaceId) ?? s.executors).find((e) => e.id === p.exec.id) ?? null,
     null,
   );
-  const exec = liveExec ?? p.exec;
+  const catalog = useActiveExecutorCatalog(liveExec, true, {
+    hydrate: true,
+    menu: true,
+    workspaceId: p.workspaceId,
+    agentId: p.agentId,
+    draftAuth: p.draftAuth,
+  });
+  const exec = catalog.exec ?? p.exec;
   const fallback = exec.readiness.catalogFallback;
   const notice = catalogStatus(fallback, t, useLocale());
   const reload = useReloadFeedback(exec.id);
-  const catalog = useActiveExecutorCatalog(liveExec, true, { hydrate: true, menu: true });
   const refreshing = reload.phase === "spinning" || catalog.loading;
   const [manualFailed, setRefreshFailed] = useState(false);
   const refreshFailed = manualFailed || catalog.failed;
@@ -311,6 +330,7 @@ function ModelPopover(props: ModelPopoverProps) {
   const refreshModels = () => {
     setRefreshFailed(false);
     void reload.run(async () => {
+      if (catalog.refreshAccount) return catalog.refreshAccount();
       const updated = await host.refreshExecutorModels?.(exec.id).catch(() => null);
       const ok =
         !updated?.readiness.catalogFallback &&

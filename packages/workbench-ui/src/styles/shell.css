@@ -3244,6 +3244,20 @@ img.wm {
 .grp[data-focus-only] .pane > .tabs {
   display: none;
 }
+.pane.single[data-immersive="true"] {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--stage-fill);
+}
+.stage[data-immersive="true"] {
+  padding: 0 var(--sar) var(--sab-eff) var(--sal);
+}
+.pane.single[data-immersive="true"] > .pane-body {
+  overflow: clip;
+  scrollbar-gutter: auto;
+  background: var(--stage-fill);
+}
 .grp[data-multi="true"] .pane {
   border: 1px solid var(--stage-border);
   border-radius: var(--radius-menu);

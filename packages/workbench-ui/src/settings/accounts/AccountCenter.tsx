@@ -365,7 +365,12 @@ export function AccountCenter(props: AccountCenterProps) {
         item.readiness.status !== "not-installed" &&
         item.accountRoutingVersion &&
         item.accountLifecycle?.reviewedBindings &&
-        isExecutorCompatibleWithProvider(unscopeIdentifier(item.id), credential.provider, credential.kind),
+        isExecutorCompatibleWithProvider(
+          unscopeIdentifier(item.id),
+          credential.provider,
+          credential.kind,
+          credential.baseUrl,
+        ),
     );
   };
   const chooseExecutor = (

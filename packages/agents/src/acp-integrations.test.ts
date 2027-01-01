@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSession, LibraryLaunch } from "@ramulus/core";
@@ -512,6 +512,7 @@ describe("Explicit local Magpie bindings", () => {
       expect(contents).not.toContain("IGNORED");
       expect(contents).not.toContain("embeddings/vector");
       expect(live.env[MAGPIE_ACP_URL_ENV]).toBeUndefined();
+      expect(live.env[MAGPIE_ACP_BINDING_ENV]).toBeUndefined();
       expect(live.env[MAGPIE_ACP_KEY_ENV]).toBeUndefined();
       const probeDir = join(dir, "probe");
       await mkdir(probeDir);
@@ -530,29 +531,53 @@ describe("Explicit local Magpie bindings", () => {
       await cache(launch, "commands");
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(await readFile(file, "utf8")).toEqual(contents);
+      fetcher.mockResolvedValueOnce(Response.json({ data: [{ id: "group/new-model" }] }));
+      await cache(launch, "open");
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(await readFile(file, "utf8")).toContain("group/new-model");
+      expect(await readFile(file, "utf8")).not.toContain(route);
       expect(await cache({ env: { HOME: dir }, extraArgs: [] }, "open")).toEqual({ env: { HOME: dir }, extraArgs: [] });
     },
   );
-  it("refuses non-loopback destinations and does not persist private keys or follow redirects", async () => {
+
+  it.each(["kilo", "factory-droid", "minimax-code"])(
+    "rejects a remote Magpie binding for %s before fetching models or creating a profile",
+    async (id) => {
+      const dir = await directory();
+      const fetcher = gateway();
+      const env = {
+        ...bound,
+        [MAGPIE_ACP_URL_ENV]: "https://remote.magpie.example/v1",
+        [MAGPIE_ACP_KEY_ENV]: "remote-magpie-key-fixture",
+      };
+
+      await expect(createMagpieLaunch(id, dir)({ env, extraArgs: [] }, "open")).rejects.toMatchObject({
+        code: "unsupported",
+        message: expect.stringContaining("local Magpie endpoint"),
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(await readdir(dir)).toEqual([]);
+    },
+  );
+
+  it("passes a local gateway key only to Kilo via the environment and disables redirects", async () => {
     const dir = await directory();
     const fetcher = gateway();
-    const kilo = createMagpieLaunch("kilo", dir);
-    await expect(
-      kilo({ env: { [MAGPIE_ACP_URL_ENV]: "https://example.org" }, extraArgs: [] }, "open"),
-    ).rejects.toMatchObject({ code: "unsupported" });
-    expect(fetcher).not.toHaveBeenCalled();
     const key = "sensitive-gateway-value";
     const launch = { env: { ...bound, [MAGPIE_ACP_KEY_ENV]: key }, extraArgs: [] };
-    const selected = await kilo(launch, "open");
+    const selected = await createMagpieLaunch("kilo", dir)(launch, "open");
+    expect(selected.env.KILO_MAGPIE_TOKEN).toBe(key);
     expect(await readFile(selected.env.KILO_CONFIG!, "utf8")).not.toContain(key);
     expect(fetcher).toHaveBeenCalledWith(
       `${bound[MAGPIE_ACP_URL_ENV]}/models`,
       expect.objectContaining({ redirect: "error" }),
     );
-    await expect(createMagpieLaunch("minimax-code", dir)(launch, "open")).rejects.toMatchObject({
-      code: "unsupported",
-    });
+    for (const id of ["factory-droid", "minimax-code"]) {
+      await expect(createMagpieLaunch(id, dir)(launch, "open")).rejects.toMatchObject({ code: "unsupported" });
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
+
   it("preserves MiniMax wire IDs while associating Magpie models with the connected account", async () => {
     gateway();
     const modelId = `custom_provider:magpie/${route}`;
@@ -575,6 +600,7 @@ describe("Explicit local Magpie bindings", () => {
     const fetcher = gateway();
     const base = "http://localhost:3425";
     for (const endpoint of [
+      "https://remote.magpie.example/v1",
       "http://u:k@localhost/v1",
       `${base}/v1?key=test`,
       `${base}/v1#token`,
@@ -613,12 +639,30 @@ describe("Explicit local Magpie bindings", () => {
     expect(await readFile(join(namespace, "auth.json"), "utf8")).toBe("{}");
   });
 
-  it("never copies native keys or hooks to MiniMax discovery", async () => {
+  it("keeps native keys, hooks and private Sync data out of MiniMax discovery", async () => {
     const dir = await directory();
     const data = join(dir, "home");
     await mkdir(data);
+    const privateSyncDir = join(data, "sync");
+    await mkdir(privateSyncDir);
+    const privateSyncContent = "private-sync-content-fixture";
+    await writeFile(join(privateSyncDir, "private.json"), privateSyncContent);
     const raw =
-      "defaultModel: custom_provider:demo/m\nhooks: [{ command: not-for-discovery }]\ncustom_provider:\n  demo:\n    enabled: true\n    options:\n      apiKey: sensitive-original\n    models:\n      m: {}\n";
+      "defaultModel: custom_provider:demo/m\n" +
+      "sync:\n" +
+      "  passphrase: sync-passphrase-fixture\n" +
+      "  storageCredential: sync-storage-credential-fixture\n" +
+      `  privateContent: ${privateSyncContent}\n` +
+      "hooks: [{ command: not-for-discovery }]\n" +
+      "custom_provider:\n" +
+      "  demo:\n" +
+      "    enabled: true\n" +
+      "    options:\n" +
+      "      apiKey: sensitive-original\n" +
+      "      passphrase: provider-passphrase-fixture\n" +
+      "      storageCredential: provider-storage-credential-fixture\n" +
+      "    models:\n" +
+      "      m: {}\n";
     await writeFile(join(data, "config.yaml"), raw);
     await integration("minimax-code").isolateDiscovery!(
       dir,
@@ -627,7 +671,15 @@ describe("Explicit local Magpie bindings", () => {
       "catalog",
     );
     const config = await readFile(join(dir, "mcode", "config.yaml"), "utf8");
-    expect(config).not.toMatch(/sensitive-original|not-for-discovery/);
+    expect(JSON.parse(config)).toMatchObject({
+      defaultModel: "custom_provider:demo/m",
+      custom_provider: { demo: { options: { apiKey: "discovery" }, models: { m: {} } } },
+    });
+    expect(config).not.toMatch(
+      /sensitive-original|not-for-discovery|sync-passphrase-fixture|sync-storage-credential-fixture|provider-passphrase-fixture|provider-storage-credential-fixture|private-sync-content-fixture/,
+    );
+    await expect(readFile(join(dir, "mcode", "sync", "private.json"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(data, "config.yaml"), "utf8")).toBe(raw);
+    expect(await readFile(join(privateSyncDir, "private.json"), "utf8")).toBe(privateSyncContent);
   });
 });

@@ -16,6 +16,53 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
+describe("Remote Magpie Vault bindings", () => {
+  const baseUrl = "https://remote.magpie.example/gateway/v1";
+  const apiKey = "remote-magpie-key-fixture";
+
+  function remoteBinding() {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-auth-magpie-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const db = openDb(join(dir, "host.sqlite"));
+    cleanups.push(() => db.close());
+    const repo = new Repo(db, () => ({ unavailable: null, git: null, branch: null, primary: true, worktree: false }));
+    const vault = new SecretVault(dir, "host_test", repo, { RAMULUS_VAULT_FILE_ONLY: "1" });
+    cleanups.push(() => vault.close());
+    const resolver = new AuthResolver(repo, vault);
+    const credential = vault.create({
+      label: "Remote Magpie",
+      provider: "magpie",
+      kind: "custom_gateway",
+      baseUrl,
+      secrets: { apiKey },
+    });
+    const authBindingOverride = { kind: "host_credential", credentialId: credential.id } as const;
+    const envFor = (executor: string) =>
+      resolver.resolveForTarget({ workspaceId: "", executor, authBindingOverride }, null).env;
+    return { credential, envFor };
+  }
+
+  it("injects the endpoint and key using each compatible executor's protocol", () => {
+    const { envFor } = remoteBinding();
+    const openai = { OPENAI_BASE_URL: baseUrl, OPENAI_API_KEY: apiKey };
+    for (const executor of ["codex", "opencode", "pi", "cline", "omp", "grok", "kimi", "hermes"]) {
+      expect(envFor(executor), executor).toEqual(openai);
+    }
+    expect(envFor("goose")).toEqual({ ...openai, GOOSE_PROVIDER: "openai", OPENAI_HOST: baseUrl });
+    expect(envFor("claude")).toEqual({
+      ANTHROPIC_BASE_URL: "https://remote.magpie.example/gateway",
+      ANTHROPIC_API_KEY: apiKey,
+    });
+  });
+
+  it("rejects remote overrides before injecting credentials into loopback-only adapters", () => {
+    const { envFor } = remoteBinding();
+    for (const executor of ["kilo", "factory-droid", "minimax-code"]) {
+      expect(() => envFor(executor)).toThrow("The selected credential does not support this executor.");
+    }
+  });
+});
+
 describe("AuthResolver credential binding priority", () => {
   it("resolves workspace/agent host_credential override env vars for external executors without leaking other credentials", () => {
     const dir = mkdtempSync(join(tmpdir(), "ramulus-auth-prio-"));

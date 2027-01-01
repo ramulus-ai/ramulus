@@ -322,7 +322,7 @@ Host 支持 `wheelSamples` 且探测或单笔写入实测至少 75 毫秒时，`
 
 `ResourceCache`（`resource-cache.ts`）提供统一的作用域感知内存缓存（`peek`、`read`、`prime`、`subscribe`、`invalidate`、`clear`），支持第 0 帧同步读取、单飞去重（仅当所有调用方都中止时才中止底层请求）、stale-while-revalidate（SWR）后台刷新，以及按键、前缀或标签失效。其 256 条目与 32 MiB LRU 目标会保留存在订阅者或正在读取的条目，并在条目空闲后裁剪超额部分。即使被替换的读取在淘汰之后才返回，也只有当前有效读取才能向其键发布结果。`HostStore` 暴露了 `resources` 并绑定声明式 `HostEvent` 失效规则（`item.upserted` 工具编辑 → `files:`/`tree:`/`changes:`/`diff:`，`workspace.upserted`/`worktreeOp.upserted` → `worktrees:`/`changes:`/`tree:`，`agent.upserted`/`assignment.upserted`/`report.created`/`crossQuestion.upserted` → `graph:`/`agentContext:`/`nativeSessions:`，`vault.updated` → `vault:status`）。DAG 读取按协调 ID 分键，指派、报告、跨 Agent 提问或被指派本地 Agent 的变化会按精确键使受影响的 DAG 失效。
 
-每个存储实例在内存中维护单个 Host 客户端与授权上下文的快照及会话投影，并暴露解耦的 `subscribeTree` 与按 Agent 订阅的 `subscribeConversation(agentId)` 通道，确保流式增量与 `host.cursor` 心跳不会触发无关视图重渲染。流式增量按帧边界合并（页面可见时使用 `requestAnimationFrame`，隐藏或 Node 环境下回退至 `16ms` 定时器，且在任意持久化 `HostEvent` 之前同步冲刷）为单次不可变状态更新。会话会通过 `peekConversation()` 同步水合、空闲时基于 `sinceSeq` 重新校验、在重校验时无断层保留已分页加载的旧回合、合并并发的 `loadOlderTurns`、超出 12 个 Agent 的内存 LRU 上限时将冷门未观察会话驱逐回 IDB，并订阅 `cache.onScopePurged`。SSE 观察始终在 `/api/events` 上注册 `streamId`，使动态 `setObservedAgents` 焦点过滤从启动伊始即生效（并对新聚焦的运行中 Agent 静默重校验），支持同源 Web/H5 多标签页共享单条 SSE（`shared-sse.ts`，基于 Web Locks + `BroadcastChannel` 选主、焦点并集转发与毫秒级零丢帧游标故障接管），同时包含 35 秒存活看门狗、指数抖动重连退避（`150ms` → `30s`）、`navigator.onLine === false` 时暂停离线重试、浏览器 `online`/`offline`/`visibilitychange` 唤醒监听、不清空热缓存并直接从上次持久化游标续传的软挂起/恢复（`suspend()`/`resume()`）、支持等待单次探测落定且不中断新开流的 `recheck()` 与 `dispose()`。
+每个存储实例在内存中维护单个 Host 客户端与授权上下文的快照及会话投影，并暴露解耦的 `subscribeTree` 与按 Agent 订阅的 `subscribeConversation(agentId)` 通道，确保流式增量与 `host.cursor` 心跳不会触发无关视图重渲染。流式增量按帧边界合并（页面可见时使用 `requestAnimationFrame`，隐藏或 Node 环境下回退至 `16ms` 定时器，且在任意持久化 `HostEvent` 之前同步冲刷）为单次不可变状态更新。会话会通过 `peekConversation()` 同步水合、空闲时基于 `sinceSeq` 重新校验、在重校验时无断层保留已分页加载的旧回合、合并并发的 `loadOlderTurns`、超出 12 个 Agent 的内存 LRU 上限时将冷门未观察会话驱逐回 IDB，并订阅 `cache.onScopePurged`。SSE 观察始终在 `/api/events` 上注册 `streamId`，使动态 `setObservedAgents` 焦点过滤从启动伊始即生效（并对新聚焦的运行中 Agent 静默重校验），支持同源 Web/H5 多标签页共享单条 SSE（`shared-sse.ts`，基于 Web Locks + `BroadcastChannel` 选主、焦点并集转发与毫秒级零丢帧游标故障接管），同时包含 35 秒存活看门狗、指数抖动重连退避（`150ms` → `30s`）、`navigator.onLine === false` 时降低前台重试频率、浏览器 `online` 和 `visibilitychange` 唤醒监听、不清空热缓存并直接从上次持久化游标续传的软挂起/恢复（`suspend()`/`resume()`）、支持等待单次探测落定且不中断新开流的 `recheck()` 与 `dispose()`。
 
 同一存储实例内，多个调用方共享进行中的延迟快照读取和同一 Agent 下同一条目的详情读取。每个调用方可以单独取消，最后一个离开时取消底层请求。读取缓存不保留已完成的正文，补全后的详情由会话持有。较新的流式条目优先于迟到的响应，若期间换成了新的精简预览，所有读者共享一次重试。挂起时释放这些读取，重置中断的分页和刷新标记，保留可见内容。只有当前事件流可以更新焦点、推进游标或结束重连尝试。
 
@@ -352,7 +352,7 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 
 每个 Host 的存储最多预取两个会话，另保留最多两个历史页，包含在途读取。历史页从调度起 30 秒后主动释放，名额满时先淘汰最早的一页。受限网络或按流量计费的 Relay 跳过两类预取。断流时取消未完成的预取，已完成的页面保留至过期。用户主动打开会话或翻页时立即接管匹配的请求，不再受预取限制。分页按每个会话估算 8 MiB 软上限（`maxRamConversationBytes`）。超出后从远端逐轮回收，目标为预算的 80%，保留连续窗口和双向重读游标。新读入页、相邻页、阅读锚点、活跃选区、流式轮次和待确认操作受到保护。存在保护项或断线时允许超过预算。独立持久化的最新会话片段不会被历史窗口覆盖。
 
-事件流断开后，客户端按退避策略重试，持续断开 5 秒后才显示断连提示。正在查看的远端会话仍在运行时，事件流重试失败后默认最多等待 5 秒。浏览器离线时仍暂停重试。如果断连发生在页面隐藏期间，这 5 秒从页面重新可见时开始计算。断连期间，已启用且授权有效的 Host 上的工作区保留上次上报的可用状态及不可用原因，连接状态单独跟踪。回到前台时，如果事件流已重新建立，或在探测期间收到了心跳或事件，健康检查失败不会再中断这条连接。自动刷新遇到短暂网络故障时，保留当前 Companion 的消息，并在重连或返回对话时重新校验。手动重试失败仍会显示错误。
+事件流断开后，客户端按退避策略重试，持续断开 5 秒后才显示断连提示。如果断连发生在页面隐藏期间，这 5 秒从页面重新可见时开始计算。浏览器在线且正在查看的远端会话仍在运行时，事件流重试失败后默认最多等待 5 秒。浏览器可能漏发上线通知，也可能在局域网仍能访问 Host 时报告离线。此时，前台客户端按约 5、10、20、30 秒的间隔重试远端连接，之后维持约 30 秒的间隔，每次等待时间都有少量随机浮动。页面隐藏时暂停这类重试，切回前台、收到上线通知或手动重试都会立即唤醒同一个重连循环。事件流恢复后，即使浏览器仍报告离线，等待中的会话也能补齐消息。断连期间，已启用且授权有效的 Host 上的工作区保留上次上报的可用状态及不可用原因，连接状态单独跟踪。回到前台时，如果事件流已重新建立，或在探测期间收到了心跳或事件，健康检查失败不会再中断这条连接。自动刷新遇到短暂网络故障时，保留当前 Companion 的消息，并在重连或返回对话时重新校验。手动重试失败仍会显示错误。
 
 重连时收到有效事件、心跳或连接稳定 200 毫秒后才重置退避。刚打开就结束的流保留累计中断时间。Relay 按 110 秒心跳使用 125 秒空闲阈值。Host 目录在启动、恢复、复查和批量加载时每批最多调度 3 台 Host，优先主 Host 和可见会话。首次尝试完成或等待达到 6.5 秒后释放启动名额。
 
@@ -477,6 +477,12 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 运行 `pnpm exec node scripts/bench-relay-regions.ts --runs=50` 重复测量慢读触发的选路。每轮新建连接，在文件传输过程中比较两条路径。加上 `--transient` 后，原路径在两次签名测量之间恢复，预期原事件流保持不变。持续变慢时，预期只切换一次，事件流续订，原路径上的文件完整传完。
 
 用 `--fault=process --runs=100` 终止承载当前事件流的 Relay 进程。两个 Relay 分别运行在本地子进程中。夹具等到 SDK 应用新提交的变更后，才重新启动被终止的 Relay 供下一轮使用。分别记录进程退出、会话失效、接管、订阅成功与追平积压的时间。加上 `--fault=outage` 后，两条设备连接同时中断至少 1.2 秒。本地投影必须仍可用，仅恢复备用区后要能追上最新状态。这些试验都共用一台机器和一个 Host。
+
+## Magpie
+
+可选的 `magpie.models({ credentialId, revision }, signal)` 从当前 Host 读取有数量限制的模型列表。请求不携带网关密钥，也不会改动其他工作区共享的执行器数据。
+
+可选的 `HostClient.magpie` 接口只对应一台 Host。通过 `directory.clientForHost(key)` 获取所选来源的客户端。`status(signal)` 校验经脱敏的状态。Host 声明 `canEmbed` 后，用 `web(signal)` 打开原生页面，再用同一授权客户端的 `request(input, signal)` 转发页面请求。两者均不重试写操作。会话内容不得进入缓存、快照或日志。配对管理员可查看状态，设备客户端不提供 `handoff`，Agent 客户端不提供这组接口。操作员调用 `handoff("magpie" | "sync")` 后若未收到回执，客户端不会自动重试。再次操作前请在该 Host 上确认结果。
 
 ## 视频工作室
 

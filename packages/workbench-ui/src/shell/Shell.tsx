@@ -1785,7 +1785,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                     <span className="tag syn">{t("shell.synthetic")}</span>
                   ) : null}
                 </div>
-                <ConnectionTag inert={sheet || (seats.right === "sheet" && rightOn)} />
+                {!dest.immersive && <ConnectionTag inert={sheet || (seats.right === "sheet" && rightOn)} />}
                 <span className="update-slot" ref={setUpdateSlot} />
                 {dest.TopActions ? (
                   <div className="top-actions" inert={sheet || (seats.right === "sheet" && rightOn)}>
@@ -1999,6 +1999,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           <main
             ref={stageRef}
             className="stage"
+            data-immersive={dest.immersive ? "true" : undefined}
             data-mode-switch={!seats.compact ? "true" : undefined}
             aria-hidden={settingsOpen ? true : undefined}
             inert={
@@ -2012,6 +2013,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
             }
           >
             {seats.compact &&
+            !dest.immersive &&
             !mobileCoversStage &&
             !(mobileView === "detail" && (key?.startsWith("agent:") || key?.startsWith("team:"))) ? (
               <ConnectionTag compact />

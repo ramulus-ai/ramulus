@@ -1592,7 +1592,16 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
   it("keeps Plugins visible on fresh and upgraded rails and respects explicit hiding", () => {
     const previous = ["workbench", "computer", "history", "plans", "spec", "library"];
     const rail = defaultPrefs().rail;
-    expect(visibleRailDests(rail)).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "plugins"]);
+    expect(visibleRailDests(rail)).toEqual([
+      "workbench",
+      "computer",
+      "history",
+      "plans",
+      "spec",
+      "library",
+      "magpie",
+      "plugins",
+    ]);
     expect(visibleRailDests(applyRailPreset("focused", rail))).toContain("plugins");
     expect(visibleRailDests(sanitizeRailPrefs({ order: previous }))).toEqual(visibleRailDests(rail));
     const customized = sanitizeRailPrefs({ order: ["workbench", "library", "plugins"], hidden: ["plugins"] });

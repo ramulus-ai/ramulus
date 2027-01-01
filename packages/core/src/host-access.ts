@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { CommandType } from "./commands.ts";
 import { DeviceManagement, ManagementDomains } from "./device-management.ts";
 import { Snapshot } from "./events.ts";
+import { isLoopbackHostname } from "./loopback.ts";
 import { DeviceAccessScope, DeviceCapability, Id, RouteKind } from "./model.ts";
 
 const Key = z
@@ -9,7 +10,7 @@ const Key = z
   .regex(/^[A-Za-z0-9_-]+$/)
   .max(256);
 export const AccessSecret = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-export { DeviceAccessScope, DeviceCapability, RouteKind };
+export { DeviceAccessScope, DeviceCapability, isLoopbackHostname, RouteKind };
 
 /** Capability shared by the project and workspace management commands. */
 export function requiredDeviceManagementCapability(type: CommandType): DeviceCapability | undefined {
@@ -46,15 +47,6 @@ function parseIpv4Octets(host: string): [number, number, number, number] | null 
   const [a, b, c, d] = nums;
   if (a === undefined || b === undefined || c === undefined || d === undefined) return null;
   return [a, b, c, d];
-}
-
-/** True when hostname refers to loopback (`localhost`, `127.0.0.1`, `[::1]`). */
-export function isLoopbackHostname(hostname: string): boolean {
-  const normalized = hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
 }
 
 /** True when hostname is a Tailscale CGNAT IPv4 address (`100.64.0.0/10`, WireGuard-encrypted at L3). */

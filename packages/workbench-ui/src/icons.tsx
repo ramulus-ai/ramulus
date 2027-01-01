@@ -21,11 +21,11 @@ import {
   BRAND_MARK_VIEWBOX,
 } from "./brand-mark.ts";
 import { renderIconAnatomy } from "./icon-anatomy.tsx";
-import { ICON_PATHS, type IconName } from "./icon-paths.ts";
+import { ICON_PATHS, type IconName as PathIconName } from "./icon-paths.ts";
 import { formatChordText, isMacPlatform, parseKbdParts } from "./state/shortcuts.ts";
 import { trackMotionVisibility } from "./ui/motion-visibility.ts";
 
-export type { IconName };
+export type IconName = PathIconName | "magpie";
 
 /** Theme-adaptive Ramulus brand mark driven by --brand-mark-bg / --brand-mark-fg tokens with subtle glazed depth. */
 export function BrandMark({
@@ -137,6 +137,9 @@ export function BrandEmblem({
 }
 
 export function Icon({ name, cls = "" }: { name: IconName; cls?: string }) {
+  if (name === "magpie") {
+    return <span className={`i ${cls}`.trim()} data-ic={name} aria-hidden="true" />;
+  }
   const anatomy = renderIconAnatomy(name);
   return (
     <svg className={`i ${cls}`.trim()} data-ic={name} viewBox="0 0 24 24" aria-hidden="true">

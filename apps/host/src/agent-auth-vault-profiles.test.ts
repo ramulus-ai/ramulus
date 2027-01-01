@@ -25,6 +25,7 @@ import {
   deviceProofPayload,
   HostAccessRoutes,
   type HostInvitation,
+  MagpieRoutes,
   RECEIPT_MATCH_HEADER,
   Routes,
   sharedLoginIdentity,
@@ -211,6 +212,155 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     await owner.deviceAccess.update(grant.id, { capabilities: ["read", "admin"] });
     expect((await save(scope)).status).toBe(200);
     expect(host.repo.executorBindings("codex")).toHaveLength(2);
+  });
+
+  it("allows paired admin Magpie observations, keeps launches operator-only and rejects custom commands", async () => {
+    const h = await startFixture();
+    const status = vi.spyOn(h.host.magpie, "status").mockResolvedValue({
+      state: "healthy",
+      version: "1.0.2",
+      endpoint: "http://localhost:3425",
+      canOpen: true,
+      sync: { state: "off", provider: null },
+    });
+    const launch = vi.spyOn(h.host.magpie, "handoff").mockResolvedValue({ state: "requested", guide: "sync" });
+    const paired = async (admin: boolean) => {
+      const token = await redeemDevice(
+        h.host.devices,
+        h.host.devices.issue({
+          scope: "full",
+          capabilities: admin ? ["read", "admin"] : ["read", "operate"],
+          workspaceIds: [],
+          relay: false,
+        }),
+        admin ? "Admin" : "Ordinary",
+      );
+      return {
+        authorization: `Ramulus-Device ${token}`,
+        "x-ramulus-host": h.host.hostId,
+        "x-ramulus-epoch": h.host.identity.identity.dataEpoch,
+        "content-type": "application/json",
+      };
+    };
+    const admin = await paired(true);
+    const read = (headers: Record<string, string>) => fetch(h.origin + MagpieRoutes.status, { headers });
+    const open = (headers: Record<string, string>, body: unknown) =>
+      fetch(h.origin + MagpieRoutes.handoff, { method: "POST", headers, body: JSON.stringify(body) });
+    const device = await paired(false);
+    expect((await read(device)).status).toBe(403);
+    const session = { id: crypto.randomUUID(), bundle: "bundle", boot: "boot" };
+    const web = vi.spyOn(h.host.magpie, "openWeb").mockResolvedValue(session);
+    const post = (route: string, headers: Record<string, string>, body: unknown) =>
+      fetch(h.origin + route, { method: "POST", headers, body: JSON.stringify(body) });
+    for (const route of [MagpieRoutes.web, MagpieRoutes.request, MagpieRoutes.models]) {
+      expect((await post(route, device, {})).status).toBe(403);
+      expect((await post(route, { authorization: "Ramulus-Agent fixture" }, {})).status).toBe(403);
+      expect((await post(route, { ...admin, "x-ramulus-epoch": "stale" }, {})).status).toBe(409);
+      expect((await post(route, admin, { url: "http://outside" })).status).toBe(400);
+    }
+    expect(web).not.toHaveBeenCalled();
+    const native = await post(MagpieRoutes.web, admin, {});
+    expect(native.headers.get("cache-control")).toBe("no-store");
+    expect(await native.json()).toEqual(session);
+    expect(web).toHaveBeenCalledOnce();
+    expect(
+      (await post(MagpieRoutes.request, admin, { id: session.id, path: "api/settings", method: "GET" })).status,
+    ).toBe(410);
+    expect((await read({ authorization: "Ramulus-Agent fixture" })).status).toBe(403);
+    expect((await read({ ...admin, "x-ramulus-epoch": "stale" })).status).toBe(409);
+    expect(status).not.toHaveBeenCalled();
+    const result = await read(admin);
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(await result.json()).toMatchObject({ canOpen: false, canEmbed: true, state: "healthy" });
+    expect((await open(admin, { surface: "magpie" })).status).toBe(403);
+    expect((await open(h.operator, { surface: "sync", url: "https://untrusted" })).status).toBe(400);
+    expect((await open(h.operator, { surface: "web" })).status).toBe(400);
+    expect(launch).not.toHaveBeenCalled();
+    const client = createHostClient({ baseUrl: h.origin, token: h.host.token });
+    expect((await client.magpie!.status()).canOpen).toBe(true);
+    expect(await client.magpie!.handoff!("sync")).toEqual({ state: "requested", guide: "sync" });
+    expect(launch).toHaveBeenCalledExactlyOnceWith({ surface: "sync" });
+  });
+
+  it("reads the current Magpie routes without re-verifying credentials or sharing stale revisions", async () => {
+    const { host, origin } = await startFixture();
+    const client = createHostClient({ baseUrl: origin, token: host.token, fetch: globalThis.fetch });
+    const key = "fixture-gateway-secret";
+    const cred = host.vault.create({
+      provider: "magpie",
+      kind: "custom_gateway",
+      label: "Portable",
+      baseUrl: "https://other.example/v1",
+      secrets: { apiKey: key },
+    });
+    const input = { credentialId: cred.id, revision: cred.configRevision ?? null };
+    const before = host.vault.list();
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json({ data: [{ id: "auto/demo" }, { id: key }, { id: "image", type: "embedding" }] }),
+      )
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "group/new", reasoning_levels: ["low", "high"] }] }))
+      .mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(new Response(key, { status: 500 }));
+    try {
+      const pair = await Promise.all([host.vault.magpieModels(input), host.vault.magpieModels(input)]);
+      expect(pair[0]).toEqual([{ id: "auto/demo", efforts: [] }]);
+      expect(pair[1]).toEqual(pair[0]);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledWith(
+        "https://other.example/v1/models",
+        expect.objectContaining({ redirect: "error" }),
+      );
+      await expect(client.magpie!.models!(input)).resolves.toEqual([{ id: "group/new", efforts: ["low", "high"] }]);
+      await expect(client.magpie!.models!(input)).resolves.toEqual([]);
+      await expect(client.magpie!.models!(input)).rejects.toMatchObject({ status: 502 });
+      await expect(client.magpie!.models!({ ...input, revision: "retired" })).rejects.toMatchObject({ status: 409 });
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(host.vault.list()).toEqual(before);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("keeps remote Magpie gateway errors and echoed keys out of verification feedback and snapshots", async () => {
+    const h = await startFixture();
+    const key = "remote-fixture-gateway-value";
+    const credential = h.host.vault.create({
+      provider: "magpie",
+      kind: "custom_gateway",
+      label: "Other computer",
+      baseUrl: "https://other.example/v1",
+      secrets: { apiKey: key },
+    });
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(key, { status: 401, statusText: key }))
+      .mockRejectedValueOnce(new Error(key))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: key }, { id: "{env:SECRET}" }, { id: "model-one" }] }))
+      .mockResolvedValueOnce(Response.json({ error: key }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: key }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "model-one" }], extra: "x".repeat(2 * 1024 * 1024) }));
+    try {
+      expect(await h.host.vault.verify(credential.id)).toMatchObject({ status: "invalid", message: "HTTP 401" });
+      expect(fetcher).toHaveBeenCalledWith(
+        "https://other.example/v1/models",
+        expect.objectContaining({ redirect: "error", headers: { Authorization: `Bearer ${key}` } }),
+      );
+      expect(JSON.stringify(await h.host.vault.verify(credential.id))).not.toContain(key);
+      expect(JSON.stringify(h.host.vault.list())).not.toContain(key);
+      expect(await h.host.vault.verify(credential.id)).toMatchObject({ status: "ok", models: ["model-one"] });
+      for (const reason of ["bad shape", "only echoed secret", "oversized catalog"]) {
+        expect(await h.host.vault.verify(credential.id), reason).toMatchObject({
+          ok: false,
+          status: "unverified",
+          models: [],
+        });
+      }
+      expect(JSON.stringify(h.host.vault.list())).not.toContain(key);
+    } finally {
+      fetcher.mockRestore();
+    }
   });
 
   it("keeps the default catalog during workspace edits and metadata checks, invalidating only its launch configuration", async () => {

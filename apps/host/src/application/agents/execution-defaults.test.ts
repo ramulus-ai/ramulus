@@ -237,6 +237,17 @@ describe("resolveInheritedExecution", () => {
     expect(() => resolveInheritedExecution({ parent: null, executors })).toThrow(/Provide executor/);
   });
 
+  it("preserves a requested Magpie route even when the native catalog advertises a bare model with the same name", () => {
+    const executors = fakeExecutors({
+      codex: [{ id: "gpt-6-luna", label: "Luna", efforts: ["low"], defaultEffort: "low", isDefault: true }],
+    });
+    for (const requestedModel of ["auto/gpt-6-luna", "group/gpt-6-luna"]) {
+      expect(resolveExecutionWithRouting({ requestedExecutor: "codex", requestedModel, executors }).model).toBe(
+        requestedModel,
+      );
+    }
+  });
+
   it("canonicalizes requested model aliases against local executor catalogs (skipping remote peers)", () => {
     const aliasExecutors = fakeExecutors({
       pi: [

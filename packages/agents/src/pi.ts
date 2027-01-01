@@ -16,6 +16,7 @@ import {
   canonicalizeEffort,
   type ExecutorAuthInfo,
   type FileDiff,
+  hasModelIdSuffix,
   type Location,
   type ModelOption,
   type ModelSelection,
@@ -253,12 +254,12 @@ export function resolvePiModelChoice(
 
   const suffixFull = entries.filter((e) => {
     const fullLower = `${e.provider}/${e.modelId}`.toLowerCase();
-    return fullLower.endsWith(`/${reqLower}`) || reqLower.endsWith(`/${fullLower}`);
+    return hasModelIdSuffix(fullLower, reqLower, false) || hasModelIdSuffix(reqLower, fullLower, false);
   });
   if (suffixFull.length === 1) return suffixFull[0] ?? null;
 
   if (reqLower.includes("/")) {
-    const suffixId = entries.filter((e) => reqLower.endsWith(`/${e.modelId.toLowerCase()}`));
+    const suffixId = entries.filter((e) => hasModelIdSuffix(reqLower, e.modelId.toLowerCase(), false));
     if (suffixId.length === 1) return suffixId[0] ?? null;
   }
 

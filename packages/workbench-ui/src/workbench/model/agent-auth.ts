@@ -179,7 +179,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
   const matchingPools = execRawId ? pools.filter((p) => p.executor === execRawId) : EMPTY_ACCOUNT_POOLS;
   const matchingProfiles = execRawId ? profiles.filter((p) => p.executor === execRawId) : EMPTY_AGENT_PROFILES;
   const matchingCredentials = execRawId
-    ? credentials.filter((c) => isExecutorCompatibleWithProvider(execRawId, c.provider, c.kind))
+    ? credentials.filter((c) => isExecutorCompatibleWithProvider(execRawId, c.provider, c.kind, c.baseUrl))
     : EMPTY_VAULT_CREDENTIALS;
 
   const nativeAccounts = exec?.auth?.accounts ?? EMPTY_AUTH_ACCOUNTS;
