@@ -1355,16 +1355,23 @@ export function createKeyboardMotionController({
     mode: "waapi" | "stream",
     durationMs: number,
     surfaces: CapturedSurface[],
+    previous?: DockSession,
   ): DockSession | null => {
     const stageEl = getAppEl()?.querySelector<HTMLElement>(":scope > .stage") ?? null;
     const prevDockTops = surfaces.map((s) => s.anchor.getBoundingClientRect().top);
     const scrollOffset = (s: CapturedSurface) =>
-      s.centeredContent && s.scrollInner
+      (s.centeredContent || previous) && s.scrollInner
         ? -s.scrollInner.getBoundingClientRect().top / zoom
         : (s.scroller?.scrollTop ?? 0);
     const prevScrollTops = surfaces.map(scrollOffset);
     const paneDelta = (committedVpH - kb.viewportHeight) / zoom;
 
+    if (previous) {
+      // The live anchors include the unfinished glide. Cancel it only after
+      // sampling them, and keep the lift limit relative to that same position.
+      for (const s of surfaces) s.maxLiftPx += parseTranslateY(s.dock);
+      cancelAnimations(previous);
+    }
     commitAndTrack(kb);
 
     const stagePadClosed = stageEl ? Number.parseFloat(getComputedStyle(stageEl).paddingBottom) || 0 : 0;
@@ -1420,7 +1427,10 @@ export function createKeyboardMotionController({
       if (Math.abs(dockDelta) >= 1 || s.draft?.trim) anyMoved = true;
     }
 
-    if (!anyMoved) return null;
+    if (!anyMoved) {
+      if (previous) finishDockSession(previous, null, false);
+      return null;
+    }
 
     const cur: DockSession = {
       category: "dock",
@@ -1456,6 +1466,10 @@ export function createKeyboardMotionController({
       return cur;
     }
 
+    if (previous) {
+      const travel = Math.max(...dockDeltas.map(Math.abs));
+      durationMs = scaleReversalDuration(durationMs, travel, Math.max(...previous.closeDockDeltas.map(Math.abs)));
+    }
     const timing: KeyframeAnimationOptions = { duration: durationMs, easing: kb.easing, fill: "both" };
     let primaryAnim: Animation | null = null;
     for (const [i, s] of surfaces.entries()) {
@@ -1540,6 +1554,31 @@ export function createKeyboardMotionController({
     primaryAnim.onfinish = settle;
     cur.settleTimer = setTimeout(settle, durationMs + 70);
     return cur;
+  };
+
+  const startDockClosing = (
+    kb: KeyboardState,
+    zoom: number,
+    fitViewport: boolean,
+    durationMs: number,
+    surfaces: CapturedSurface[],
+    previous?: DockSession,
+  ) => {
+    if (durationMs > 0) {
+      const closing = startDockClosingFromCommitted(kb, zoom, "waapi", durationMs, surfaces, previous);
+      if (closing && getAppEl()?.dataset.companionTalk === "true") syncDismissal(closing.animations, kb.dismissalStart);
+      return;
+    }
+    const targetInset = fitViewport ? 0 : (kb.targetHeight ?? 0);
+    const closedKb: KeyboardState = {
+      ...kb,
+      inset: targetInset,
+      rawHeight: targetInset,
+      open: targetInset >= 100,
+      viewportHeight: fitViewport ? kb.stableHeight : kb.viewportHeight,
+    };
+    const closing = startDockClosingFromCommitted(closedKb, zoom, "stream", 0, surfaces, previous);
+    if (closing) applyStreamDockFrame(closing, kb, zoom, fitViewport);
   };
 
   // ── Strategy B Runners (Dialogs, BottomSheets, Floating Sheets) ────────────
@@ -2196,6 +2235,24 @@ export function createKeyboardMotionController({
             else commitLayout(kb, { stateOnly: true });
             return;
           }
+          // A phone may restore its viewport in two steps. The first close
+          // committed an intermediate layout, so animating its transform back
+          // to zero would leave the last few pixels for the idle notification.
+          if (
+            cur.mode === "waapi" &&
+            cur.kind === "closing" &&
+            appEl?.dataset.tier === "mobile" &&
+            isShrinking &&
+            (kb.phase === "closing" || kb.phase === "closed")
+          ) {
+            // A final browser resize can look like a stream with no duration.
+            // Keep following actual frames until all occlusion is gone.
+            const atRest = fitViewport ? kb.viewportHeight >= kb.stableHeight : kb.inset === 0;
+            const duration =
+              effectiveDuration || (atRest ? cur.pendingKb.viewportDurationMs || cur.pendingKb.durationMs : 0);
+            startDockClosing(kb, z, fitViewport, duration, cur.surfaces, cur);
+            return;
+          }
           if (isStreaming && (kb.phase === "opening" || kb.phase === "closing")) {
             if (cur.mode === "waapi") {
               cancelAnimations(cur);
@@ -2510,19 +2567,7 @@ export function createKeyboardMotionController({
           }
           const canStreamClose = fitViewport ? committedVpH < kb.stableHeight - 1 : committedInset > 0;
           if (kb.phase === "closing" && canStreamClose) {
-            const targetInset = fitViewport ? 0 : (kb.targetHeight ?? 0);
-            const targetVpH = fitViewport ? kb.stableHeight : kb.viewportHeight;
-            const closedKb: KeyboardState = {
-              ...kb,
-              inset: targetInset,
-              rawHeight: targetInset,
-              open: targetInset >= 100,
-              viewportHeight: targetVpH,
-            };
-            const closingSession = startDockClosingFromCommitted(closedKb, z, "stream", 0, surfaces);
-            if (closingSession) {
-              applyStreamDockFrame(closingSession, kb, z, fitViewport);
-            }
+            startDockClosing(kb, z, fitViewport, 0, surfaces);
             return;
           }
         }
@@ -2544,9 +2589,7 @@ export function createKeyboardMotionController({
             return;
           }
           if (isShrinking) {
-            const closing = startDockClosingFromCommitted(kb, z, "waapi", effectiveDuration, surfaces);
-            if (closing && appEl?.dataset.companionTalk === "true")
-              syncDismissal(closing.animations, kb.dismissalStart);
+            startDockClosing(kb, z, fitViewport, effectiveDuration, surfaces);
             return;
           }
         }

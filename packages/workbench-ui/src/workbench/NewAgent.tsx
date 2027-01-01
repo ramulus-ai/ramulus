@@ -52,6 +52,7 @@ import {
   resolvePreferredModelConfig,
   resolveWorkspaceOrchDefault,
 } from "../state/composer-memory.ts";
+import { reviewedDraftDefault } from "../state/draft-store.ts";
 import { resolvePermission } from "../state/permissions.ts";
 import { composerOf, type DraftSubmission, type StashedNewDraft, useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
@@ -335,19 +336,20 @@ export function NewAgentDraft({
   );
   const authority = ws && expectedDefault ? accountDraftAuthority(api.host, ws.id) : null;
   const previewForWorkspace = (workspaceId: string) =>
-    hasInput && ws && expectedDefault
+    ws && expectedDefault
       ? JSON.stringify([draftHostKey, authority, workspaceId, ws.projectId, rawExec, expectedDefault])
       : null;
   const preview = ws ? previewForWorkspace(ws.id) : null;
   const reviewedDefault = prefs.reviewedDefault ?? null;
+  // Attachments, restored drafts and account changes can arrive without an editor event.
   useLayoutEffect(() => {
     if (pending) return;
-    const next = hasInput && !authOverride ? (reviewedDefault ?? preview) : null;
+    const next = reviewedDraftDefault(prefs, hasInput, preview);
     if (next === reviewedDefault) return;
     api.ui.getState().set((state) => ({
       comp: { ...state.comp, [tabKey]: { ...composerOf(state, tabKey), reviewedDefault: next } },
     }));
-  }, [api.ui, authOverride, hasInput, pending, preview, reviewedDefault, tabKey]);
+  }, [api.ui, hasInput, pending, prefs, preview, reviewedDefault, tabKey]);
   const defaultChanged = hasInput && !authOverride && reviewedDefault !== null && reviewedDefault !== preview;
   const setAuthOverride = (accountChoice: { executor: string; hostKey: string; target: AgentAuthOverride } | null) => {
     api.ui.getState().set((state) => ({
@@ -355,7 +357,7 @@ export function NewAgentDraft({
         ...state.comp,
         [tabKey]: {
           ...composerOf(state, tabKey),
-          reviewedDefault: accountChoice ? null : preview,
+          reviewedDefault: hasInput && !accountChoice ? preview : null,
           accountChoice: accountChoice && ws ? { ...accountChoice, scope: accountDraftScope(api.host, ws.id) } : null,
         },
       },
@@ -1618,6 +1620,7 @@ export function NewAgentDraft({
   const composerEl = (
     <Composer
       target={tabKey}
+      draftAccountPreview={preview}
       accountProfile={accountProfile}
       draftAuth={staleChoice ? null : activeOverride?.target}
       independentCredential={independentCredential}

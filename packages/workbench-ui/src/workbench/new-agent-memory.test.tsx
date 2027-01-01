@@ -6,6 +6,7 @@ import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { primaryModifier, selectWorktrees } from "../shell/navigation.test-support.ts";
 import { formatChordText } from "../state/shortcuts.ts";
+import * as uiStore from "../state/ui-store.ts";
 import { preloadSettings, Workbench } from "../Workbench.tsx";
 
 afterEach(() => {
@@ -107,6 +108,40 @@ function closeDraftSession(session: ReturnType<typeof createStudyDraft>) {
 }
 
 describe("New Agent memory, draft persistence, and recovery", () => {
+  it("records the default account in the same update as the first and last character", async () => {
+    const ui = uiStore.createUiStore(null);
+    const create = vi.spyOn(uiStore, "createUiStore").mockReturnValueOnce(ui);
+    const session = createStudyDraft({ kind: "isolated_profile", profileId: "example-01" });
+    try {
+      await waitFor(() => expect(session.store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      await accountButton(/01 · Acme Engineering/);
+      const editor = await within(activeNewWrap()!).findByRole("textbox", { name: "消息输入" });
+      const target = editor.closest<HTMLElement>(".composer")!.dataset.target!;
+      act(() => editor.focus());
+      const edits: Array<[string, boolean]> = [];
+      const unsubscribe = ui.subscribe((state, prev) => {
+        if (state.drafts[target] !== prev.drafts[target]) {
+          edits.push([state.drafts[target]!, Boolean(state.comp[target]?.reviewedDefault)]);
+        }
+      });
+      for (const detail of ["你", "你好", "", "好"]) {
+        fireEvent(editor, new CustomEvent("ramulus:set-value", { detail }));
+      }
+      unsubscribe();
+      expect(edits).toEqual([
+        ["你", true],
+        ["你好", true],
+        ["", false],
+        ["好", true],
+      ]);
+      expect(document.activeElement).toBe(editor);
+    } finally {
+      create.mockRestore();
+      closeDraftSession(session);
+    }
+  });
+
   it.each(["unchanged", "changed", "stashed", "malformed"] as const)(
     "restores the reviewed default after reload (%s)",
     async (mode) => {
