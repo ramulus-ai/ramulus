@@ -669,13 +669,12 @@ describe("Companion inspector workspace navigation", () => {
       const companion = {
         companionId: "companion-ramulus",
         name: "Ramulus",
-        status: "active",
         hostId: "host-local",
-      } as unknown as Parameters<typeof CompanionComposer>[0]["companion"];
+      };
       return (
         <CompanionComposer
           companion={companion}
-          companions={[companion]}
+          companions={[]}
           matters={[]}
           activeMatter={null}
           config={null}

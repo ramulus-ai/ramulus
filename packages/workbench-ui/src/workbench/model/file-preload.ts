@@ -106,7 +106,7 @@ function getHighlightModule(): Promise<HighlightModule> {
   return highlightModPromise;
 }
 
-function isDataSaverEnabled(): boolean {
+export function isDataSaverEnabled(): boolean {
   if (typeof navigator === "undefined") return false;
   const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
   if (!conn) return false;

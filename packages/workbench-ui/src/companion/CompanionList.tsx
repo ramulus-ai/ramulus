@@ -3,9 +3,20 @@
 // preserving each Companion's scoped Workbench window group (`companion@<companionId>`) on switch.
 import { companionCopyItems } from "../model/entity-copy.ts";
 import "./companion-dest-styles.ts";
+import type { HostStore } from "@ramulus/client";
 import { resolveCompanionPalette } from "@ramulus/companion";
 import { type CompanionSummary, degradeRamulusMarkup } from "@ramulus/core";
-import { type CSSProperties, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  memo,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { sourceDotState } from "../host/use-connection-state.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
@@ -30,6 +41,7 @@ import {
 import { companionTalkKey, openCompanionViewTab } from "./keys.ts";
 import {
   type HostCompanionGroup,
+  openCompanionMessages,
   sameCompanionRef,
   toCompanionRef,
   useCompanionActions,
@@ -314,6 +326,24 @@ function rowMenu(
   return items;
 }
 
+// Pointer and keyboard intent can warm a different row than the inbox chose.
+// Only the phone inbox always navigates to an unfiltered conversation.
+function messageHandlers(host: HostStore, companionId: string, inbox: boolean) {
+  const warm = () => void host.loadCompanionMessages?.(companionId, { cacheOnly: true });
+  return {
+    onFocus: warm,
+    onPointerEnter(event: PointerEvent<HTMLButtonElement>) {
+      if (event.pointerType === "mouse") warm();
+    },
+    onPointerDown(event: PointerEvent<HTMLButtonElement>) {
+      if (event.isPrimary && event.button === 0) warm();
+    },
+    onClickCapture() {
+      if (inbox) void openCompanionMessages(host, companionId, null);
+    },
+  };
+}
+
 function useCompanionOpener(inbox: boolean, { selectCompanion, openPanel }: ReturnType<typeof useCompanionActions>) {
   const api = useShell();
   return (
@@ -440,6 +470,7 @@ const CompanionPinTile = memo(function CompanionPinTile({
         aria-current={active ? "page" : undefined}
         aria-label={[companion.name, t("companion.list.pinned"), statusText].filter(Boolean).join(" · ")}
         aria-description={[showHost ? hostName : null].filter(Boolean).join(" · ") || undefined}
+        {...messageHandlers(api.host, companion.companionId, inbox)}
         onClick={() => open(companion)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -607,6 +638,7 @@ const CompanionRow = memo(function CompanionRow({
             .filter(Boolean)
             .join(" · ") || undefined
         }
+        {...messageHandlers(api.host, companion.companionId, inbox)}
         onClick={() => open(companion)}
         onContextMenu={(e) => {
           e.preventDefault();
