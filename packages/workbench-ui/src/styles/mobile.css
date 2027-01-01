@@ -591,7 +591,7 @@
 .app[data-tier="mobile"][data-mob-top-floating="true"] .conv-swr-bar {
   top: var(--mob-top-total);
 }
-.app[data-tier="mobile"][data-mob-top-floating="true"] .conv-findbar {
+.app[data-tier="mobile"][data-mob-top-floating="true"] :is(.conv-findbar, .thread-cache-banner) {
   top: calc(var(--mob-top-total) + 4px);
 }
 .app[data-tier="mobile"][data-mob-top-floating="true"] .stage > .conn-tag {
@@ -600,7 +600,8 @@
 .app[data-tier="mobile"][data-mob-top-floating="true"]:not([data-keyboard-viewport]) .conv-swr-bar {
   top: calc(var(--mob-top-total) + calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)));
 }
-.app[data-tier="mobile"][data-mob-top-floating="true"]:not([data-keyboard-viewport]) .conv-findbar {
+.app[data-tier="mobile"][data-mob-top-floating="true"]:not([data-keyboard-viewport])
+  :is(.conv-findbar, .thread-cache-banner) {
   top: calc(var(--mob-top-total) + calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) + 4px);
 }
 .app[data-tier="mobile"][data-mob-top-floating="true"]:not([data-keyboard-viewport]) .stage > .conn-tag {

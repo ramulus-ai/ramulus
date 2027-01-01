@@ -803,6 +803,13 @@ describe("atomic openTab, tab-info isolation, divider 50/50 reset, and stage-mot
       expect(calls[4]?.el).toBe(stage.querySelector("[data-tab-panel]:not([inert]) .dock-in"));
       expect(calls[4]?.frames.every((frame) => frame.transform === undefined)).toBe(true);
       expect(calls[4]?.opts.duration).toBe(calls[3]?.opts.duration);
+
+      // Conversation owns its scroll and loading transition, so warm conversation panels do not
+      // receive a second shell-level fade on tab activation.
+      const conversationPanel = document.createElement("div");
+      conversationPanel.innerHTML = '<div class="conv"><div class="scroll-stage"></div></div>';
+      animateTabPanelReveal(conversationPanel);
+      expect(calls).toHaveLength(5);
     } finally {
       Element.prototype.animate = origAnimate;
       window.matchMedia = origMatchMedia;
