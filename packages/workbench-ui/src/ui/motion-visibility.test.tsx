@@ -9,6 +9,7 @@ import { useSettledActivity } from "../workbench/use-settled-activity.ts";
 import {
   advancePastActiveVisualFence,
   computeSmoothStreamCps,
+  streamBufferMs,
   updateArrivalRateEwma,
   useSmoothStream,
   useSmoothStreamFrame,
@@ -106,7 +107,7 @@ it("keeps the same arrival rate across packet splits and eases the last few glyp
   expect(cps(12)).toBe(60);
 });
 
-it.each([60, 120])("keeps a 700ms delivery cadence flowing at %i Hz without accumulating lag", (hz) => {
+function mockStreamFrames(hz: number) {
   let now = 1000;
   let next: FrameRequestCallback | null = null;
   vi.spyOn(performance, "now").mockImplementation(() => now);
@@ -117,15 +118,113 @@ it.each([60, 120])("keeps a 700ms delivery cadence flowing at %i Hz without accu
   vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {
     next = null;
   });
-  let text = "";
-  let live = true;
-  const { result, rerender } = renderHook(() => useSmoothStream(text, live));
-  const step = () => {
+
+  return () => {
     now += 1000 / hz;
     const tick: FrameRequestCallback | null = next;
     next = null;
     if (tick) act(() => tick(now));
   };
+}
+
+it.each([60, 120])("paces small and clustered Chinese deltas without stalls at %i Hz", (hz) => {
+  const step = mockStreamFrames(hz);
+  for (const packets of [
+    [[5, 250]],
+    [
+      [6, 50],
+      [6, 50],
+      [6, 450],
+    ],
+  ] as const) {
+    let text = "";
+    const { result, rerender, unmount } = renderHook(() => useSmoothStream(text, true));
+    let gap = 0;
+    let longest = 0;
+    for (let cycle = 0; cycle < 10; cycle++) {
+      for (const [size, interval] of packets) {
+        text += "字".repeat(size);
+        rerender();
+        for (let frame = 0; frame < (hz * interval) / 1000; frame++) {
+          const before = result.current.length;
+          step();
+          gap++;
+          if (result.current.length > before) gap = 0;
+          if (cycle >= 3) longest = Math.max(longest, gap);
+        }
+      }
+      expect(text.length - result.current.length).toBeLessThanOrEqual(5);
+    }
+    expect((longest * 1000) / hz).toBeLessThan(80);
+    unmount();
+  }
+});
+
+it.each([30, 60, 120])("keeps continuous fast output close to the newest packet at %i Hz", (hz) => {
+  const step = mockStreamFrames(hz);
+  let text = "";
+  const { result, rerender } = renderHook(() => useSmoothStream(text, true));
+  // 200 characters/s. At each delivery boundary the queue should have
+  // less than one 200 ms window left, even on a lower refresh display.
+  for (let packet = 0; packet < 30; packet++) {
+    text += "字".repeat(20);
+    rerender();
+    for (let frame = 0; frame < hz / 10; frame++) step();
+    if (packet >= 10) {
+      expect(text.length - result.current.length).toBeLessThan(40);
+      expect(result.current.length).toBeLessThan(text.length);
+    }
+  }
+});
+
+it.each([60, 120])("skips space-only renders and drains a short suffix on successive frames at %i Hz", (hz) => {
+  const step = mockStreamFrames(hz);
+  let live = true;
+  let text = "检查";
+  const { result, rerender } = renderHook(() => useSmoothStream(text, live));
+  text += " Markdown 完成";
+  rerender();
+  for (let frame = 0; frame < hz / 4 && result.current !== "检查 Markdown"; frame++) {
+    step();
+    expect(result.current).not.toBe("检查 ");
+  }
+  expect(result.current).toBe("检查 Markdown");
+  live = false;
+  rerender();
+  step();
+  expect(result.current).toBe("检查 Markdown 完");
+  step();
+  expect(result.current).toBe(text);
+  text += " ";
+  live = true;
+  rerender();
+  for (let i = 0; i < hz / 4; i++) step();
+  expect(result.current).toBe(text);
+});
+
+it("times the second delivery from the mounted first packet and forgets the rate after a pause", () => {
+  const step = mockStreamFrames(60);
+  let text = "字".repeat(32);
+  const { result, rerender } = renderHook(() => useSmoothStreamFrame(text, true, true));
+  expect(result.current.text).toBe("字");
+  for (let i = 0; i < 42; i++) step();
+  text += "字".repeat(32);
+  rerender();
+  for (let i = 0; i < 30; i++) step();
+  expect(result.current.text.length).toBeLessThan(text.length);
+  for (let i = 0; i < 60; i++) step();
+  expect(result.current.text).toBe(text);
+  text += "新的段落";
+  rerender();
+  for (let i = 0; i < 4; i++) step();
+  expect(result.current.text).toBe(text.slice(0, -3));
+});
+
+it.each([60, 120])("keeps a 700ms delivery cadence flowing at %i Hz without accumulating lag", (hz) => {
+  const step = mockStreamFrames(hz);
+  let text = "";
+  let live = true;
+  const { result, rerender } = renderHook(() => useSmoothStream(text, live));
   for (let i = 0; i < 7; i++) {
     text += "字".repeat(32);
     rerender();
@@ -148,7 +247,12 @@ it.each([60, 120])("keeps a 700ms delivery cadence flowing at %i Hz without accu
 
 it("does not stretch first packets, fast deliveries, large catch-ups or outages", () => {
   const speed = (deliveryGapMs: number, backlog = 32) =>
-    computeSmoothStreamCps({ deliveryGapMs, backlog, arrivalCps: 45, draining: false });
+    computeSmoothStreamCps({
+      bufferMs: streamBufferMs(deliveryGapMs, false),
+      backlog,
+      arrivalCps: 45,
+      draining: false,
+    });
   expect(speed(160)).toBe(speed(0));
   expect(speed(700)).toBeLessThan(speed(0));
   expect(speed(2500)).toBe(speed(0));
