@@ -10515,6 +10515,9 @@ button.fv-wt-pill:active {
   min-height: 28px;
   padding: 0 2px 6px;
 }
+.mv-head .mv-retry {
+  color: var(--status-attention);
+}
 .mv-head h3 {
   flex: 1 0 auto;
   max-width: 45%;
@@ -10628,6 +10631,7 @@ button.fv-wt-pill:active {
   height: 44px;
 }
 .mv-list {
+  height: var(--mv-browse-height, auto);
   scroll-padding-block: 14px;
   display: flex;
   flex-direction: column;

@@ -6,9 +6,11 @@ import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { magpieBinding, withMagpieModels } from "./use-account-catalog.ts";
 import { useActiveExecutorCatalog } from "./use-executor-catalog.ts";
+import { setWindowInactive } from "./use-now.ts";
 
 afterEach(() => {
   cleanup();
+  setWindowInactive(false);
   vi.useRealTimers();
 });
 
@@ -39,7 +41,7 @@ const state = {
 } as unknown as HostState;
 
 describe("Foreground executor catalog", () => {
-  it("refreshes only the visible selection on activation, focus, reconnect and while idle", async () => {
+  it("reuses a foreground observation for five minutes across selection, focus and reconnect", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(fixture);
     let online = true;
@@ -64,22 +66,33 @@ describe("Foreground executor catalog", () => {
       await show();
       expect(refreshExecutorModels).toHaveBeenCalledWith("codex", undefined, "auto");
       await act(() => vi.advanceTimersByTimeAsync(60_000));
-      expect(refreshExecutorModels).toHaveBeenCalledTimes(2);
+      await show(true, false);
+      await show();
       await act(async () => {
         window.dispatchEvent(new Event("focus"));
+        window.dispatchEvent(new Event("online"));
       });
-      expect(refreshExecutorModels).toHaveBeenCalledTimes(3);
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(1);
       online = false;
       await show();
       await act(() => vi.advanceTimersByTimeAsync(60_000));
-      expect(refreshExecutorModels).toHaveBeenCalledTimes(3);
       online = true;
       await show();
-      expect(refreshExecutorModels).toHaveBeenCalledTimes(4);
+      await act(() => vi.advanceTimersByTimeAsync(179_999));
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(2);
+      online = false;
+      await show();
+      await act(() => vi.advanceTimersByTimeAsync(310_000));
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(2);
+      online = true;
+      await show();
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(3);
       await show(false);
-      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      await act(() => vi.advanceTimersByTimeAsync(610_000));
       window.dispatchEvent(new Event("focus"));
-      expect(refreshExecutorModels).toHaveBeenCalledTimes(4);
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(3);
       hook.unmount();
     } finally {
       store.dispose?.();
@@ -140,7 +153,85 @@ describe("Foreground executor catalog", () => {
     expect(exec.readiness.models.map((m) => m.id)).toEqual(["demo"]);
   });
 
-  it("checks on open and focus, updates a still-open menu, keeps known data on outage and stops on close", async () => {
+  it("shares warm reads with the composer and keeps the menu usable until the next result", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(fixture);
+    const models = vi.fn(async (): Promise<MagpieCatalog> => route("group/first"));
+    const live = { ...store, client: { ...fixture, magpie: { status: vi.fn(), models } }, getState: () => state };
+    const options = { workspaceId: "ws", agentId: "chat" };
+    vi.useFakeTimers();
+    try {
+      const hook = renderHook(
+        (menu: boolean) => {
+          const composer = useActiveExecutorCatalog(exec, true, { ...options, selected: true });
+          const picker = useActiveExecutorCatalog(exec, menu, { ...options, menu });
+          return { composer, picker };
+        },
+        {
+          initialProps: true,
+          wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
+        },
+      );
+      const toggle = async (open: boolean) => {
+        hook.rerender(open);
+        await act(() => vi.advanceTimersByTimeAsync(0));
+      };
+      expect(hook.result.current.picker.loading).toBe(true);
+      expect(hook.result.current.picker.exec?.readiness.models).toEqual([]);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(models).toHaveBeenCalledTimes(1);
+      await toggle(false);
+      await act(() => vi.advanceTimersByTimeAsync(14_999));
+      await toggle(true);
+      expect(models).toHaveBeenCalledTimes(1);
+      await toggle(false);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      let resolve!: (routes: MagpieCatalog) => void;
+      models.mockReturnValueOnce(
+        new Promise<MagpieCatalog>((done) => {
+          resolve = done;
+        }),
+      );
+      await toggle(true);
+      expect(models).toHaveBeenCalledTimes(2);
+      expect(hook.result.current.picker.loading).toBe(false);
+      expect(hook.result.current.picker.exec?.readiness.models[0]?.id).toBe("group/first");
+      await toggle(false);
+      await toggle(true);
+      expect(models).toHaveBeenCalledTimes(2);
+      await act(async () => resolve(route("group/new")));
+      expect(hook.result.current.composer.exec?.readiness.models[0]?.id).toBe("group/new");
+      await act(() => vi.advanceTimersByTimeAsync(16_000));
+      await act(async () => setWindowInactive(true));
+      await act(async () => setWindowInactive(false));
+      await act(() => vi.advanceTimersByTimeAsync(13_999));
+      expect(models).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(models).toHaveBeenCalledTimes(3);
+      await toggle(false);
+      // The original composer timer wakes at t=300s, 255s after the last menu check.
+      await act(() => vi.advanceTimersByTimeAsync(299_999));
+      expect(models).toHaveBeenCalledTimes(3);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(models).toHaveBeenCalledTimes(4);
+      await toggle(true);
+      await act(async () => {
+        await hook.result.current.picker.refreshAccount?.();
+      });
+      expect(models).toHaveBeenCalledTimes(5);
+      await act(async () => setWindowInactive(true));
+      await act(() => vi.advanceTimersByTimeAsync(360_000));
+      expect(models).toHaveBeenCalledTimes(5);
+      await act(async () => setWindowInactive(false));
+      expect(models).toHaveBeenCalledTimes(6);
+      hook.unmount();
+    } finally {
+      store.dispose?.();
+      fixture.dispose();
+    }
+  });
+
+  it("checks a still-open menu every thirty seconds, keeps known data on outage and stops on close", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(fixture);
     const models = vi
@@ -159,16 +250,27 @@ describe("Foreground executor catalog", () => {
       await act(async () => vi.advanceTimersByTimeAsync(0));
       expect(models).toHaveBeenCalledWith({ credentialId: "fixed", revision: "one" }, expect.any(AbortSignal));
       expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("auto/demo");
-      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
       expect(hook.result.current.failed).toBe(true);
+      expect(hook.result.current.backgroundFailed).toBe(true);
       expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("auto/demo");
       await act(async () => {
         window.dispatchEvent(new Event("focus"));
       });
+      expect(models).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
       expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("group/new");
       expect(hook.result.current.failed).toBe(false);
+      models.mockRejectedValueOnce(new Error("offline"));
+      await act(async () => {
+        expect(await hook.result.current.refreshAccount?.()).toBe(false);
+      });
+      expect(hook.result.current.failed).toBe(true);
+      expect(hook.result.current.backgroundFailed).toBe(false);
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(hook.result.current.failed).toBe(false);
       models.mockRejectedValueOnce(Object.assign(new Error("revoked"), { status: 403 }));
-      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
       expect(hook.result.current.failed).toBe(true);
       expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("demo");
       await act(async () => {
@@ -179,7 +281,7 @@ describe("Foreground executor catalog", () => {
       hook.unmount();
       await vi.advanceTimersByTimeAsync(60_000);
       window.dispatchEvent(new Event("focus"));
-      expect(models).toHaveBeenCalledTimes(5);
+      expect(models).toHaveBeenCalledTimes(7);
     } finally {
       store.dispose?.();
       fixture.dispose();
