@@ -29,6 +29,13 @@ const windowsRuntimeInputs = [
   /^apps\/host\/src\/application\/(?:agents\/|library\/mcp-(?:health|market|npx|router)\.|worktree(?:-links)?\.|usage\.ts$)/,
   /^apps\/host\/src\/(?:workspace\/(?:changes|files|worktree|windows-paths|terminal-osc|terminals|pty-holder-daemon)\.|util\/paths\.|runtime\/(?:runtime\.test|manager)\.ts$)/,
 ];
+// Profile discovery, account routing and native auth stores depend on the
+// runner's filesystem, environment and process launch semantics.
+const accountRuntimeInputs = [
+  /^apps\/host\/src\/(?:agents\/(?:profile|account-|magpie-quotas|usage-quota)|application\/agents\/(?:auth-|account-|library-account)|application\/usage\.|security\/vault\.|(?:profile-discovery-import|agent-auth-vault-profiles|account-handoff|account-pools-failover|runtime-auth-recovery)\.test\.)/,
+  /^packages\/core\/src\/(?:accounts|account-routing)\./,
+  /^packages\/agents\/src\/(?:(?:registry|cli-sessions|auth-methods|codex|claude|pi|acp|acp-agents|quotas)\.|internal\/(?:acp-discovery|native-gateways|session-env|probe)\.)/,
+];
 const crossPlatformRiskInputs = /^(apps\/host\/src\/storage\/|pnpm-lock\.yaml$)/;
 const dependencyLockfiles = /^(pnpm-lock\.yaml|native\/computer\/Cargo\.lock)$/;
 const prodH5Inputs =
@@ -164,7 +171,9 @@ export function plan(event, diff, affected = (_commit, codeFiles) => workspaceAf
         file === ".github/workflows/ci-android.yml",
     );
   const platformWorkflow = files.some((file) => platformWorkflowInputs.test(file));
-  const platformRisk = files.some((file) => crossPlatformRiskInputs.test(file));
+  const platformRisk =
+    files.some((file) => crossPlatformRiskInputs.test(file)) ||
+    (event === "pull_request" && files.some((file) => accountRuntimeInputs.some((pattern) => pattern.test(file))));
   const platformWindows =
     manual ||
     crossPlatformOptIn ||

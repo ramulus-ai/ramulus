@@ -159,8 +159,6 @@ test("PR Windows guard selects windows-latest on platform-sensitive paths and bo
     "apps/host/src/workspace/pty-holder-daemon.ts",
     "apps/host/src/util/pty-spawn.ts",
     "apps/host/src/util/pty-spawn.test.ts",
-    "apps/host/src/agents/profiles.ts",
-    "apps/host/src/application/agents/auth-service.ts",
     "apps/host/src/runtime/manager.ts",
     "apps/cli/src/main.ts",
     "apps/desktop/src/main/bridge.ts",
@@ -185,6 +183,34 @@ test("PR Windows guard selects windows-latest on platform-sensitive paths and bo
     labels: ["test-cross-platform"],
   });
   assert.deepEqual([labeled.platformWindows, labeled.platformMacos], [true, true]);
+});
+
+test("account contracts, adapters and Host login changes select both native runners", () => {
+  for (const file of [
+    "apps/host/src/agents/profiles.ts",
+    "apps/host/src/agents/profile-discovery.ts",
+    "apps/host/src/agents/profile-import.ts",
+    "apps/host/src/agents/profile-launch.test.ts",
+    "apps/host/src/profile-discovery-import.test.ts",
+    "apps/host/src/agents/magpie-quotas.ts",
+    "apps/host/src/agents/account-pools.ts",
+    "apps/host/src/application/agents/auth-service.ts",
+    "apps/host/src/application/agents/auth-resolver.test.ts",
+    "apps/host/src/application/agents/account-send.ts",
+    "apps/host/src/security/vault.ts",
+    "packages/core/src/accounts.ts",
+    "packages/core/src/account-routing.ts",
+    "packages/agents/src/registry.ts",
+    "packages/agents/src/cli-sessions.test.ts",
+    "packages/agents/src/auth-methods.test.ts",
+    "packages/agents/src/internal/acp-discovery.ts",
+    "packages/agents/src/claude.ts",
+    "packages/agents/src/codex.ts",
+    "packages/agents/src/pi.ts",
+  ]) {
+    const selected = scope(file, "host");
+    assert.deepEqual([selected.platformWindows, selected.platformMacos], [true, true], file);
+  }
 });
 
 test("PR migration changes request Windows and macOS runtime coverage", () => {
@@ -897,6 +923,23 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
     assert.match(title, new RegExp(terminalPattern));
   }
   assert.match(platform, /makes managed MinGit\|terminal OSC 7/);
+  for (const os of ["windows", "macos"]) {
+    const job = platform.split(`\n  ${os}:\n`)[1].split(/\n {2}[\w-]+:\n/)[0];
+    assert.match(job, /src\/cli-sessions\.test\.ts/);
+    assert.match(job, /src\/auth-methods\.test\.ts/);
+    const accounts = job.split("\n").find((line) => line.includes("src/agents/profile-launch.test.ts"));
+    assert.ok(accounts?.includes("pnpm --filter @ramulus/host test"), os);
+    for (const file of [
+      "profile-discovery-import",
+      "application/agents/auth-resolver",
+      "agents/magpie-quotas",
+      "account-handoff",
+      "account-pools-failover",
+      "runtime-auth-recovery",
+    ])
+      assert.ok(accounts.includes(`src/${file}.test.ts`), `${os} missing ${file}`);
+    assert.doesNotMatch(accounts, / -(?:t |-testNamePattern)/);
+  }
   assert.match(platform, /agent-auth-vault-profiles\.test\.ts .*runs real node-pty/);
   assert.match(platform, /macos-runner:\s+if: inputs\.macos/);
   assert.match(platform, /pnpm install --frozen-lockfile --ignore-scripts/);

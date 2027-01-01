@@ -74,7 +74,7 @@ async function readBoundedTextUnderHome(homeReal: string, filePath: string): Pro
   if (!real) return null;
   try {
     const st = await stat(real);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_DISCOVERY_FILE_BYTES) return null;
+    if (!st.isFile() || st.nlink > 1 || st.size === 0 || st.size > MAX_DISCOVERY_FILE_BYTES) return null;
     return await readFile(real, "utf8");
   } catch {
     return null;
@@ -155,7 +155,7 @@ function collectCodexbarEntries(rawJson: string): Array<{
 }> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(rawJson.trimStart());
   } catch {
     return [];
   }
@@ -314,7 +314,10 @@ export class ProfileDiscoveryService {
     for (const root of roots) {
       const homeEntries = await readdir(root, { withFileTypes: true }).catch(() => []);
 
-      for (const entry of homeEntries.slice(0, 512)) {
+      // Directory iteration order is filesystem-specific. Unrelated files must
+      // not crowd sign-in folders out of the bounded scan.
+      const eligible = homeEntries.filter((entry) => /^\.(codex|claude)[-_].+/.test(entry.name));
+      for (const entry of eligible.slice(0, 512)) {
         signal?.throwIfAborted();
         const name = entry.name;
         if (name === ".codex-profiles") {
@@ -350,7 +353,7 @@ export class ProfileDiscoveryService {
     // 1a. Codex isolated directories
     for (const dir of codexDirs.slice(0, MAX_DIR_ENTRIES)) {
       if (signal?.aborted) break;
-      const rawAuth = await readBoundedTextUnderHome(dir.root, join(dir.abs, "auth.json"));
+      const rawAuth = await readBoundedTextUnderHome(dir.abs, join(dir.abs, "auth.json"));
       if (!rawAuth) continue;
       const meta = extractCodexAuthMetadata(rawAuth);
       if (!meta) continue;
@@ -390,7 +393,7 @@ export class ProfileDiscoveryService {
     // 1b. Claude isolated directories
     for (const dir of claudeDirs.slice(0, MAX_DIR_ENTRIES)) {
       if (signal?.aborted) break;
-      const meta = await extractClaudeDirMetadata(dir.abs, dir.root);
+      const meta = await extractClaudeDirMetadata(dir.abs);
       if (!meta) continue;
       const pathHint = toHomeHint(dir.root, dir.abs).replace(/^~/, dir.root === homeReal ? "~" : "%USERPROFILE%");
       const match = findExistingProfileMatch(existingProfiles, "claude", {

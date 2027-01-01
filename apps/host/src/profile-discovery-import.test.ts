@@ -3,6 +3,7 @@ import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -134,7 +135,42 @@ async function startMultiAccountFixture(
   return { home, host, origin, client, env, adapters };
 }
 
-describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () => {
+describe("Local account discovery and credential import", () => {
+  it("handles UTF-8 BOMs and folder aliases without enrolling a shared credential twice", async () => {
+    const { home, host, env } = await startMultiAccountFixture();
+    const work = join(home, ".codex-研发 team");
+    const other = join(home, ".claude_personal");
+    mkdirSync(work);
+    mkdirSync(other);
+    const codex = `\uFEFF${JSON.stringify({ tokens: { refresh_token: "fixture-aa" }, email: "work@example.test" })}`;
+    writeFileSync(join(work, "auth.json"), codex);
+    symlinkSync(work, join(home, ".codex-alias"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(join(other, ".credentials.json"), JSON.stringify({ claudeAiOauth: { refreshToken: "fixture-bb" } }));
+    writeFileSync(
+      join(other, ".claude.json"),
+      `\uFEFF${JSON.stringify({ oauthAccount: { emailAddress: "personal@example.test" } })}`,
+    );
+    for (const [base, file] of [
+      [".codex", "auth.json"],
+      [".claude", ".credentials.json"],
+    ] as const) {
+      const shared = join(home, base);
+      const alias = join(home, `${base}-linked`);
+      mkdirSync(shared);
+      mkdirSync(alias);
+      const raw = base === ".codex" ? codex : readFileSync(join(other, file), "utf8");
+      writeFileSync(join(shared, file), raw);
+      linkSync(join(shared, file), join(alias, file));
+    }
+    const discovery = new ProfileDiscoveryService({ repo: host.repo, baseEnv: env });
+    const { candidates } = await discovery.discover();
+    expect(candidates.map((item) => item.email).sort()).toEqual(["personal@example.test", "work@example.test"]);
+    expect(await host.profileImport.addLocalAccounts(new AbortController().signal)).toBe(2);
+    expect(await host.profileImport.addLocalAccounts(new AbortController().signal)).toBe(0);
+    expect(host.repo.executorBindings()).toEqual([]);
+    expect(readFileSync(join(work, "auth.json"), "utf8")).toBe(codex);
+  });
+
   it("recognizes separate CLI folders with the same email without inferring a new backup", async () => {
     const email = "codex@example.com";
     const { host, home } = await startMultiAccountFixture({

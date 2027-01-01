@@ -105,6 +105,9 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
   const manifest = getAgentManifest(profile.executor);
   const env: Record<string, string> = { ...profile.envOverrides };
   const extraArgs: string[] = [];
+  // The same overlay is used for sign-in, probes, quota reads and turns. A
+  // shared shell key must not win over a selected profile's native store.
+  for (const key of manifest?.nativeEnv.apiKeyEnvVars ?? []) env[key] ??= "";
   if (profile.isolatedHome) {
     env.HOME = profile.directory;
     env.USERPROFILE = profile.directory;
@@ -125,34 +128,27 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
       // Use the CLI's per-directory store consistently for login, probes, quotas and turns.
       env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
       env.ANTIGRAVITY_APP_DATA_DIR = join(profile.directory, "antigravity-cli");
-      env.GEMINI_API_KEY ??= "";
-      env.GOOGLE_API_KEY ??= "";
       env.AGY_ADC_AUTH ??= "false";
     }
     if (profile.executor === "factory-droid") {
       env.USERPROFILE = profile.directory;
-      env.FACTORY_API_KEY ??= "";
     }
     if (profile.executor === "kilo") {
       // Explicit environment paths take precedence over XDG. Do not carry the native account into a profile.
       env.KILO_CONFIG_DIR = join(profile.directory, "config", "kilo");
       env.KILO_DB ??= join(profile.directory, "data", "kilo", "kilo.db");
-      for (const key of [
-        "KILO_CONFIG",
-        "KILO_CONFIG_CONTENT",
-        "KILO_AUTH_CONTENT",
-        "KILO_API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GEMINI_API_KEY",
-        "DEEPSEEK_API_KEY",
-      ])
+      for (const key of ["KILO_CONFIG", "KILO_CONFIG_CONTENT", "KILO_AUTH_CONTENT", "DEEPSEEK_API_KEY"])
         env[key] ??= "";
     }
     if (profile.executor === "minimax-code") {
       env.MCODE_PROVIDER_API_KEY ??= "";
       env.MINIMAX_API_KEY ??= "";
+    }
+    if (profile.executor === "copilot") {
+      env.COPILOT_HOME = join(profile.directory, "config", "copilot");
+    }
+    if (profile.executor === "kiro") {
+      env.KIRO_DATA_DIR = join(profile.directory, "data");
     }
     if (profile.executor === "omp") {
       env.PI_CODING_AGENT_DIR = profile.directory;
@@ -170,13 +166,15 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
   // The caller merges this map over the Host environment. Never inherit the
   // shared CLI's token or an explicit path that bypasses the selected store.
   if (profile.executor === "codex") {
-    env.OPENAI_API_KEY ??= "";
     env.CODEX_API_KEY ??= "";
   }
   if (profile.executor === "claude") {
-    env.ANTHROPIC_API_KEY ??= "";
-    env.ANTHROPIC_AUTH_TOKEN ??= "";
     env.CLAUDE_CODE_OAUTH_TOKEN ??= "";
+    for (const flag of manifest?.nativeEnv.cloudAuthEnvVars ?? []) env[flag.envVar] ??= "";
+  }
+  if (profile.executor === "gemini") {
+    env.GOOGLE_GENAI_USE_VERTEXAI ??= "";
+    env.GOOGLE_APPLICATION_CREDENTIALS ??= "";
   }
   if (profile.executor === "opencode") {
     env.OPENCODE_CONFIG_DIR = join(profile.directory, "config", "opencode");
@@ -184,13 +182,9 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
       "OPENCODE_CONFIG",
       "OPENCODE_CONFIG_CONTENT",
       "OPENCODE_AUTH_CONTENT",
-      "OPENAI_API_KEY",
-      "ANTHROPIC_API_KEY",
-      "OPENROUTER_API_KEY",
       "GOOGLE_API_KEY",
       "GEMINI_API_KEY",
       "GOOGLE_GENERATIVE_AI_API_KEY",
-      "DEEPSEEK_API_KEY",
       "XAI_API_KEY",
       "GROQ_API_KEY",
       "MISTRAL_API_KEY",
@@ -490,6 +484,17 @@ export class ProfileService {
       const src = join(sourceDir, ...itemParts);
       const dst = join(destBase, ...itemParts);
       try {
+        if (executor === "claude" && normalized === "settings.json") {
+          // Claude also loads environment overrides and API key helpers from disk.
+          // Never copy a shared sign-in or gateway into a newly created login.
+          const settings = JSON.parse((await readFile(src, "utf8")).trimStart());
+          if (!settings || typeof settings !== "object" || Array.isArray(settings)) continue;
+          delete settings.env;
+          delete settings.apiKeyHelper;
+          await writeFile(dst, JSON.stringify(settings, null, 2), { mode: 0o600 });
+          copiedAny = true;
+          continue;
+        }
         if (executor === "agy" && normalized === "settings.json") {
           // A cloned Gemini API key mode prevents a new Google account from signing in.
           const settings = JSON.parse(stripJsonProviderSecrets(await readFile(src, "utf8")));

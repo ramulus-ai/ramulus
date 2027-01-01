@@ -175,7 +175,7 @@ export function extractCodexAuthMetadata(rawJson: string): {
 } | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(rawJson.trimStart());
   } catch {
     return null;
   }
@@ -609,10 +609,7 @@ export function parseAgyImportPayload(
   );
 }
 
-export async function extractClaudeDirMetadata(
-  dirReal: string,
-  homeReal: string,
-): Promise<{
+export async function extractClaudeDirMetadata(dirReal: string): Promise<{
   email: string | null;
   displayName: string | null;
   orgOrWorkspace: string | null;
@@ -625,10 +622,10 @@ export async function extractClaudeDirMetadata(
     try {
       const target = join(dirReal, name);
       const real = await realpath(target);
-      const rel = relative(homeReal, real);
+      const rel = relative(dirReal, real);
       if (rel.startsWith("..") || isAbsolute(rel)) return null;
       const st = await stat(real);
-      if (!st.isFile() || st.size === 0 || st.size > MAX_LOCAL_CRED_BYTES) return null;
+      if (!st.isFile() || st.nlink > 1 || st.size === 0 || st.size > MAX_LOCAL_CRED_BYTES) return null;
       return await readFile(real, "utf8");
     } catch {
       return null;
@@ -658,7 +655,7 @@ export async function extractClaudeDirMetadata(
     } else {
       // Directory might hold an expired or access-only credentials file; still inspect metadata.
       try {
-        const obj = asObj(JSON.parse(credRaw));
+        const obj = asObj(JSON.parse(credRaw.trimStart()));
         const oauth = asObj(obj?.claudeAiOauth) ?? obj;
         expiresAt = normalizeEpochMs(oauth?.expiresAt ?? oauth?.expires_at);
         hasRefreshToken = Boolean(asStr(oauth?.refreshToken) ?? asStr(oauth?.refresh_token));
@@ -671,7 +668,7 @@ export async function extractClaudeDirMetadata(
 
   if (metaRaw) {
     try {
-      const parsed = asObj(JSON.parse(metaRaw));
+      const parsed = asObj(JSON.parse(metaRaw.trimStart()));
       const acct = asObj(parsed?.oauthAccount);
       if (acct) {
         email = email ?? asStr(acct.emailAddress) ?? asStr(acct.email);
@@ -834,7 +831,7 @@ function profileFile(profile: AgentProfile, name: string) {
 
 function parseObject(raw: string) {
   try {
-    const value = asObj(JSON.parse(raw));
+    const value = asObj(JSON.parse(raw.trimStart()));
     if (value) return value;
   } catch {
     /* Do not relay credential contents in parse errors. */

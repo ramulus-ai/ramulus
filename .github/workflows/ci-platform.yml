@@ -74,6 +74,11 @@ jobs:
           pnpm --filter @ramulus/host test src/workspace/windows-paths.test.ts --maxWorkers=1
       - name: Exercise ConPTY sign-in and isolated Agent accounts
         run: pnpm --filter @ramulus/host test src/agent-auth-vault-profiles.test.ts src/agent-software.test.ts -t 'runs real node-pty|builds exact allowlisted PTY args|separates Antigravity|Windows installation fallback|Kimi upgrade' --maxWorkers=1
+      - name: Verify account discovery, launch, routing and recovery
+        env:
+          RAMULUS_VAULT_FILE_ONLY: "1"
+        run: |
+          pnpm --filter @ramulus/host test src/agents/profile-launch.test.ts src/profile-discovery-import.test.ts src/application/agents/auth-resolver.test.ts src/agents/magpie-quotas.test.ts src/account-handoff.test.ts src/account-pools-failover.test.ts src/runtime-auth-recovery.test.ts --maxWorkers=1 --reporter=verbose
       - name: Verify Agent install, update and recovery on Windows
         run: pnpm --filter @ramulus/host test src/agent-software-matrix.test.ts --maxWorkers=1 --reporter=verbose
       - name: Verify recovery after a lost terminal response
@@ -140,6 +145,17 @@ jobs:
         run: node scripts/ci/smoke-platform.mjs
       - name: Run launcher tests on macOS
         run: node --test scripts/npm/launcher/*.test.mjs
+      - name: Verify account discovery, launch, routing and recovery
+        env:
+          RAMULUS_VAULT_FILE_ONLY: "1"
+        run: |
+          pnpm --filter @ramulus/host test src/agents/profile-launch.test.ts src/profile-discovery-import.test.ts src/application/agents/auth-resolver.test.ts src/agents/magpie-quotas.test.ts src/account-handoff.test.ts src/account-pools-failover.test.ts src/runtime-auth-recovery.test.ts --maxWorkers=1 --reporter=verbose
+      - name: Exercise all built-in Agent CLI sessions and offline account flows
+        env:
+          RAMULUS_VAULT_FILE_ONLY: "1"
+        run: |
+          pnpm --filter @ramulus/agents test src/cli-sessions.test.ts src/auth-methods.test.ts --maxWorkers=1
+          pnpm --filter @ramulus/host test src/agent-auth-vault-profiles.test.ts -t 'runs real node-pty|builds exact allowlisted PTY args|separates Antigravity' --maxWorkers=1
       - name: Verify native Agent updates on macOS
         run: |
           pnpm --filter @ramulus/host test src/agent-software.test.ts -t 'Kimi upgrade' --maxWorkers=1

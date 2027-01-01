@@ -778,9 +778,9 @@ describe("AuthResolver credential binding priority", () => {
 
   it("watches Kiro data.sqlite3 and native CodeBuddy shared OAuth directory in nativeAuthWatchPaths", () => {
     const kiroPaths = nativeAuthWatchPaths("kiro", { HOME: "/fake-home", KIRO_DATA_DIR: "/fake-kiro-data" });
-    expect(kiroPaths).toContain("/fake-kiro-data/data.sqlite3");
-    expect(kiroPaths).toContain("/fake-kiro-data/data.sqlite3-wal");
-    expect(kiroPaths).toContain("/fake-home/.kiro/settings/cli.json");
+    expect(kiroPaths).toContain(join("/fake-kiro-data", "data.sqlite3"));
+    expect(kiroPaths).toContain(join("/fake-kiro-data", "data.sqlite3-wal"));
+    expect(kiroPaths).toContain(join("/fake-home", ".kiro", "settings", "cli.json"));
 
     const cbNativePaths = nativeAuthWatchPaths("codebuddy", { HOME: "/fake-home" });
     expect(cbNativePaths.some((p) => p.includes("CodeBuddyExtension"))).toBe(true);
