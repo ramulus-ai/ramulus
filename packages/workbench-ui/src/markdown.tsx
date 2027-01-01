@@ -506,12 +506,25 @@ function findActiveInlineStart(out: string): number {
 }
 
 function stabilizeInlineSegment(segment: string): string {
-  if (!segment) return segment;
+  // Only code, links, emphasis and strikethrough can change the suffix.
+  // Inline math only shields delimiters during the scan.
+  const hasEmphasis = segment.includes("*") || segment.includes("~~");
+  const needsProtection = hasEmphasis || segment.includes("](");
+  const hasCode = segment.includes("`");
+  if (!hasCode && !needsProtection) return segment;
+
+  // Code and math may interleave. Index their original UTF-16 positions
+  // once instead of searching every earlier span for every character.
+  let protectedChars: Uint8Array | undefined;
+  function protect(start: number, end: number) {
+    if (!needsProtection) return;
+    protectedChars ??= new Uint8Array(segment.length);
+    protectedChars.fill(1, start, end);
+  }
 
   // 1. Pair multi-backtick inline code spans per CommonMark (respecting `\` escapes outside code).
   let seg = segment;
-  const protectedRanges: Array<[number, number]> = [];
-  {
+  if (hasCode) {
     let i = 0;
     while (i < seg.length) {
       if (seg[i] === "\\") {
@@ -539,7 +552,7 @@ function stabilizeInlineSegment(segment: string): string {
         scan = hit + 1;
       }
       if (closeIdx >= 0) {
-        protectedRanges.push([i, closeIdx + ticks]);
+        protect(i, closeIdx + ticks);
         i = closeIdx + ticks;
       } else {
         // Unclosed inline code span: avoid emitting empty `` (literal backticks in CommonMark).
@@ -556,22 +569,20 @@ function stabilizeInlineSegment(segment: string): string {
           } else {
             seg = `${seg}${closer}`;
           }
-          protectedRanges.push([i, seg.length]);
+          protect(i, seg.length);
         }
         break;
       }
     }
   }
 
-  const findProtectedRange = (idx: number): [number, number] | undefined =>
-    protectedRanges.find(([s, e]) => idx >= s && idx < e);
+  if (!needsProtection) return seg;
 
   // Also protect completed inline `$...$` / `\(...\)` math spans so `*` inside math never trips emphasis balancing.
   if (seg.includes("$") || seg.includes("\\(")) {
     for (let i = 0; i < seg.length; ) {
-      const existing = findProtectedRange(i);
-      if (existing) {
-        i = existing[1];
+      if (protectedChars?.[i]) {
+        i++;
         continue;
       }
       if (seg[i] === "\\") {
@@ -579,7 +590,7 @@ function stabilizeInlineSegment(segment: string): string {
           const prevCh = i > 0 ? (seg[i - 1] ?? "") : "";
           const hit = matchInlineMathAtStart(seg.slice(i), prevCh);
           if (hit) {
-            protectedRanges.push([i, i + hit.raw.length]);
+            protect(i, i + hit.raw.length);
             i += hit.raw.length;
             continue;
           }
@@ -591,7 +602,7 @@ function stabilizeInlineSegment(segment: string): string {
         const prevCh = i > 0 ? (seg[i - 1] ?? "") : "";
         const hit = matchInlineMathAtStart(seg.slice(i), prevCh);
         if (hit) {
-          protectedRanges.push([i, i + hit.raw.length]);
+          protect(i, i + hit.raw.length);
           i += hit.raw.length;
           continue;
         }
@@ -602,11 +613,11 @@ function stabilizeInlineSegment(segment: string): string {
 
   // 2. Incomplete markdown link/image `[label](https://...` outside protected spans -> close paren linearly.
   const openLinkIdx = seg.lastIndexOf("](");
-  if (openLinkIdx > 0 && !findProtectedRange(openLinkIdx)) {
+  if (openLinkIdx > 0 && !protectedChars?.[openLinkIdx]) {
     const openBracket = seg.lastIndexOf("[", openLinkIdx - 1);
     if (
       openBracket >= 0 &&
-      !findProtectedRange(openBracket) &&
+      !protectedChars?.[openBracket] &&
       !seg.slice(openBracket + 1, openLinkIdx).includes("]") &&
       !/[)\s]/.test(seg.slice(openLinkIdx + 2))
     ) {
@@ -614,11 +625,18 @@ function stabilizeInlineSegment(segment: string): string {
     }
   }
 
+  if (!hasEmphasis) return seg;
+
   // 3. Linear delimiter-stack scan for `*` / `**` / `***` and `~~` outside code/math/escapes/list-markers.
   // Preserve trailing whitespace so synthetic closers insert right before spaces/newlines (CommonMark rule).
-  const wsMatch = /([ \t\n]+)$/.exec(seg);
-  const trailingWs = wsMatch?.[1] ?? "";
-  let body = trailingWs ? seg.slice(0, -trailingWs.length) : seg;
+  let bodyEnd = seg.length;
+  while (bodyEnd > 0) {
+    const ch = seg[bodyEnd - 1];
+    if (ch !== " " && ch !== "\t" && ch !== "\n") break;
+    bodyEnd--;
+  }
+  const trailingWs = seg.slice(bodyEnd);
+  let body = seg.slice(0, bodyEnd);
 
   const bulletStarIndices = new Set<number>();
   {
@@ -640,9 +658,8 @@ function stabilizeInlineSegment(segment: string): string {
   let strikeOpenPos = -1;
 
   for (let i = 0; i < body.length; ) {
-    const range = findProtectedRange(i);
-    if (range) {
-      i = range[1];
+    if (protectedChars?.[i]) {
+      i++;
       continue;
     }
     if (body[i] === "\\") {
