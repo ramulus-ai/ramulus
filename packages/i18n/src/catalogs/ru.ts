@@ -9533,6 +9533,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "Активный ход",
   "companion.inspector.recentTurns": "Недавние ходы",
   "companion.inspector.workers": "Фоновые задачи",
+  "companion.inspector.recentWorkers": "Недавние задачи",
   "companion.inspector.delegations": "Делегирования",
   "companion.inspector.matters": "Дела",
   "companion.inspector.fileTree": "Привязанный каталог",

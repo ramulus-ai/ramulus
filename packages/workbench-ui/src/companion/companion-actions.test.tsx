@@ -258,6 +258,38 @@ it.each(["allow", "deny", "stale", "unknown"] as const)(
 const editor = () => document.querySelector<HTMLElement>(".composer .composer-editor")!;
 const typeDraft = (detail: string) => fireEvent(editor(), new CustomEvent("ramulus:set-value", { detail }));
 
+it("shows both messages and keeps editing while the first receipt and running event are still missing", async () => {
+  const { host } = await mount("en", undefined, { status: "queued" });
+  await waitFor(() => expect(host.getState().companionConversations?.[companionId]?.status).toBe("ready"));
+  let rejectSend!: () => void;
+  const pending = new Promise<Receipt>((resolve) => {
+    rejectSend = () => resolve(rejected);
+  });
+  const command = vi
+    .spyOn(host.client, "command")
+    .mockImplementation(async (type) => (type === "companion.send" ? pending : accepted));
+  try {
+    for (const text of ["First question", "Quick correction"]) {
+      typeDraft(text);
+      fireEvent.click(document.querySelector(".composer .send.morph")!);
+      await screen.findByText(text);
+      expect(editor().textContent).toBe("");
+    }
+    typeDraft("Still typing");
+    const items = host.getState().companionOutbox?.[companionId] ?? [];
+    expect(items.map((item) => item.payload)).toMatchObject([
+      { text: "First question", mode: "steer" },
+      { text: "Quick correction", mode: "steer" },
+    ]);
+    expect(items.every((item) => !item.payload.expectedTurnId)).toBe(true);
+    expect(command.mock.calls.filter(([type]) => type === "companion.send")).toHaveLength(1);
+  } finally {
+    rejectSend();
+  }
+  await waitFor(() => expect(command.mock.calls.filter(([type]) => type === "companion.send")).toHaveLength(2));
+  expect(editor().textContent).toBe("Still typing");
+});
+
 it.each([
   { matterId: undefined, target: undefined, steer: true },
   { matterId: "mat-release", target: "mat-release", steer: true },
@@ -278,7 +310,7 @@ it.each([
   await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   const [owner, payload] = send.mock.calls[0]!;
   expect(owner).toBe(companionId);
-  expect(payload).toMatchObject({ text: "Follow up", mode: steer ? "steer" : "queue" });
+  expect(payload).toMatchObject({ text: "Follow up", mode: "steer" });
   expect(payload.matterId).toBe(target);
   expect(payload.expectedTurnId).toBe(steer ? turnId : undefined);
 });

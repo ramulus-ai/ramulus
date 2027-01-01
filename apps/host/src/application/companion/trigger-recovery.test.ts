@@ -330,11 +330,20 @@ it("withdraws a queued schedule on revocation while leaving the active chat alon
   const { id: scheduleId, revision } = plan(trigger.triggerId);
   const { turnId } = await command("companion.send", { companionId, text: "Chat" });
   const session = await adapter.waitForSend(1);
+  host.companion.dispatcher.enqueueMainTurn({
+    companionId,
+    sourceKind: "internal_wake",
+    priority: "P2",
+    promptText: "Earlier background work",
+  });
+  const background = await adapter.waitForSend(2);
   await command("schedule.run", { scheduleId, revision });
   const queued = turns().find((turn) => turn.triggerId === trigger.triggerId)!;
   expect(queued.status).toBe("queued");
   await command("schedule.setExecution", { scheduleId, revision, allowed: false });
   expect(host.repo.companionTurn(queued.turnId)?.status).toBe("cancelled");
+  expect(background.cancels).toBe(0);
+  background.emit({ type: "turn.done", status: "completed", message: null });
   session.emit({ type: "turn.done", status: "completed", message: null });
   await vi.waitFor(() => expect(host.repo.companionTurn(turnId!)?.status).toBe("completed"));
   expect(session.sent).toHaveLength(1);

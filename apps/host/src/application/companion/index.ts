@@ -580,11 +580,15 @@ export function createCompanionHostModule(options: {
           return stringifyResult(registry.markRead(cmd.companionId, cmd.lastReadSeq));
         case "companion.session.reset":
           return stringifyResult(registry.resetSession(cmd.companionId, cmd.reason));
-        case "companion.pause":
-          return registry.pauseCompanion(cmd.companionId);
+        case "companion.pause": {
+          const res = registry.pauseCompanion(cmd.companionId);
+          dispatcher.setQueuePaused(cmd.companionId, true);
+          return res;
+        }
         case "companion.resume": {
           const res = registry.resumeCompanion(cmd.companionId);
           if (res.status === "active") {
+            dispatcher.setQueuePaused(cmd.companionId, false);
             delegation.flushBatchedPrivateWake(cmd.companionId);
           }
           return res;

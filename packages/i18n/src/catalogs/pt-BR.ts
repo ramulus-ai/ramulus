@@ -9692,6 +9692,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "Turno ativo",
   "companion.inspector.recentTurns": "Turnos recentes",
   "companion.inspector.workers": "Tarefas em segundo plano",
+  "companion.inspector.recentWorkers": "Tarefas recentes",
   "companion.inspector.delegations": "Delegações",
   "companion.inspector.matters": "Assuntos",
   "companion.inspector.fileTree": "Diretório vinculado",

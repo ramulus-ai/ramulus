@@ -9696,6 +9696,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "Active turn",
   "companion.inspector.recentTurns": "Recent turns",
   "companion.inspector.workers": "Background tasks",
+  "companion.inspector.recentWorkers": "Recent tasks",
   "companion.inspector.delegations": "Delegations",
   "companion.inspector.matters": "Matters",
   "companion.inspector.fileTree": "Bound directory",

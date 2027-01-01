@@ -9434,6 +9434,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "진행 중인 턴",
   "companion.inspector.recentTurns": "최근 턴",
   "companion.inspector.workers": "백그라운드 작업",
+  "companion.inspector.recentWorkers": "최근 작업",
   "companion.inspector.delegations": "위임",
   "companion.inspector.matters": "안건",
   "companion.inspector.fileTree": "연결된 디렉터리",

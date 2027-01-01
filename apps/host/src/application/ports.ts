@@ -139,6 +139,14 @@ export interface NativeAppliedRecord {
   meta?: Record<string, string>;
 }
 
+/** References only. The report reader enforces Companion access to the contents. */
+export interface CompanionWorkspaceUpdate {
+  assignmentId: string;
+  status: Assignment["status"];
+  reportId: string | null;
+  sourceTurnId: string;
+}
+
 export interface CompanionPublishOpRecord {
   companionId: string;
   opId: string;

@@ -9588,6 +9588,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "実行中のターン",
   "companion.inspector.recentTurns": "最近のターン",
   "companion.inspector.workers": "バックグラウンドタスク",
+  "companion.inspector.recentWorkers": "最近のタスク",
   "companion.inspector.delegations": "委任",
   "companion.inspector.matters": "案件",
   "companion.inspector.fileTree": "バインド先ディレクトリ",

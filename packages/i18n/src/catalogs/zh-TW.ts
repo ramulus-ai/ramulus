@@ -9131,6 +9131,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "進行中輪次",
   "companion.inspector.recentTurns": "最近輪次",
   "companion.inspector.workers": "背景任務",
+  "companion.inspector.recentWorkers": "最近任務",
   "companion.inspector.delegations": "委派",
   "companion.inspector.matters": "事項",
   "companion.inspector.fileTree": "綁定目錄",

@@ -879,8 +879,8 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
       worker.emit({ type: "turn.done", status: "completed", message: null });
     }
     main.emit({ type: "turn.done", status: "completed", message: null });
-    await adapter.waitForSend(1, 2);
-    const prompt = main.sent[1]!.text;
+    const wake = await adapter.waitForSend(3);
+    const prompt = wake.sent[0]!.text;
     const reports = JSON.parse(prompt.split("\n")[1]!);
     expect(reports.map((r: { followUp?: string }) => r.followUp)).toEqual([undefined, ...questions]);
     expect(prompt).not.toContain("Private assignment");
@@ -891,18 +891,20 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     ]);
   });
 
-  it("batches late Worker findings behind a foreground turn without mixing them into the chat prompt", async () => {
+  it("batches late Worker findings during background work without holding up the chat", async () => {
     const { host, cmd, adapter } = await setup();
     const companionId = host.snapshot().primaryCompanionId!;
     const dispatcher = host.companion.dispatcher;
     await cmd("companion.send", { companionId, text: "Quick question" });
     const main = await adapter.waitForSend(1);
+    dispatcher.enqueueMainTurn({ companionId, sourceKind: "schedule", priority: "P3", promptText: "Check schedule" });
+    const background = await adapter.waitForSend(2);
     const checkpoint = { workerId: "first", title: "Totals", status: "partial", summary: "January checked" } as const;
     dispatcher.schedulePrivateWake(companionId, checkpoint);
     const wakes = () => host.repo.companionTurns(companionId).filter((turn) => turn.priority === "P2");
     await expect.poll(() => wakes()[0]?.status).toBe("queued");
 
-    // The original timer already elapsed. Another foreground prompt takes priority.
+    // The original timer elapsed while the scheduled turn was still running.
     await cmd("companion.send", { companionId, text: "One more question", mode: "queue" });
     dispatcher.schedulePrivateWake(companionId, checkpoint);
     dispatcher.schedulePrivateWake(companionId, { ...checkpoint, status: "done", summary: "All months checked" });
@@ -915,9 +917,9 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     main.emit({ type: "turn.done", status: "completed", message: null });
     await adapter.waitForSend(1, 2);
     expect(main.sent[1]!.text).toBe("One more question");
-    main.emit({ type: "turn.done", status: "completed", message: null });
-    await adapter.waitForSend(1, 3);
-    const prompt = main.sent[2]!.text;
+    background.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(2, 2);
+    const prompt = background.sent[1]!.text;
     expect(JSON.parse(prompt.split("\n")[1]!)).toMatchObject([
       checkpoint,
       { workerId: "first", status: "done", summary: "All months checked" },
@@ -926,13 +928,14 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(wakes()).toHaveLength(1);
     expect(wakes()[0]?.inputPreview).not.toContain(checkpoint.summary);
     dispatcher.schedulePrivateWake(companionId, { ...checkpoint, workerId: "third", summary: "March checked" });
-    main.emit({ type: "turn.done", status: "completed", message: null });
-    await adapter.waitForSend(1, 4);
-    const next = main.sent[3]!.text;
+    background.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(2, 3);
+    const next = background.sent[2]!.text;
     expect(next).toContain("March checked");
     expect(next).not.toContain("January checked");
     expect(next).toContain("companion publish --intent progress");
     expect(next).toContain("companion turn silence");
+    background.emit({ type: "turn.done", status: "completed", message: null });
     main.emit({ type: "turn.done", status: "completed", message: null });
   });
 
@@ -1361,7 +1364,7 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
       sourceKind: "schedule",
       promptText: "Silent background check",
     });
-    const s3 = await adapter.waitForSend(1, 3);
+    const s3 = await adapter.waitForSend(2, 1);
     s3.emit({ type: "text.delta", key: "bg", delta: "Background plain text must stay private." });
     s3.emit({ type: "turn.done", status: "completed", message: null });
     await expect.poll(() => host.repo.companionTurn(bgTurn.turnId)?.status, { timeout: 5000 }).toBe("completed");

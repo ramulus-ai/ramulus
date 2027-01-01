@@ -2285,9 +2285,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         null,
         { ...(origin ? { origin } : {}), ...(accountAdmission ? { accountAdmission } : {}) },
       ),
-    wakeCompanion: (companionId, promptText) => {
-      companion.dispatcher.enqueueMainTurn({ companionId, promptText, sourceKind: "internal_wake", priority: "P2" });
-    },
+    wakeCompanion: (companionId, update) => companion.dispatcher.enqueueWorkspaceUpdate(companionId, update),
     policyProvider: options.policyProvider,
     repo,
     executors,

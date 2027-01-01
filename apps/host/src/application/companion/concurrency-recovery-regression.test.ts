@@ -157,9 +157,10 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     const companionId = host.snapshot().primaryCompanionId!;
     const first = await cmd("companion.send", { companionId, text: "cancel during startup" });
     await started.promise;
-    const next = await cmd("companion.send", { companionId, text: "next", mode: "steer" });
+    const pending = cmd("companion.send", { companionId, text: "next", mode: "steer" });
     try {
       await cmd("companion.turn.cancel", { companionId, turnId: first.result!.turnId });
+      expect((await pending).result?.queued).toBe("true");
       await waitFor(() => base.sessions[1]?.sent.length === 1);
       expect(host.repo.companionTurn(first.result!.turnId!)?.status).toBe("cancelled");
       expect(base.sessions[1]?.sent[0]?.text).toBe("next");
@@ -171,10 +172,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     expect(base.sessions[1]?.closed).toBe(false);
     expect(host.repo.companion(companionId)?.nativeSessionState).toBe("live");
     base.sessions[1]!.emit({ type: "turn.done", status: "completed", message: null });
+    const next = await pending;
     await waitFor(() => host.repo.companionTurn(next.result!.turnId!)?.status === "completed");
   });
 
-  it("queues steering during startup, cancels before native send and then drains the next chat", async () => {
+  it("admits chat and steering while skill discovery is stalled and can cancel without waiting for it", async () => {
     const base = createControlledAdapter("claude");
     const discovery = deferred<[]>();
     const started = deferred<void>();
@@ -191,24 +193,119 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
         return session;
       },
     };
-    const { host, cmd } = await setupHost("cancel-before-send", { adapters: [adapter] });
+    const { host, cmd } = await setupHost("slow-inventory", { adapters: [adapter] });
     const companionId = host.snapshot().primaryCompanionId!;
-    const first = await cmd("companion.send", { companionId, text: "never send" });
+    const first = await cmd("companion.send", { companionId, text: "send now" });
     await started.promise;
     try {
-      const follow = await cmd("companion.send", { companionId, text: "next", mode: "steer" });
+      expect(base.sessions[0]?.sent[0]?.text).toBe("send now");
+      const steer = await cmd("companion.send", { companionId, text: "correction", mode: "steer" });
+      expect(steer.result).toMatchObject({ queued: "false", turnId: first.result!.turnId });
+      expect(base.sessions[0]?.steered[0]?.text).toBe("correction");
+      const follow = await cmd("companion.send", { companionId, text: "next", mode: "queue" });
+      await cmd("companion.turn.cancel", { companionId, turnId: first.result!.turnId });
       expect(follow.result?.queued).toBe("true");
       expect(follow.result?.turnId).not.toBe(first.result?.turnId);
-      await cmd("companion.turn.cancel", { companionId, turnId: first.result!.turnId });
       await waitFor(() => host.repo.companionTurn(first.result!.turnId!)?.status === "cancelled");
       await waitFor(() => base.sessions[1]?.sent.length === 1);
-      expect(base.sessions[0]?.sent).toHaveLength(0);
+      expect(base.sessions[0]?.sent.map((input) => input.text)).toEqual(["send now", "correction"]);
       expect(base.sessions[1]?.sent[0]?.text).toBe("next");
       base.sessions[1]!.emit({ type: "turn.done", status: "completed", message: null });
       await waitFor(() => host.repo.companionTurn(follow.result!.turnId!)?.status === "completed");
     } finally {
       discovery.resolve([]);
     }
+  });
+
+  it("steers a rapid follow-up as soon as the initial send is admitted, before the first reply", async () => {
+    const adapter = createControlledAdapter("claude");
+    const start = adapter.start;
+    const gate = deferred<void>();
+    adapter.start = async (options) => {
+      await gate.promise;
+      return start(options);
+    };
+    const { host, cmd } = await setupHost("early-steer", { adapters: [adapter] });
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "Review", mode: "steer" });
+    const follow = cmd("companion.send", { companionId, text: "Only the summary", mode: "steer" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(host.repo.companionTurns(companionId)).toHaveLength(1);
+    gate.resolve();
+    expect((await follow).result).toMatchObject({ queued: "false", turnId: first.result!.turnId });
+    const main = await adapter.waitForSend(1);
+    expect(main.steered.map((s) => s.text)).toEqual(["Only the summary"]);
+    expect(host.repo.companionMessages(companionId).messages.map((m) => m.text)).toEqual([
+      "Review",
+      "Only the summary",
+    ]);
+    main.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("keeps chat and steering responsive through a burst of assignment checkpoints", async () => {
+    const { host, cmd, adapter } = await setupHost("background-chat");
+    const companionId = host.snapshot().primaryCompanionId!;
+    await cmd("companion.defaults.update", { patch: { maxHostCompanionSlots: 2, reservedForegroundSlots: 1 } });
+    const dispatcher = host.companion.dispatcher;
+    const report = (n: number, status: "partial" | "completed" = "partial") =>
+      dispatcher.enqueueWorkspaceUpdate(companionId, {
+        assignmentId: "assignment-a",
+        sourceTurnId: "original",
+        reportId: `report-${n}`,
+        status,
+      });
+    report(0);
+    const background = await adapter.waitForSend(1);
+    for (let n = 1; n <= 11; n++) report(n);
+    const wakes = () => host.repo.companionTurns(companionId).filter((turn) => turn.sourceKind === "internal_wake");
+    expect(wakes()).toHaveLength(2);
+    expect(wakes().find((turn) => turn.status === "queued")?.inputPreview).toContain("report-11");
+    const first = await cmd("companion.send", { companionId, text: "Status?", mode: "steer" });
+    const chat = await adapter.waitForSend(2);
+    expect(chat.resumedFrom).toBeNull();
+    expect(chat.sent[0]?.text).toBe("Status?");
+    const follow = await cmd("companion.send", { companionId, text: "Briefly", mode: "steer" });
+    expect(follow.result).toMatchObject({ queued: "false", turnId: first.result!.turnId });
+    expect(chat.steered.map((s) => s.text)).toEqual(["Briefly"]);
+    expect(background.steered).toHaveLength(0);
+    expect(background.cancels).toBe(0);
+    chat.emit({ type: "session.ref", ref: { executor: "claude", nativeId: "chat-only" } });
+    await waitFor(() => host.repo.companion(companionId)?.nativeRef?.nativeId === "chat-only");
+    background.emit({ type: "session.ref", ref: { executor: "claude", nativeId: "background-only" } });
+    report(12, "completed");
+    report(13);
+    expect(wakes()).toHaveLength(3);
+    background.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 2);
+    expect(background.sent[1]?.text).toContain("report-12");
+    expect(background.sent[1]?.text).not.toContain("report-11");
+    expect(host.repo.companion(companionId)?.nativeRef?.nativeId).toBe("chat-only");
+    expect(host.repo.companionTurn(first.result!.turnId!)?.status).toBe("running");
+    await cmd("companion.pause", { companionId });
+    await waitFor(() => background.closed && chat.closed);
+    expect(wakes().filter((turn) => turn.status === "queued")).toHaveLength(1);
+    await cmd("companion.resume", { companionId });
+    const resumed = await adapter.waitForSend(3);
+    expect(resumed.resumedFrom).toBeNull();
+    expect(resumed.sent[0]?.text).toContain("report-13");
+    resumed.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("holds unstarted chat across pause without failures or automatic replay of started work", async () => {
+    const { host, cmd, adapter } = await setupHost("pause-queue");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "first" });
+    await adapter.waitForSend(1);
+    const follow = await cmd("companion.send", { companionId, text: "second", mode: "queue" });
+    await cmd("companion.pause", { companionId });
+    await waitFor(() => host.repo.companionTurn(first.result!.turnId!)?.status === "cancelled");
+    expect(host.repo.companionTurn(follow.result!.turnId!)?.status).toBe("queued");
+    expect(host.repo.companionMessages(companionId).messages.map((m) => m.role)).toEqual(["user", "user"]);
+    await cmd("companion.resume", { companionId });
+    const resumed = await adapter.waitForSend(2);
+    expect(resumed.sent.map((s) => s.text)).toEqual(["second"]);
+    resumed.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(follow.result!.turnId!)?.status === "completed");
   });
 
   it("steers an accepted turn, then releases a quiet cancelled adapter without waiting for another event", async () => {
@@ -367,17 +464,19 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
       await cmd("agent.report", payload, "cmd-report");
       await cmd("agent.report", payload, "cmd-report-repeated");
       expect(wakes()).toHaveLength(1);
-      expect(wakes()[0]).toMatchObject({ priority: "P2", status: "queued", companionId });
+      expect(wakes()[0]).toMatchObject({ priority: "P2", companionId });
       expect(wakes()[0]!.inputPreview).toContain(receipt.result!.reportId);
       expect(wakes()[0]!.inputPreview).not.toContain(payload.summary);
       expect(JSON.stringify(host.repo.companionMessages(companionId))).not.toContain(payload.summary);
-      main.emit({ type: "turn.done", status: "completed", message: null });
       await waitFor(() => wakes()[0]?.status === "running");
+      expect(host.repo.companionTurn(turnId)?.status).toBe("running");
+      main.emit({ type: "turn.done", status: "completed", message: null });
       const original = host.repo.companionTurn(turnId)!;
       expect(original.runtimeModel).toEqual(runtimeModel);
-      await adapter.waitForSend(1, 2);
+      const wake = await adapter.waitForSend(3);
+      expect(wake.sent[0]?.text).toContain(receipt.result!.reportId);
       const read = await agentApp.request(`${Routes.orchestrationReports}?reportId=${receipt.result!.reportId}`, {
-        headers: { authorization: `Ramulus-Agent ${main.options.env!.RAMULUS_AGENT_TOKEN!}` },
+        headers: { authorization: `Ramulus-Agent ${wake.options.env!.RAMULUS_AGENT_TOKEN!}` },
       });
       expect(read.status).toBe(200);
       expect(await read.json()).toMatchObject([{ id: receipt.result!.reportId, summary: payload.summary }]);

@@ -472,9 +472,11 @@ it("scopes mirrored reports, wait events and single cancellation to the original
   const active = await b.adapter.waitForSend(2);
   host.repo.pruneReceipts(0);
   expect(await reports(main)).toHaveLength(1);
-  session.emit({ type: "turn.done", status: "completed", message: null });
-  const wake = await a.adapter.waitForSend(1, 2);
-  expect(wake.sent[1]?.text).toContain(reportId);
+  // Keep the original Main active while checking its authority. The private
+  // report reader now has its own session and must not inherit that token.
+  const wake = await a.adapter.waitForSend(2);
+  expect(wake.sent[0]?.text).toContain(reportId);
+  expect(wake.options.env?.RAMULUS_AGENT_TOKEN).not.toBe(session.options.env?.RAMULUS_AGENT_TOKEN);
   expect(await reports(a.asTurn(wake))).toHaveLength(1);
   const cancel = () => main.command("assignment.cancel", { assignmentId: second.assignmentId!, cascade: false });
   const peer = host.repo.peerHost(b.host.hostId)!;
@@ -514,4 +516,5 @@ it("scopes mirrored reports, wait events and single cancellation to the original
   expect(await reports(main)).toEqual([]);
   wake.emit({ type: "turn.done", status: "completed", message: null });
   await expect.poll(() => a.wakes()[0]?.status).toBe("completed");
+  session.emit({ type: "turn.done", status: "completed", message: null });
 });

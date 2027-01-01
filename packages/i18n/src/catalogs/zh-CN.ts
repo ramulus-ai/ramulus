@@ -10255,6 +10255,7 @@ export const zhCN = {
   "companion.inspector.activeTurn": "当前轮次",
   "companion.inspector.recentTurns": "最近轮次",
   "companion.inspector.workers": "后台任务",
+  "companion.inspector.recentWorkers": "最近任务",
   "companion.inspector.delegations": "委派",
   "companion.inspector.matters": "进行事项",
   "companion.inspector.fileTree": "绑定目录",
