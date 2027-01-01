@@ -107,6 +107,7 @@ import type {
 import { newId } from "../util/ids.ts";
 import type { Db } from "./db.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
+import { readTurnsWindow, type TurnsWindowOptions, type TurnsWindowResult } from "./turns-window.ts";
 
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
 const HOST_PERMISSION_SETTINGS_KV_KEY = "host.permission_settings";
@@ -194,13 +195,7 @@ export interface AgentUsageTotal {
   costUsd: number | null;
 }
 
-export interface TurnsWindowResult {
-  turns: Turn[];
-  hasMore: boolean;
-  oldestTurnIndex: number | null;
-  hasNewer: boolean;
-  newestTurnIndex: number | null;
-}
+export type { TurnsWindowResult } from "./turns-window.ts";
 
 type DataRow = { data: string };
 
@@ -3119,141 +3114,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       "turns",
     );
   }
-  turnsWindow(
-    agentId: string,
-    opts?: { aroundTurn?: number; afterTurn?: number; beforeTurn?: number; limit?: number },
-  ): TurnsWindowResult {
-    const aroundTurn =
-      opts?.aroundTurn !== undefined && Number.isFinite(opts.aroundTurn) ? Math.trunc(opts.aroundTurn) : null;
-    const afterTurn =
-      opts?.afterTurn !== undefined && Number.isFinite(opts.afterTurn) ? Math.trunc(opts.afterTurn) : null;
-    const beforeTurn =
-      opts?.beforeTurn !== undefined && Number.isFinite(opts.beforeTurn) ? Math.trunc(opts.beforeTurn) : null;
-    const rawLimit = opts?.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : null;
-
-    if (aroundTurn === null && afterTurn === null && beforeTurn === null && rawLimit === null) {
-      const all = this.turns(agentId);
-      return {
-        turns: all,
-        hasMore: false,
-        oldestTurnIndex: all[0]?.index ?? null,
-        hasNewer: false,
-        newestTurnIndex: all.at(-1)?.index ?? null,
-      };
-    }
-
-    const limit = rawLimit !== null ? Math.min(200, Math.max(1, Math.trunc(rawLimit))) : 40;
-    const existsOlder = (idx: number) =>
-      Boolean(
-        this.db
-          .stmt<[string, number], { ok: number }>("SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx < ? LIMIT 1")
-          .get(agentId, idx),
-      );
-    const existsNewer = (idx: number) =>
-      Boolean(
-        this.db
-          .stmt<[string, number], { ok: number }>("SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx > ? LIMIT 1")
-          .get(agentId, idx),
-      );
-
-    if (aroundTurn !== null) {
-      const center = aroundTurn;
-      const leftAsc = this.parseRows<Turn>(
-        this.db
-          .stmt<[string, number, number], DataRow>(
-            "SELECT data FROM turns WHERE agent_id = ? AND idx <= ? ORDER BY idx DESC LIMIT ?",
-          )
-          .all(agentId, center, limit + 1),
-        "turns",
-      ).reverse();
-      const rightAsc = this.parseRows<Turn>(
-        this.db
-          .stmt<[string, number, number], DataRow>(
-            "SELECT data FROM turns WHERE agent_id = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
-          )
-          .all(agentId, center, limit + 1),
-        "turns",
-      );
-
-      let wantLeft = Math.min(leftAsc.length, Math.ceil(limit / 2));
-      let wantRight = Math.min(rightAsc.length, limit - wantLeft);
-      if (wantLeft + wantRight < limit) {
-        wantLeft = Math.min(leftAsc.length, limit - wantRight);
-      }
-      if (wantLeft + wantRight < limit) {
-        wantRight = Math.min(rightAsc.length, limit - wantLeft);
-      }
-
-      const turns = [...leftAsc.slice(leftAsc.length - wantLeft), ...rightAsc.slice(0, wantRight)];
-      const oldestTurnIndex = turns[0]?.index ?? null;
-      const newestTurnIndex = turns.at(-1)?.index ?? null;
-      return {
-        turns,
-        hasMore: oldestTurnIndex !== null ? existsOlder(oldestTurnIndex) : false,
-        oldestTurnIndex,
-        hasNewer: newestTurnIndex !== null ? existsNewer(newestTurnIndex) : false,
-        newestTurnIndex,
-      };
-    }
-
-    if (afterTurn !== null) {
-      const cutoff = afterTurn;
-      const rows = this.db
-        .stmt<[string, number, number], DataRow>(
-          "SELECT data FROM turns WHERE agent_id = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
-        )
-        .all(agentId, cutoff, limit + 1);
-      const hasNewer = rows.length > limit;
-      const pageRows = hasNewer ? rows.slice(0, limit) : rows;
-      const turns = this.parseRows<Turn>(pageRows, "turns");
-      const oldestTurnIndex = turns[0]?.index ?? null;
-      const newestTurnIndex = turns.at(-1)?.index ?? null;
-      return {
-        turns,
-        hasMore:
-          oldestTurnIndex !== null
-            ? existsOlder(oldestTurnIndex)
-            : Boolean(
-                this.db
-                  .stmt<[string, number], { ok: number }>(
-                    "SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx <= ? LIMIT 1",
-                  )
-                  .get(agentId, cutoff),
-              ),
-        oldestTurnIndex,
-        hasNewer,
-        newestTurnIndex,
-      };
-    }
-
-    const rows =
-      beforeTurn !== null
-        ? this.db
-            .stmt<[string, number, number], DataRow>(
-              "SELECT data FROM turns WHERE agent_id = ? AND idx < ? ORDER BY idx DESC LIMIT ?",
-            )
-            .all(agentId, beforeTurn, limit + 1)
-        : this.db
-            .stmt<[string, number], DataRow>("SELECT data FROM turns WHERE agent_id = ? ORDER BY idx DESC LIMIT ?")
-            .all(agentId, limit + 1);
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const turns = this.parseRows<Turn>(pageRows, "turns").reverse();
-    const oldestTurnIndex = turns[0]?.index ?? null;
-    const newestTurnIndex = turns.at(-1)?.index ?? null;
-    const hasNewer =
-      beforeTurn !== null
-        ? newestTurnIndex !== null
-          ? existsNewer(newestTurnIndex)
-          : Boolean(
-              this.db
-                .stmt<[string, number], { ok: number }>(
-                  "SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx >= ? LIMIT 1",
-                )
-                .get(agentId, beforeTurn),
-            )
-        : false;
-    return { turns, hasMore, oldestTurnIndex, hasNewer, newestTurnIndex };
+  turnsWindow(agentId: string, opts?: TurnsWindowOptions): TurnsWindowResult {
+    return readTurnsWindow(this.db, agentId, opts, this.onCorruptRow);
   }
 
   /** Fit a contiguous window to the stored JSON size before parsing items or overlaying the live tail. */

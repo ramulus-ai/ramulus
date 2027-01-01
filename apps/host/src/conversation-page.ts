@@ -1,9 +1,10 @@
-import { projectReadItem } from "@ramulus/core";
+import { Worker } from "node:worker_threads";
+import { type Item, projectReadItem } from "@ramulus/core";
+import { compactConversationPageFromSources, serializedItem } from "./conversation-page-core.ts";
 import type { HostInstance } from "./host.ts";
-import type { TurnsWindowResult } from "./storage/repo.ts";
+import type { TurnsWindowOptions, TurnsWindowResult } from "./storage/turns-window.ts";
 
-/** Size projected items, since a large stored tool output can have a tiny preview.
- * Keep the anchor whole and stop reading each side at the first turn that won't fit. */
+/** Preserve the live overlay and byte budget if a separate reader is unavailable. */
 export function compactConversationPage(
   host: HostInstance,
   agentId: string,
@@ -13,57 +14,118 @@ export function compactConversationPage(
   includePending: boolean,
 ) {
   const live = new Map(host.runtimeLiveItems(agentId).map((item) => [item.id, item]));
-  const chunks: { turn: string; items: string[] }[] = [];
-  let remaining = maxBytes;
-  function take(index: number): boolean {
-    const turn = page.turns[index];
-    if (!turn) return false;
-    const raw = JSON.stringify(turn);
-    let bytes = Buffer.byteLength(raw);
-    if (index !== anchor && bytes > remaining) return false;
-    const items: string[] = [];
-    for (const stored of host.repo.iterateTurnItems(agentId, turn.id)) {
-      const item = JSON.stringify(projectReadItem(live.get(stored.id) ?? stored, { compact: true }));
-      bytes += Buffer.byteLength(item);
-      if (index !== anchor && bytes > remaining) return false;
-      items.push(item);
-    }
-    if (index < anchor) chunks.unshift({ turn: raw, items });
-    else chunks.push({ turn: raw, items });
-    remaining -= bytes;
-    return true;
-  }
+  return compactConversationPageFromSources(page, anchor, maxBytes, includePending, {
+    *itemsForTurn(turnId) {
+      for (const item of host.repo.iterateTurnItems(agentId, turnId)) {
+        yield serializedItem(projectReadItem(live.get(item.id) ?? item, { compact: true }));
+      }
+    },
+    *pendingItems() {
+      for (const item of host.runtimeItemsForTurns(agentId, [], true)) yield serializedItem(item);
+    },
+  });
+}
 
-  take(anchor);
-  let start = anchor;
-  let end = anchor;
-  let older = start > 0;
-  let newer = end + 1 < page.turns.length;
-  while (remaining > 0 && (older || newer)) {
-    if (older && (!newer || anchor - start <= end - anchor)) {
-      if (take(start - 1)) start--;
-      else older = false;
-    } else {
-      if (take(end + 1)) end++;
-      else newer = false;
-    }
-  }
+export interface CompactConversationWorkerPlan {
+  agentId: string;
+  scopedAgent: boolean;
+  agentJson: string | null;
+  agentSeq: number;
+  currentSeq: number;
+  window: TurnsWindowOptions | null;
+  maxBytes: number | undefined;
+}
 
-  const turns = page.turns.slice(start, end + 1);
-  const itemJson = chunks.flatMap((chunk) => chunk.items);
-  const hasNewer = page.hasNewer || end + 1 < page.turns.length;
-  if (includePending && !hasNewer) {
-    const ids = new Set(turns.map((turn) => turn.id));
-    for (const item of host.runtimeItemsForTurns(agentId, [], true)) {
-      if (!ids.has(item.turnId)) itemJson.push(JSON.stringify(item));
-    }
-  }
-  return {
-    turnJson: chunks.map((chunk) => chunk.turn),
-    itemJson,
-    hasMore: page.hasMore || start > 0,
-    hasNewer,
-    oldestTurnIndex: turns[0]?.index ?? null,
-    newestTurnIndex: turns.at(-1)?.index ?? null,
+export interface CompactConversationWorkerRequest extends CompactConversationWorkerPlan {
+  id: number;
+  dbPath: string;
+  liveItems: Item[];
+}
+
+// Transfer the encoded bytes so the Host does not have to clone and encode a large string.
+export type CompactConversationWorkerResult = { stale: true } | { stale: false; body: Uint8Array<ArrayBuffer> };
+
+interface PendingRead {
+  resolve: (result: CompactConversationWorkerResult) => void;
+  reject: (error: unknown) => void;
+}
+
+let reader: Worker | null = null;
+let requestId = 0;
+const pending = new Map<number, PendingRead>();
+const flights = new Map<string, Promise<CompactConversationWorkerResult>>();
+
+function ensureCompactWorker(): Worker {
+  if (reader) return reader;
+  const url = new URL(
+    import.meta.url.endsWith(".mjs") ? "./conversation-page-worker.mjs" : "./conversation-page-worker.ts",
+    import.meta.url,
+  );
+  const worker = new Worker(url, { name: "host-conversation-compact" });
+  const fail = (error: unknown) => {
+    if (reader !== worker) return;
+    reader = null;
+    for (const read of pending.values()) read.reject(error);
+    pending.clear();
   };
+  worker.on("message", (message: { id: number; result?: CompactConversationWorkerResult; error?: string }) => {
+    const read = pending.get(message.id);
+    if (!read) return;
+    pending.delete(message.id);
+    if (pending.size === 0) worker.unref();
+    if (message.result) read.resolve(message.result);
+    else read.reject(new Error(message.error ?? "Conversation compact worker failed"));
+  });
+  worker.on("error", fail);
+  worker.on("exit", (code) => fail(new Error(`Conversation compact worker exited (${code})`)));
+  // Installing a message listener refs the port, so unref after registration.
+  worker.unref();
+  reader = worker;
+  return worker;
+}
+
+function requestRead(request: Omit<CompactConversationWorkerRequest, "id">) {
+  const worker = ensureCompactWorker();
+  const id = ++requestId;
+  return new Promise<CompactConversationWorkerResult>((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.ref();
+    try {
+      worker.postMessage({ ...request, id } satisfies CompactConversationWorkerRequest);
+    } catch (error) {
+      pending.delete(id);
+      if (pending.size === 0) worker.unref();
+      reject(error);
+    }
+  });
+}
+
+export async function compactConversationPageInWorker(
+  host: HostInstance,
+  plan: CompactConversationWorkerPlan,
+): Promise<CompactConversationWorkerResult> {
+  const dbPath = host.repo.db.name;
+  if (!dbPath || host.repo.db.memory) throw new Error("Conversation worker needs a file-backed database");
+  const liveItems = host.runtimeLiveItems(plan.agentId);
+  const request = { ...plan, dbPath, liveItems };
+  // Streaming text may change without advancing the durable cursor. Never share those snapshots.
+  if (liveItems.length) return requestRead(request);
+  const key = JSON.stringify(request);
+  const existing = flights.get(key);
+  if (existing) return existing;
+  const flight = requestRead(request);
+  flights.set(key, flight);
+  try {
+    return await flight;
+  } finally {
+    flights.delete(key);
+  }
+}
+
+export function warmCompactConversationWorker(): void {
+  try {
+    ensureCompactWorker();
+  } catch {
+    // The request path retains the synchronous fallback when a worker cannot start.
+  }
 }
