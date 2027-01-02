@@ -15,7 +15,7 @@ import { StoredBytes } from "../plugins/RetainedData.tsx";
 import { OpenPlugins } from "../plugins/SourceTransfer.tsx";
 import { openPluginTab, pluginTabKey } from "../plugins/tab.ts";
 import { openPlugin, UnavailablePlugin, usePluginList } from "../plugins/WorkspacePlugins.tsx";
-import { useShell } from "../shell/context.ts";
+import { useFormTier, useShell } from "../shell/context.ts";
 import { composerOf } from "../state/ui-store.ts";
 import { useOverlays } from "../ui/overlays.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
@@ -173,15 +173,18 @@ export function PluginHub({
   const manage = !storeBuild && data?.canManage;
   const probe = manage && !safety?.enabled && !blocked;
   const { support, loading, failed, retry } = useDraftSupport(probe ? target : null);
-  const title = (
-    <div className="plugin-hub-title">
-      <div className="plugin-line">
-        <h1>{t("library.section.plugins")}</h1>
-        <span className="pill">{t("plugins.experimental")}</span>
+  const title =
+    useFormTier() === "mobile" ? (
+      hostPicker
+    ) : (
+      <div className="plugin-hub-title">
+        <div className="plugin-line">
+          <h1>{t("library.section.plugins")}</h1>
+          <span className="pill">{t("plugins.experimental")}</span>
+        </div>
+        {hostPicker}
       </div>
-      {hostPicker}
-    </div>
-  );
+    );
   if (!target || blocked)
     return (
       <div className="plugin-hub">

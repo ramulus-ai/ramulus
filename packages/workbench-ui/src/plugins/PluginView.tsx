@@ -105,14 +105,22 @@ export function PluginView({
   const area = (key: string) =>
     key === "all" ? t("changes.allShort") : key === "staged" ? t("changes.staged") : t("changes.unstaged");
   let pageIndex = 0;
-  const node = (item: PluginNode): ReactNode => {
+  const children = (items: readonly PluginNode[]) => {
+    // Unscaled meters in one group compare with each other. Explicit scales stay independent.
+    const peak = items.reduce(
+      (max, item) => (item.kind === "meter" && item.max === undefined ? Math.max(max, item.value) : max),
+      0,
+    );
+    return items.map((item) => node(item, peak || 1));
+  };
+  const node = (item: PluginNode, peak = 1): ReactNode => {
     switch (item.kind) {
       case "panel":
       case "stack":
       case "list":
         return (
           <div className="plugin-stack" key={item.key}>
-            {item.children.map(node)}
+            {children(item.children)}
           </div>
         );
       case "text":
@@ -190,7 +198,7 @@ export function PluginView({
               <strong className="num">{number.format(item.value)}</strong>
             </div>
             <span className="plugin-bar" aria-hidden="true">
-              <span style={{ width: `${Math.min(100, (100 * item.value) / (item.max ?? (item.value || 1)))}%` }} />
+              <span style={{ width: `${100 * Math.min(1, item.value / (item.max ?? peak))}%` }} />
             </span>
           </div>
         );
@@ -315,7 +323,7 @@ export function PluginView({
                   {item.sections.map((part) => (
                     <section className="plugin-stack" key={part.key}>
                       <strong dir="auto">{part.title}</strong>
-                      {part.children.map(node)}
+                      {children(part.children)}
                     </section>
                   ))}
                 </div>

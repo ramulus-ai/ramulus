@@ -272,7 +272,7 @@
     height: 44px;
   }
 }
-.app[data-tier="mobile"] .plugin-hub-title h1 {
+.app[data-tier="mobile"] .plugin-hub-top:has(> .acts:only-child:empty) {
   display: none;
 }
 .app[data-tier="mobile"] .plugin-hub .plugin-hub-body {

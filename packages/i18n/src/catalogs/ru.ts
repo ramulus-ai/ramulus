@@ -13637,6 +13637,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "На сопряжённых устройствах можно открыть эту панель для {workspace} в режиме чтения. Она работает на Host. После обновления откройте доступ заново.",
   "plugins.deviceConfirm": "Открыть устройству «{device}» доступ к панели «{title}»?",
   "plugins.deviceShareAction": "Открыть доступ",
+  "plugins.sharedPanelExpired": "Срок действия этой общей панели истёк.",
+  "plugins.backToList": "К списку плагинов",
   "plugins.sharedPanel": "Общий доступ · Только чтение · {workspace}",
   "plugins.noSharedPanels":
     "Для {workspace} пока нет общих панелей. Откройте доступ в разделе «Плагины» на компьютере.",

@@ -52,6 +52,34 @@ const prior: PluginRun = {
   },
 };
 
+it("scales meters against their siblings unless the plugin specifies a maximum", () => {
+  const view = render(
+    <I18nProvider i18n={i18n}>
+      <PluginView
+        frame={{
+          ...prior.frame!,
+          root: {
+            kind: "panel",
+            key: "root",
+            title: "Changes",
+            children: [
+              { kind: "meter", key: "a", label: "a.ts", value: 6 },
+              { kind: "meter", key: "b", label: "b.css", value: 3 },
+              { kind: "meter", key: "coverage", label: "Coverage", value: 25, max: 100 },
+              { kind: "stack", key: "nested", children: [{ kind: "meter", key: "empty", label: "c.ts", value: 0 }] },
+            ],
+          },
+        }}
+        builtin={false}
+        disabled
+        onInput={vi.fn()}
+      />
+    </I18nProvider>,
+  );
+  const bars = view.container.querySelectorAll<HTMLElement>(".plugin-bar > span");
+  expect(Array.from(bars, (bar) => bar.style.width)).toEqual(["100%", "50%", "25%", "0%"]);
+});
+
 it("offers one explicit retry after a timed-out action instead of polling the failed run", async () => {
   const target = {
     workspaceId: "w",

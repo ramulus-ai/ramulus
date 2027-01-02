@@ -392,6 +392,15 @@ function PluginDialog({
       setRetired(true);
     }
   }, [expired, owner]);
+  if (expired && !offline)
+    return (
+      <div className="plugin-line" role="status">
+        <span className="plugin-grow">{t("plugins.sharedPanelExpired")}</span>
+        <button type="button" className="btn sm" onClick={close}>
+          {t("plugins.backToList")}
+        </button>
+      </div>
+    );
   if (changedScope || expired) return <PluginProblem reason={offline ? (readFailure ?? "offline") : "scope_changed"} />;
   // Keep the open ranking mounted only for a transient disconnect. A denied
   // read, a different session or a new installation cannot inherit its rows.

@@ -12914,6 +12914,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "plugins.deviceScope": "已配對的裝置可查看「{workspace}」的唯讀面板。外掛程式在 Host 上執行，更新後需重新分享。",
   "plugins.deviceConfirm": "將「{title}」分享給「{device}」？",
   "plugins.deviceShareAction": "確認分享",
+  "plugins.sharedPanelExpired": "此分享面板已失效。",
+  "plugins.backToList": "返回外掛列表",
   "plugins.sharedPanel": "已分享 · 唯讀 · {workspace}",
   "plugins.noSharedPanels": "「{workspace}」還沒有分享的面板。可在電腦上的「外掛程式」中開啟分享。",
   "plugins.workspace": "此 Host 上的外掛",

@@ -13891,6 +13891,8 @@ export const de: Record<keyof typeof zhCN, string> = {
     "Gekoppelte Geräte können dieses schreibgeschützte Panel für {workspace} öffnen. Es läuft auf dem Host. Nach einem Update erneut teilen.",
   "plugins.deviceConfirm": "{title} mit {device} teilen?",
   "plugins.deviceShareAction": "Teilen",
+  "plugins.sharedPanelExpired": "Diese geteilte Ansicht ist abgelaufen.",
+  "plugins.backToList": "Zurück zu Plugins",
   "plugins.sharedPanel": "Geteilt · Schreibgeschützt · {workspace}",
   "plugins.noSharedPanels":
     "Für {workspace} sind noch keine Panels freigegeben. Teile eines unter „Plugins“ auf deinem Computer.",

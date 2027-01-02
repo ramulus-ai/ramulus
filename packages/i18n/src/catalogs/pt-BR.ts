@@ -13752,6 +13752,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Os dispositivos pareados podem abrir este painel de {workspace} em modo somente leitura. Ele é executado no Host. Compartilhe novamente após atualizar.",
   "plugins.deviceConfirm": "Compartilhar {title} com {device}?",
   "plugins.deviceShareAction": "Compartilhar",
+  "plugins.sharedPanelExpired": "Esta visualização compartilhada expirou.",
+  "plugins.backToList": "Voltar aos plugins",
   "plugins.sharedPanel": "Compartilhado · Somente leitura · {workspace}",
   "plugins.noSharedPanels":
     "Ainda não há painéis compartilhados para {workspace}. Compartilhe um em Plugins no computador.",

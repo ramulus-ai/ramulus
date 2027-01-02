@@ -13575,6 +13575,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
     "ペアリング済みのデバイスで「{workspace}」の読み取り専用パネルを開けます。プラグインは Host 上で実行されます。更新後は再度共有してください。",
   "plugins.deviceConfirm": "「{title}」を「{device}」と共有しますか？",
   "plugins.deviceShareAction": "共有する",
+  "plugins.sharedPanelExpired": "この共有パネルは無効になりました。",
+  "plugins.backToList": "プラグイン一覧に戻る",
   "plugins.sharedPanel": "共有済み · 読み取り専用 · {workspace}",
   "plugins.noSharedPanels": "「{workspace}」にはまだ共有パネルがありません。パソコンの「プラグイン」から共有できます。",
   "plugins.workspace": "この Host のプラグイン",

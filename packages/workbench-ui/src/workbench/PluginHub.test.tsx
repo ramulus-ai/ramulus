@@ -189,6 +189,9 @@ it("opens a paired panel once, drops it on access changes and never exposes auth
     );
   });
   expect(view.queryByText("Shared result")).toBeNull();
+  expect(view.getByText("This shared view has expired.")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Back to plugins" }));
+  expect(view.queryByText("This shared view has expired.")).toBeNull();
   expect(command).toHaveBeenLastCalledWith(
     "plugin.view.release",
     { workspaceId: "w", runId: "r", lease: "lease" },
