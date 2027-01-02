@@ -47,7 +47,13 @@ import { CommandLine, HostPicker, PageHead } from "../controls.tsx";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
 import { AcpRegistrySheet } from "./AcpRegistrySheet.tsx";
 import { AgentActionPill, freshManagedVersion } from "./AgentActionPill.tsx";
-import { AgentSoftwareMeta, AgentTransferInline, AgentUpdateAll, softwareProvenanceLabel } from "./AgentSoftware.tsx";
+import {
+  AgentSoftwareMeta,
+  AgentTransferInline,
+  AgentUpdateAll,
+  confirmExternalInstaller,
+  softwareProvenanceLabel,
+} from "./AgentSoftware.tsx";
 import { openAuthWizard } from "./AuthWizard.tsx";
 import { BindingLaunchSettings } from "./BindingLaunchSettings.tsx";
 import { openCustomAcpWizard } from "./CustomAcpWizard.tsx";
@@ -469,17 +475,7 @@ export function AgentsPage({
   };
 
   const confirmInstaller = useCallback(
-    (e: ExecutorInfo, status: AgentSoftwareStatus) =>
-      api.overlays.confirm({
-        title: t("agents.store.confirmExternalInstallerTitle", { name: e.name }),
-        body: (
-          <>
-            <p>{t("agents.store.confirmExternalInstallerBody", { name: e.name })}</p>
-            {status.installSummary ? <pre className="ag-log-box">{status.installSummary}</pre> : null}
-          </>
-        ),
-        ok: t("agents.store.confirmExternalInstallerConfirm"),
-      }),
+    (e: ExecutorInfo, status: AgentSoftwareStatus) => confirmExternalInstaller(api.overlays, t, e.name, status),
     [api.overlays, t],
   );
   const requestSoftware = useCallback(
@@ -1818,7 +1814,12 @@ export function AgentsPage({
 
       {/* Calm More Agents section (Official ACP Registry + Custom ACP) */}
       {!needle && (hasRegistry || hasCustom) ? (
-        <section className="set-section ag-more-section" aria-label={t("agents.store.sectionMore")}>
+        <section
+          className="set-section ag-more-section"
+          data-setting="agents:more"
+          tabIndex={-1}
+          aria-label={t("agents.store.sectionMore")}
+        >
           <div className="sec-h">
             <span className="sec-h-title">{t("agents.store.sectionMore")}</span>
           </div>
