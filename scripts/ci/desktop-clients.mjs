@@ -50,13 +50,13 @@ if (import.meta.main) {
     const skipBuild = restoreClients("apps", dir, process.env, { regression });
     console.log(skipBuild ? "Verified shared Desktop clients." : "No shared clients yet. Building on this runner.");
     if (regression) {
-      prepareDesktopBundle({
+      await prepareDesktopBundle({
         skipBuild,
         skipComputer: true,
         resourcesDir: join(process.env.RUNNER_TEMP, "desktop-resources"),
       });
     } else {
-      prepareDesktopBundle({ skipBuild, skipCargo: true });
+      await prepareDesktopBundle({ skipBuild, skipCargo: true });
     }
   } else {
     throw new Error("Expected stage, prepare, stage-check or prepare-check");

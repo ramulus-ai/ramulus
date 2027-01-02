@@ -3,9 +3,52 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { nightlyDesktopPlugins } from "../../apps/desktop/scripts/bundle-computer.ts";
+import { stageNightlyDesktopPluginFiles, stagePluginFiles } from "../npm/host/plugin-files.mjs";
 import { restoreClients, stageClients } from "./desktop-clients.mjs";
 
 const env = { GITHUB_SHA: "a".repeat(40), RAMULUS_RELEASE_VERSION: "0.0.0-beta.0" };
+
+test("only a stamped Apple silicon Nightly Desktop stages the plugin runtime", () => {
+  const nightly = "0.1.7-nightly.13401";
+  assert.ok(nightlyDesktopPlugins(nightly, "darwin", "arm64"));
+  for (const other of ["", "0.1.7", "0.1.7-beta.2", "0.1.7-nightly.0", "0.1.7-nightly.1+local"])
+    assert.equal(nightlyDesktopPlugins(other, "darwin", "arm64"), false);
+  for (const [platform, arch] of [
+    ["darwin", "x64"],
+    ["linux", "arm64"],
+    ["win32", "arm64"],
+  ])
+    assert.equal(nightlyDesktopPlugins(nightly, platform, arch), false);
+});
+
+test("Nightly stages local TypeScript, declarations and QuickJS inputs without community sources", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "desktop-plugin-inputs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(import.meta.dirname, "../..");
+  const from = process.env.RAMULUS_STAGE_PLUGIN_BUN;
+  if (from && process.platform === "darwin" && process.arch === "arm64") {
+    mkdirSync(join(dir, "host"));
+    await stageNightlyDesktopPluginFiles(root, dir, from);
+    for (const file of ["node", "bun", "NODE-LICENSE", "BUN-LICENSE"]) {
+      assert.ok(existsSync(join(dir, "host/plugin-runtime", file)), file);
+    }
+  } else {
+    await stagePluginFiles(root, dir, { includeSnapshot: false });
+  }
+  assert.equal(existsSync(join(dir, "host/plugin-registry")), false);
+  for (const file of [
+    "typescript/lib/typescript.js",
+    "typescript/lib/lib.es2023.d.ts",
+    "quickjs-emscripten-core/dist/index.js",
+    "@jitl/quickjs-ffi-types/dist/index.js",
+    "@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm",
+    "@types/node/index.d.ts",
+    "bun-types/index.d.ts",
+    "undici-types/index.d.ts",
+  ])
+    assert.ok(existsSync(join(dir, "host/node_modules", file)), file);
+});
 
 function fixture(t, version = env.RAMULUS_RELEASE_VERSION, remote = false) {
   const root = mkdtempSync(join(tmpdir(), "desktop-clients-"));

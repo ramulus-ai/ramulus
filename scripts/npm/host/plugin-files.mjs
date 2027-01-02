@@ -1,4 +1,17 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { installRegistry } from "../../../apps/host/src/plugins/install-registry.ts";
@@ -18,6 +31,40 @@ export async function stageDesktopPluginFiles(root, resources) {
   copyFileSync(localBun(), join(destination, "bun"));
   await verify(join(destination, "bun"));
   await stagePluginFiles(root, resources);
+}
+
+// Build with the upstream binaries, even when the CI image and the user's
+// Mac run different OS versions. Sandbox qualification belongs to the Host.
+export async function stageNightlyDesktopPluginFiles(root, resources, bunSource = "download") {
+  const { pluginNodeRelease } = await import("../../../apps/host/src/plugins/node-release.ts");
+  const { installBun, release } = await import("../../../apps/host/src/plugins/bun-install.ts");
+  if (process.platform !== "darwin" || process.arch !== "arm64" || process.versions.node !== pluginNodeRelease.version)
+    throw Error("Use the pinned Apple silicon Node release to package Nightly plugins");
+  const destination = join(resources, "host", "plugin-runtime");
+  mkdirSync(destination);
+  const node = join(destination, "node");
+  copyFileSync(process.execPath, node);
+  const hash = createHash("sha256");
+  for await (const bytes of createReadStream(node)) hash.update(bytes);
+  if (hash.digest("hex") !== pluginNodeRelease.digest) throw Error("Unexpected Nightly plugin Node binary");
+  execFileSync("/usr/bin/codesign", ["--verify", "--strict", "-R", pluginNodeRelease.requirement, node], {
+    env: {},
+    timeout: 15000,
+  });
+  copyFileSync(join(dirname(process.execPath), "../LICENSE"), join(destination, "NODE-LICENSE"));
+  copyFileSync(join(root, "scripts/licenses", `bun-${release.version}.txt`), join(destination, "BUN-LICENSE"));
+
+  // Reuse the same archive, digest and signing-team checks for downloads
+  // and offline packaging. Keep the temporary install out of user data.
+  const staging = mkdtempSync(join(destination, ".bun-"));
+  try {
+    const binary = await installBun(staging, bunSource);
+    chmodSync(binary, 0o755);
+    renameSync(binary, join(destination, "bun"));
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  await stagePluginFiles(root, resources, { includeSnapshot: false });
 }
 
 // Guests and the compiler resolve these files at runtime. Stage their exact
