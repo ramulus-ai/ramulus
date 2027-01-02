@@ -21,6 +21,7 @@ import {
 } from "./change-routes.ts";
 import { remotePluginBuild, storeBuild } from "./channel.ts";
 import {
+  invalidatesSharedPanel,
   type PluginTarget,
   samePluginEditor,
   sendPlugin,
@@ -98,12 +99,12 @@ export function usePluginList(workspaceId: string | null, selectionTool?: string
     },
     [target, more],
   );
-  const projection = usePluginProjection(target, "list", load, ({ events, reset }, current) => {
-    if (retirePanel && (reset || events.some((e) => e.type === "plugin.access.changed"))) {
-      // A later grant may include the same version. Never reuse a previously shared frame.
+  const projection = usePluginProjection(target, "list", load, (updates, current) => {
+    if (retirePanel && invalidatesSharedPanel(updates)) {
       retirePanel();
       return "retire";
     }
+    const { events } = updates;
     const changes = events.filter((e) => e.type === "plugin.installation.changed" && e.seq > current.seq);
     // Replacing a selection is a local edit. Suspend the open result even
     // when a new generation is active, before the catalog request returns.

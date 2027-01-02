@@ -17,7 +17,13 @@ import { type T, useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
 import { remotePluginBuild, storeBuild } from "./channel.ts";
-import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
+import {
+  invalidatesSharedPanel,
+  type PluginTarget,
+  sendPlugin,
+  usePluginMutation,
+  usePluginProjection,
+} from "./connection.ts";
 import { ModelOutcome, ModelReview } from "./ModelReview.tsx";
 import { InlineAnnotation, type OpenPanelAction, type PanelLinks, panelLinks } from "./PanelLinks.tsx";
 
@@ -855,7 +861,9 @@ export function PluginRunView({
     offline: interrupted,
     readFailure,
     refresh,
-  } = usePluginProjection(target, runId, load, ({ events }, current) => {
+  } = usePluginProjection(target, runId, load, (updates, current) => {
+    if (remotePluginBuild && installed?.origin === "private" && invalidatesSharedPanel(updates)) return "retire";
+    const { events } = updates;
     if (
       installed &&
       events.some(

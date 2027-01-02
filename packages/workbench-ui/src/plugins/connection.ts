@@ -160,6 +160,12 @@ export async function sendPlugin<T extends PluginCommand["type"]>(
   return receipt.result ?? {};
 }
 
+// The device stream reports workspace-wide access changes. Even a later
+// grant for the same version cannot authorize a previously opened result.
+export function invalidatesSharedPanel({ events, reset }: PluginChanges) {
+  return reset || events.some((event) => event.type === "plugin.access.changed");
+}
+
 type Snapshot = { seq: number };
 type Data<T> = { session: AbortSignal; key: string; value: T };
 export function usePluginProjection<T extends Snapshot>(
