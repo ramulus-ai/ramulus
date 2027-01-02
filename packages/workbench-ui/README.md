@@ -58,7 +58,9 @@ For large catalogs, choose **Load more** to extend the list and the current sear
 
 Expand a community plugin or open **Source and changes** to see its author, license and source revision. **Adapted locally** means the saved files differ from that source. **Copy attribution** includes the original commit link when available. If clipboard access fails, select the text in the preview. Plain source exports only contain files, so keep the credit separately when sharing.
 
-Under **Installed**, expanding [plugin details](src/plugins/InstallationDetails.tsx) is read-only. The Workbench waits for you to choose a source check before reading the original draft or contacting its source. Available actions depend on the editable original.
+Under **Installed**, select a plugin’s name to show its details. **Open** and the enable switch act independently. The page follows your interface font, text scale, density and reading width. The Agent prompt uses your prose font and line spacing.
+
+Expanding [plugin details](src/plugins/InstallationDetails.tsx) is read-only. The Workbench waits for you to choose a source check before reading the original draft or contacting its source. Available actions depend on the editable original.
 
 - For community plugins, [**Check GitHub**](src/plugins/InstalledRegistry.tsx) reads the index. Choose **Compare versions** to load the new files. If the entry was removed, check the security advisories before running your copy again.
 - [**Check team updates**](src/plugins/PackageUpdate.tsx) compares the saved draft with its entry in the configured private directory.

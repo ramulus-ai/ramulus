@@ -460,6 +460,37 @@ it("preserves the original answer, rejecting changed, cached, streaming and mism
   expect(open(reply)).toBeUndefined();
 });
 
+it("expands the plugin identity without opening or toggling it and keeps read-only scope visible", () => {
+  const { view, data, redraw, command } = setup();
+  data.items = [
+    {
+      workspaceId: "w",
+      installationId: "builtin-changes-ranking",
+      generation: 1,
+      digest: "a".repeat(64),
+      origin: "builtin",
+      title: "Ranking",
+      status: "active",
+      actions: ["open"],
+    },
+  ];
+  redraw();
+  const details = view.getByRole("button", { name: "Details · Ranking" });
+  expect(details.getAttribute("aria-expanded")).toBe("false");
+  expect(view.queryByText(/Read file names/)).toBeNull();
+  fireEvent.click(view.getByText("Ranking"));
+  expect(details.getAttribute("aria-expanded")).toBe("true");
+  expect(view.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+  expect(view.getByRole("button", { name: "Open · Ranking" })).toBeTruthy();
+  fireEvent.click(details);
+  expect(details.getAttribute("aria-expanded")).toBe("false");
+  data.canManage = false;
+  redraw();
+  expect(view.queryByRole("switch")).toBeNull();
+  expect(view.getByText(/Read file names/)).toBeTruthy();
+  expect(command).not.toHaveBeenCalled();
+});
+
 it("offers search even for two copies with different authors", () => {
   const { view, data, redraw } = setup();
   data.items = [copy("copy-00001111", "Amber Finch"), copy("copy-11112222", "River Fox")];

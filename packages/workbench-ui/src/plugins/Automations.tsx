@@ -22,7 +22,7 @@ export function Automations(props: Props) {
   const t = useT();
   const [open, setOpen] = useState(false);
   return (
-    <Disclosure variant="card" summary={t("plugins.auto.title")} onToggle={setOpen}>
+    <Disclosure variant="section" summary={t("plugins.auto.title")} onToggle={setOpen}>
       {open ? <Subscriptions {...props} /> : null}
     </Disclosure>
   );

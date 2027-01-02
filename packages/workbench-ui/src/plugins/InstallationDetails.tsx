@@ -263,7 +263,7 @@ export function InstallationDetails({
       {data.storedBytes > 0 ? <StoredBytes bytes={data.storedBytes} /> : null}
       {target.workspaceId !== PLUGIN_HOME && data.privateState ? (
         <Disclosure
-          variant="card"
+          variant="section"
           summary={t("plugins.privateValues")}
           onToggle={(open) => {
             if (open) reload((i) => i + 1);
