@@ -6,6 +6,7 @@ import { prepareSourcePlugins, sourceOptions } from "./source-runtime.ts";
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it("takes connector choices only from the source command prefix, keeping Host arguments separate", () => {
@@ -54,7 +55,7 @@ it("takes connector choices only from the source command prefix, keeping Host ar
 });
 
 it("preserves source editing without loading any requested adapter or revealing failure details", async () => {
-  vi.spyOn(runner, "qualifyDarwinScriptRuntime").mockImplementationOnce(async (_signal, stage) => {
+  vi.spyOn(runner, "qualifyScriptRuntime").mockImplementationOnce(async (_signal, stage) => {
     stage?.("sandbox");
     throw Error("sensitive");
   });
@@ -69,7 +70,7 @@ it("preserves source editing without loading any requested adapter or revealing 
 
 it("keeps probes read-only and installs just the requested adapters on the one-time Host entry", async () => {
   const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };
-  vi.spyOn(runner, "qualifyDarwinScriptRuntime").mockResolvedValue(runtime);
+  vi.spyOn(runner, "qualifyScriptRuntime").mockResolvedValue(runtime);
   const doctor = await prepareSourcePlugins("doctor", new Set(["github"]));
   expect(doctor.adapters).toBeUndefined();
   expect(doctor.report).toEqual({
@@ -99,7 +100,7 @@ it.each(["desktop", "nightly"] as const)(
   async (mode) => {
     expect(sourceOptions([mode, "--plugin-connectors=bun"])).toBeUndefined();
     const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };
-    vi.spyOn(runner, "qualifyDarwinScriptRuntime").mockResolvedValue(runtime);
+    vi.spyOn(runner, "qualifyScriptRuntime").mockResolvedValue(runtime);
     const prepare = vi.spyOn(bun, "prepareBun").mockRejectedValue(new Error("invalid_binary"));
     const { adapters, report } = await prepareSourcePlugins(mode, new Set(["bun"]), "/missing/desktop.json");
     expect(prepare).toHaveBeenCalledWith(mode);
@@ -111,9 +112,21 @@ it.each(["desktop", "nightly"] as const)(
   },
 );
 
+it.each(["doctor", "start"] as const)("uses only bundled Bun for standalone Nightly %s", async (command) => {
+  vi.stubGlobal("__RAMULUS_BUNDLED_PLUGIN_RUNTIME__", true);
+  const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };
+  vi.spyOn(runner, "qualifyScriptRuntime").mockResolvedValue(runtime);
+  const prepare = vi.spyOn(bun, "prepareBun").mockRejectedValue(Error("invalid_binary"));
+  const { adapters, report } = await prepareSourcePlugins(command, new Set(["bun"]));
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("nightly");
+  expect(report).toMatchObject({ scripts: "ready", connectors: { bun: "unavailable" } });
+  if (command === "doctor") expect(adapters).toBeUndefined();
+  else expect(adapters).toMatchObject({ pluginScripts: runtime, pluginBunRepair: "desktop" });
+});
+
 it("offers self-managed repair only when the explicitly requested Bun connector failed", async () => {
   const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };
-  vi.spyOn(runner, "qualifyDarwinScriptRuntime").mockResolvedValue(runtime);
+  vi.spyOn(runner, "qualifyScriptRuntime").mockResolvedValue(runtime);
   const ready = vi.fn<Awaited<ReturnType<typeof bun.prepareBun>>>();
   const prepare = vi.spyOn(bun, "prepareBun").mockRejectedValueOnce(Error("digest_mismatch")).mockResolvedValue(ready);
   expect((await prepareSourcePlugins("start", new Set())).adapters?.pluginBunRepair).toBeUndefined();

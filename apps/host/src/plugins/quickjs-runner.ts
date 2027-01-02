@@ -20,20 +20,13 @@ import type {
   WorkspaceTreeSnapshot,
 } from "../application/plugins/scripts.ts";
 import { ScriptBudgetError, StagedTestError, selectsFile, syntheticFile } from "../application/plugins/scripts.ts";
-import {
-  checkDarwinSandbox,
-  darwinPluginProcess,
-  interrupted,
-  packageMetadata,
-  supportsDarwinRuntime,
-  verifyLauncher,
-} from "./darwin-sandbox.ts";
-
+import { interrupted, packageMetadata, supportsScriptRuntime, verifyLauncher } from "./plugin-node.ts";
 import { compilePlugin, readScriptArtifact, type ScriptArtifact } from "./portable-builder.ts";
 import { quickJsProgram, realmSetup, runtimeSdk } from "./quickjs-program.ts";
+import { checkScriptSandbox, scriptProcess } from "./script-launcher.ts";
 import { allowsStagedSource, safePluginText } from "./source-policy.ts";
 
-export { supportsDarwinRuntime, verifyLauncher } from "./darwin-sandbox.ts";
+export { supportsScriptRuntime, verifyLauncher } from "./plugin-node.ts";
 
 const expected = "105c3bed22d457e43e3d1c3c1c6959fda62a8fe06f0fc8a985303c3a2be72232";
 const requireModule = createRequire(import.meta.url);
@@ -64,9 +57,6 @@ function launch(request: object, signal: AbortSignal, progress?: (value: PluginR
   const result = new Promise<string>((resolve, reject) => {
     const args = [
       "--max-old-space-size=64",
-      "--permission",
-      "--disable-proto=throw",
-      "--disallow-code-generation-from-strings",
       `--allow-fs-read=${dirname(core)}`,
       `--allow-fs-read=${dirname(dirname(variant))}`,
       `--allow-fs-read=${dirname(dirname(ffi))}`,
@@ -79,7 +69,7 @@ function launch(request: object, signal: AbortSignal, progress?: (value: PluginR
       wasm,
       ffi,
     ];
-    const launch = darwinPluginProcess(args, [...files, ffiLink]);
+    const launch = scriptProcess(args, [...files, ffiLink]);
     const child = execFile(
       launch.executable,
       launch.args,
@@ -375,17 +365,17 @@ const isolatedTest: NonNullable<PluginScriptRuntime["runTest"]> = async (
 /** Qualify with fixed data before enabling any connectors. Keep the per-run signature check too. */
 export type PluginProbe = "platform" | "signature" | "sandbox" | "compiler" | "guest";
 
-export async function qualifyDarwinScriptRuntime(
+export async function qualifyScriptRuntime(
   signal: AbortSignal,
   stage?: (probe: PluginProbe) => void,
 ): Promise<PluginScriptRuntime | undefined> {
   try {
     stage?.("platform");
-    if (!supportsDarwinRuntime()) return;
+    if (!supportsScriptRuntime()) return;
     stage?.("signature");
     await verifyLauncher(signal);
     stage?.("sandbox");
-    await checkDarwinSandbox(signal);
+    await checkScriptSandbox(signal);
     stage?.("compiler");
     // Exercise the actual virtual SDK and compiler, including the pinned
     // TypeScript digest, without looking at any user project or configuration.
@@ -428,15 +418,25 @@ export async function qualifyDarwinScriptRuntime(
     if (probe !== "ready" || signal.aborted) return;
     const result = await evaluatePluginSample(sample.script, "probe", {}, signal);
     if (result.kind !== "result" || result.value !== true || signal.aborted) return;
-    return createDarwinScriptRuntime();
+    return createScriptRuntime();
   } catch {
     // Keep the built-in ranking available even after damaged tools or an OS update.
     return undefined;
   }
 }
 
-export function createDarwinScriptRuntime(): PluginScriptRuntime {
+// Fixtures exercising the separate Darwin-only Pi sandbox use this narrower gate.
+export function supportsDarwinRuntime() {
+  return process.platform === "darwin" && supportsScriptRuntime();
+}
+
+export function createDarwinScriptRuntime() {
   if (!supportsDarwinRuntime()) throw Error("isolation_unavailable");
+  return createScriptRuntime();
+}
+
+export function createScriptRuntime(): PluginScriptRuntime {
+  if (!supportsScriptRuntime()) throw Error("isolation_unavailable");
   return {
     runtime: "quickjs-wasm-v1",
     stagedModules: true,

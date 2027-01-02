@@ -1,6 +1,6 @@
 import { rankChanges } from "@ramulus/core";
 import type { PluginScriptRuntime } from "../application/plugins/scripts.ts";
-import { createDarwinScriptRuntime, supportsDarwinRuntime } from "../plugins/quickjs-runner.ts";
+import { createScriptRuntime, supportsScriptRuntime } from "../plugins/quickjs-runner.ts";
 
 export function reviewSource(label: string, limit = 100) {
   return String.raw`import {Panel,Toggle,Meter,type Context} from "ramulus";
@@ -16,7 +16,7 @@ export default async function Review(ctx: Context){
 /** Use the native runner where available. Elsewhere provide a deterministic
  * view for Host session, storage and permission tests only. */
 export function reviewRuntime(): PluginScriptRuntime {
-  if (supportsDarwinRuntime()) return createDarwinScriptRuntime();
+  if (supportsScriptRuntime()) return createScriptRuntime();
   return {
     runtime: "quickjs-wasm-v1",
     async execute({ files, flags, event, program }) {

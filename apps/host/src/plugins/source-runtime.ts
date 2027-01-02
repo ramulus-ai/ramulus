@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import type { HostOptions, PrivatePluginAdapters } from "../host.ts";
+import { bundledPluginRuntime } from "./plugin-node.ts";
 import type { PluginProbe } from "./quickjs-runner.ts";
 
 export type PluginConnector = "github" | "magpie" | "providers" | "pi" | "bun";
@@ -63,7 +64,7 @@ async function prepareReviewer(signal: AbortSignal) {
   return qualifyPiReview(darwinPiReviewProcess, pluginReviewRole, AbortSignal.any([signal, AbortSignal.timeout(6500)]));
 }
 
-// Only the source entry, explicit private builds and Apple silicon Nightly Hosts include this graph.
+// Only the source entry, explicit private builds and bundled Nightly Hosts include this graph.
 // No command, environment variable, downloaded policy or plugin can supply code.
 export async function prepareSourcePlugins(
   command: "doctor" | "start" | "desktop" | "nightly",
@@ -84,8 +85,8 @@ export async function prepareSourcePlugins(
     },
   };
   const runtime = await import("./quickjs-runner.ts")
-    .then(({ qualifyDarwinScriptRuntime }) =>
-      qualifyDarwinScriptRuntime(AbortSignal.any([signal, AbortSignal.timeout(30_000)]), (probe) => {
+    .then(({ qualifyScriptRuntime }) =>
+      qualifyScriptRuntime(AbortSignal.any([signal, AbortSignal.timeout(30_000)]), (probe) => {
         report.failedAt = probe;
       }),
     )
@@ -116,8 +117,9 @@ export async function prepareSourcePlugins(
     }
   }
   signal.throwIfAborted();
+  const mode = bundledPluginRuntime() ? "nightly" : command;
   const bun = requested.has("bun")
-    ? await import("./bun-runtime.ts").then((m) => m.prepareBun(command)).catch(() => undefined)
+    ? await import("./bun-runtime.ts").then((m) => m.prepareBun(mode)).catch(() => undefined)
     : undefined;
   if (requested.has("bun")) report.connectors.bun = bun ? "ready" : "unavailable";
   const source = config
@@ -142,7 +144,7 @@ export async function prepareSourcePlugins(
         ...(models ? { pluginModels: models } : {}),
         ...(bun ? { pluginBun: bun } : {}),
         ...(report.connectors.bun === "unavailable"
-          ? { pluginBunRepair: command === "desktop" || command === "nightly" ? "desktop" : "self-managed" }
+          ? { pluginBunRepair: mode === "desktop" || mode === "nightly" ? "desktop" : "self-managed" }
           : {}),
         ...(source ? { pluginDirectory: source } : {}),
         ...(operations ? { pluginOperations: operations } : {}),

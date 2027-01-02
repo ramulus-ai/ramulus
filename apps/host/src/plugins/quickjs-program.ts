@@ -16,22 +16,26 @@ for(const [file,digest] of [
 ])if(hash(file)!==digest)process.exit(9);
 const engine=require(process.argv[1]);
 const variant=require(process.argv[2]).default;
-const request=JSON.parse(fs.readFileSync(0,"utf8"));
-const bytes=fs.readFileSync(process.argv[3]);
-if(require("node:crypto").createHash("sha256").update(bytes).digest("hex")!==request.expected)process.exit(9);
-let ticks=0;
+let ticks=0,cpuLimit=2e6;
 const exhausted=()=>process.resourceUsage().maxRSS>192*1024;
 const started=process.cpuUsage();
 function interrupt(){
   const usage=process.cpuUsage(started);
-  return ++ticks>25000||usage.user+usage.system>(request.requestHook?1e6:2e6)||exhausted();
+  return ++ticks>25000||usage.user+usage.system>cpuLimit||exhausted();
 }
 async function run(){
+  // Windows child stdin is an asynchronous pipe, not a regular file.
+  const request=JSON.parse(Buffer.concat(await process.stdin.toArray()).toString("utf8"));
+  if(request.requestHook)cpuLimit=1e6;
+  const bytes=fs.readFileSync(process.argv[3]);
+  if(require("node:crypto").createHash("sha256").update(bytes).digest("hex")!==request.expected)process.exit(9);
   const memory=new WebAssembly.Memory({initial:256,maximum:1024});
   const mod=await engine.newQuickJSWASMModuleFromVariant(engine.newVariant(variant,{
     wasmBinary:bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength),wasmMemory:memory
   }));
   if(mod.getWasmMemory()!==memory)process.exit(9);
+  process.permission.drop("fs.read");
+  if(process.permission.has("fs.read",process.argv[1]))process.exit(9);
   const rt=mod.newRuntime();
   rt.setMemoryLimit(40*1024*1024);
   rt.setMaxStackSize(384*1024);

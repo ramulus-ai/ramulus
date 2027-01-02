@@ -1,63 +1,10 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { release } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
+import { pluginNode } from "./plugin-node.ts";
 
-import { pluginNodeRelease } from "./node-release.ts";
-
-// The supervisor may switch to a Host patch outside the app. Keep plugin
-// executables anchored to the running Electron installation across that switch.
-export function pluginNode(): string {
-  const executable = realpathSync(process.execPath);
-  if (!process.versions.electron) return executable;
-  const node = join(dirname(executable), "../Resources/host/plugin-runtime/node");
-  if (realpathSync(node) !== node) throw Error("isolation_unavailable");
-  return node;
-}
-
-export function interrupted(signal: unknown) {
-  return signal === "SIGTERM" || signal === "SIGINT" || signal === "SIGHUP";
-}
-
-/** Restricted qualification target. No guest, client, environment
- * variable or market policy can enable this adapter or name a launcher. */
-export function supportsDarwinRuntime() {
-  return (
-    process.platform === "darwin" &&
-    process.arch === "arm64" &&
-    (Boolean(process.versions.electron) || process.versions.node === pluginNodeRelease.version) &&
-    release() === "27.3.0"
-  );
-}
-
-export async function verifyLauncher(signal: AbortSignal) {
-  if (!supportsDarwinRuntime()) throw Error("isolation_unavailable");
-  signal.throwIfAborted();
-  try {
-    await promisify(execFile)(
-      "/usr/bin/codesign",
-      [
-        "--verify",
-        "--strict",
-        "-R",
-        process.versions.electron
-          ? pluginNodeRelease.requirement
-          : `=anchor apple generic and identifier "node" and certificate leaf[subject.OU] = "${pluginNodeRelease.team}"`,
-        pluginNode(),
-      ],
-      // Use the same signature deadline on cold qualification and on every
-      // launch. A busy machine can spend several seconds reading signed pages.
-      { env: {}, cwd: "/", signal, timeout: 6000, killSignal: "SIGKILL", maxBuffer: 8192 },
-    );
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof Error && "signal" in error && interrupted(error.signal)) throw Error("interrupted");
-    if (error instanceof Error && "killed" in error && error.killed) throw Error("runner_timeout");
-    throw Error("isolation_unavailable");
-  }
-  signal.throwIfAborted();
-}
+export { pluginNode } from "./plugin-node.ts";
 
 /**
  * Hosts supply runtime files from the installed toolchain. No source paths or
@@ -164,8 +111,4 @@ export function darwinPiReviewProcess({
     cwd: "/",
     env: {},
   };
-}
-
-export function packageMetadata(entry: string) {
-  return join(dirname(dirname(entry)), "package.json");
 }

@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { pluginSourceLimits } from "@ramulus/core";
 import type { PluginBuilder } from "../application/plugins/build.ts";
 import { compilerProgram } from "./compile-worker.ts";
-import { darwinPluginProcess, packageMetadata, verifyLauncher } from "./darwin-sandbox.ts";
+import { independentPluginNode, packageMetadata, verifyLauncher } from "./plugin-node.ts";
+import { scriptProcess } from "./script-launcher.ts";
 import { systemDeclarations } from "./system-declarations.ts";
 
 type Scope = NonNullable<Parameters<PluginBuilder>[2]>;
@@ -55,7 +56,6 @@ export class CompilerPool {
     const typescript = createRequire(import.meta.url).resolve("typescript");
     const args = [
       "--max-old-space-size=384",
-      "--permission",
       `--allow-fs-read=${dirname(typescript)}`,
       "--input-type=commonjs",
       "-e",
@@ -64,21 +64,15 @@ export class CompilerPool {
       String(this.#maxRssMiB),
     ];
     const dir = dirname(typescript);
-    const launch =
-      process.platform === "darwin"
-        ? darwinPluginProcess(args, [
-            typescript,
-            packageMetadata(typescript),
-            ...readdirSync(dir)
-              .filter((name) => /^lib\.[a-z0-9.]+\.d\.ts$/.test(name))
-              .map((name) => join(dir, name)),
-          ])
-        : {
-            executable: process.execPath,
-            args,
-            cwd: dir,
-            env: process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {},
-          };
+    const launch = scriptProcess(args, [
+      typescript,
+      packageMetadata(typescript),
+      ...(process.platform === "darwin"
+        ? readdirSync(dir)
+            .filter((name) => /^lib\.[a-z0-9.]+\.d\.ts$/.test(name))
+            .map((name) => join(dir, name))
+        : []),
+    ]);
     const child = spawn(launch.executable, launch.args, {
       cwd: launch.cwd,
       windowsHide: true,
@@ -135,8 +129,7 @@ export class CompilerPool {
     signal.throwIfAborted();
     const key = JSON.stringify([scope.workspace, scope.owner, scope.draft]);
     // Cold compilers must verify the independent launcher even after a bundle update.
-    if (process.platform === "darwin" && process.versions.electron && !this.#workers.has(key))
-      await verifyLauncher(signal);
+    if (independentPluginNode() && !this.#workers.has(key)) await verifyLauncher(signal);
     if (this.#closed) throw Error("interrupted");
     if (CompilerPool.#active >= 2) throw Error("quota_exceeded");
     if (!this.#workers.has(key) && this.#workers.size >= 2) {

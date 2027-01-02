@@ -91,7 +91,7 @@ it.each(["missing runner", "failed qualification", "missing connector", "ready"]
     const qualify = vi.fn(async () => (condition === "failed qualification" ? undefined : runtime));
     vi.doMock("../plugins/quickjs-runner.ts", () => {
       if (condition === "missing runner") throw Error("private fixture detail");
-      return { qualifyDarwinScriptRuntime: qualify };
+      return { qualifyScriptRuntime: qualify };
     });
     vi.doMock("../plugins/github-drafts.ts", connector);
     vi.doMock("../plugins/magpie-review.ts", () => ({ createMagpieReviews: reviews }));
