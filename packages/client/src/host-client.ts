@@ -2888,7 +2888,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
     // On a constrained link leave one slot for the next user action.
     // Keep the total cap even if background reads never return headers.
     const reserve = mode === "on" || quality?.grade === "poor" || quality?.grade === "degraded";
-    return { normal: reserve ? normal - 1 : normal, interactive: allowControl ? 6 : normal, prefetch: normal - 1 };
+    // Same-origin web also shares the browser connection pool with the
+    // event stream and focus update. Three predictions can block the
+    // selected transcript on HTTP/1.1 even after the SDK admits it.
+    const prefetch = base === "" ? Math.min(2, normal - 1) : normal - 1;
+    return { normal: reserve ? normal - 1 : normal, interactive: allowControl ? 6 : normal, prefetch };
   }
 
   function slotLimit(limits: ReturnType<typeof readLimits>, priority: number, interactive: boolean) {

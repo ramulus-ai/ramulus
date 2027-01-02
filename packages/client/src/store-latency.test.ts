@@ -1975,6 +1975,31 @@ it.each(["agent", "companion", "history"] as const)(
   },
 );
 
+it("leaves browser capacity for a focus update and the selected same-origin conversation", async () => {
+  const release = deferred<void>();
+  const calls: string[] = [];
+  const client = createHostClient({
+    baseUrl: "",
+    fetch: async (url) => {
+      const id = new URL(String(url), "https://host.invalid").pathname.split("/")[3]!;
+      calls.push(id);
+      await release.promise;
+      return Response.json(await paginated(id, {}));
+    },
+  });
+  const controller = new AbortController();
+  const batch = ["one", "two", "three"].map((id) =>
+    client.conversation(id, { prefetch: true, ...(id === "three" ? { signal: controller.signal } : {}) }),
+  );
+  await advance();
+  expect(calls).toEqual(["one", "two"]);
+  client.promoteConversationRead!(controller.signal);
+  await advance();
+  expect(calls).toEqual(["one", "two", "three"]);
+  release.resolve();
+  await Promise.all(batch);
+});
+
 it("joins the in-flight viewport lookup on a tap without blocking on stalled storage", async () => {
   const conversation = vi.fn(paginated);
   const { store, cache } = await start({ conversation });
