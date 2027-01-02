@@ -229,6 +229,60 @@ it.each([true, false])("only continues restricted catalogs on opted-in Nightly (
   }
 });
 
+it("drops shared panels immediately but reloads the Android catalog once after a burst", async () => {
+  vi.useFakeTimers();
+  const { notify, catalog, list, deliver, scope } = pendingCatalog();
+  const remote = vi.spyOn(channel, "remotePluginBuild", "get").mockReturnValue(true);
+  const revoke = (seq: number) =>
+    notify({
+      seq,
+      reset: false,
+      events: [
+        {
+          type: "plugin.access.changed",
+          workspaceId: "w",
+          resourceId: "workspace",
+          revision: 1,
+          seq,
+          status: "revoked",
+        },
+      ],
+    });
+  try {
+    const { result, unmount } = renderHook(() => usePluginList("w"));
+    await act(async () => {});
+    expect(result.current.data?.items).toHaveLength(2);
+    act(() => {
+      result.current.refresh();
+    });
+    list.mockResolvedValue({ ...catalog, seq: 6, items: [] });
+    await act(async () => revoke(2));
+    expect(result.current.data).toBeNull();
+    await act(async () => deliver(catalog));
+    for (const seq of [3, 4, 5, 6]) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60);
+        revoke(seq);
+      });
+      expect(result.current.data).toBeNull();
+      expect(list).toHaveBeenCalledTimes(2);
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(result.current.data?.items).toEqual([]);
+    await act(async () => revoke(7));
+    unmount();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(list).toHaveBeenCalledTimes(3);
+  } finally {
+    remote.mockRestore();
+    scope.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("interrupts a repeated plugin cursor before exposing a partial management list", async () => {
   const { catalog, list, scope } = pendingCatalog();
   list.mockReset().mockResolvedValue({ ...catalog, cursor: "second" });

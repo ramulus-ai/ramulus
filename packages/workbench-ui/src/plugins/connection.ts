@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { isVirtualFileRoot } from "../model/file-reference.ts";
 import { useTabHidden } from "../shell/context.ts";
-import { pluginPreview } from "./channel.ts";
+import { pluginPreview, remotePluginBuild } from "./channel.ts";
 
 export type PluginTarget = {
   id: string;
@@ -257,7 +257,17 @@ export function usePluginProjection<T extends Snapshot>(
               value = action.interim;
               setData({ session: target.session, key, value });
             }
-            if (!value || (inFlight && invalidated)) void read();
+            if (
+              remotePluginBuild &&
+              resource === "list" &&
+              updates.events.some((e) => e.type === "plugin.access.changed")
+            ) {
+              // Revoke above immediately. Wait for a batch of device changes to
+              // settle before starting another catalog request in the WebView.
+              pendingThrough = 0;
+              clearTimeout(retry);
+              retry = setTimeout(() => void read(), 150);
+            } else if (!value || (inFlight && invalidated)) void read();
             else if (action) void read(invalidated ? Infinity : updates.seq);
           });
       } catch (error) {
@@ -296,7 +306,7 @@ export function usePluginProjection<T extends Snapshot>(
       unsubscribe?.();
       clearTimeout(retry);
     };
-  }, [target, load, listen, key]);
+  }, [target, load, listen, key, resource]);
   return {
     data: target && !target.session.aborted && data?.session === target.session && data.key === key ? data.value : null,
     offline: !!interrupted || !target?.online || target.session.aborted,
