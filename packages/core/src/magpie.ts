@@ -57,7 +57,16 @@ export const MagpieObservation = z.object({
   sync: z.object({
     state: z.enum(["off", "configured", "synced", "conflict", "failed", "unknown"]),
     provider: z.enum(["WebDAV", "S3", "GitHub", "Azure Blob", "Google Drive"]).nullable(),
+    automatic: z.boolean().optional(),
   }),
+  // Older Hosts and installations without configured Sync omit these observations.
+  background: z
+    .object({
+      role: z.enum(["app", "tray", "serve", "web", "tui", "unknown"]),
+      login: z.enum(["on", "off", "approval", "unknown"]),
+      service: z.enum(["absent", "enabled", "manual", "stopped", "unsupported", "unknown"]),
+    })
+    .optional(),
   canOpen: z.boolean(),
   canEmbed: z.boolean().optional(),
 });

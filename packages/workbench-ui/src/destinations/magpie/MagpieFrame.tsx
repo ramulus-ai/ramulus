@@ -1,16 +1,17 @@
-import { type HostClient, HostRequestError } from "@ramulus/client";
-import { MagpieWebRequest } from "@ramulus/core";
+import { type HostClient, HostRequestError, type HostSourceSummary } from "@ramulus/client";
+import { type MagpieObservation, MagpieWebRequest } from "@ramulus/core";
 import { type ReactNode, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { type ResolvedTheme, useResolvedTheme } from "../../model/use-resolved-theme.ts";
 import { useShell } from "../../shell/context.ts";
-import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { globalShortcutBindings, isMacPlatform, SHORTCUT_BY_ID, type ShortcutPrefs } from "../../state/shortcuts.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { toggleAppearance } from "../../theme-transition.ts";
 import { useSandboxedFrameSrc } from "../../workbench/rich/use-sandbox-frame.ts";
 import runtime from "./frame-runtime.js?raw";
+import { useMagpieLogin } from "./MagpieBackground.tsx";
+import { bindMagpieSync } from "./MagpieSync.tsx";
 
 type Bridge = NonNullable<HostClient["magpie"]>;
 const policy =
@@ -61,39 +62,21 @@ function frameTheme({ appearance }: ResolvedTheme) {
   };
 }
 
-export function MagpieFrame({ bridge, fallback }: { bridge: Bridge; fallback: ReactNode }) {
-  const api = useShell();
-  const env = useDeviceEnvironment();
-  const hideKeys = env.formFactor === "phone" && env.input.keyboardMode === "virtual";
+interface FrameProps {
+  bridge: Bridge;
+  fallback: ReactNode;
+  scope: string;
+  target: HostSourceSummary | undefined;
+  data: MagpieObservation;
+  refresh: () => Promise<boolean>;
+}
+
+export function MagpieFrame(props: FrameProps) {
   const t = useT();
   const [attempt, setAttempt] = useState(0);
   return (
     <div className="magpie-embed">
-      <div className="magpie-frame-guide">
-        <button
-          type="button"
-          className="btn xs ghost"
-          aria-label={t("set.appearance")}
-          data-tip={t("magpie.appearanceManaged")}
-          onClick={() => api.openSettings("appearance")}
-        >
-          <Icon name="palette" cls="xs" />
-          {t("magpie.followsAppearance")}
-        </button>
-        {!hideKeys && (
-          <button type="button" className="btn xs ghost" onClick={() => api.openSettings("keys", "keys.go-magpie")}>
-            <Icon name="keyboard" cls="xs" />
-            {t("set.keys")}
-          </button>
-        )}
-      </div>
-      <Frame
-        key={attempt}
-        bridge={bridge}
-        fallback={fallback}
-        retry={() => setAttempt(attempt + 1)}
-        title={t("rail.magpie")}
-      />
+      <Frame key={attempt} {...props} retry={() => setAttempt(attempt + 1)} title={t("rail.magpie")} />
     </div>
   );
 }
@@ -101,11 +84,13 @@ export function MagpieFrame({ bridge, fallback }: { bridge: Bridge; fallback: Re
 function Frame({
   bridge,
   fallback,
+  scope,
+  target,
+  data: observation,
+  refresh,
   retry,
   title,
-}: {
-  bridge: Bridge;
-  fallback: ReactNode;
+}: FrameProps & {
   retry: () => void;
   title: string;
 }) {
@@ -113,9 +98,10 @@ function Frame({
   const theme = useResolvedTheme();
   const ref = useRef<HTMLIFrameElement>(null);
   const portRef = useRef<MessagePort | undefined>(undefined);
+  const focusPending = useRef(false);
   const themeRef = useRef(theme);
   const [channel] = useState(() => crypto.getRandomValues(new Uint32Array(4)).join("-"));
-  const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
+  const [phase, setPhase] = useState<"loading" | "error" | { id: string; signal: AbortSignal }>("loading");
   const api = useShell();
   const prefs = useUi((s) => s.prefs.shortcuts);
   const shortcuts = useMemo(() => frameShortcuts(prefs), [prefs]);
@@ -145,6 +131,34 @@ function Frame({
   );
   const { src, srcDoc, pending } = useSandboxedFrameSrc(html);
   const failed = phase === "error";
+  const off = observation.sync.state === "off";
+  const { enableLogin, saved } = useMagpieLogin({
+    data: observation,
+    scope,
+    target,
+    bridge,
+    session: typeof phase === "object" ? phase : null,
+    refresh,
+  });
+  const onReady = useEffectEvent(() => {
+    if (observation.state === "stopped" && observation.background) void refresh();
+  });
+  const bindSync = useEffectEvent(
+    (port: MessagePort, key: string, client: Bridge, setup: boolean, login: typeof enableLogin) =>
+      bindMagpieSync(api, key, target, client, setup, login, (text) => {
+        if (port !== portRef.current) return;
+        // Let Magpie open the editor before focus triggers its background refresh.
+        focusPending.current = !!text;
+        port.postMessage({ openSync: true, setup: text });
+      }),
+  );
+  const markSaved = useEffectEvent(saved);
+  const syncUnavailable = useEffectEvent((reason: unknown) =>
+    api.overlays.toast(t(reason === "draft" ? "magpie.syncDraft" : "magpie.syncUnavailable"), { kind: "err" }),
+  );
+  useLayoutEffect(() => {
+    if (typeof phase === "object" && portRef.current) return bindSync(portRef.current, scope, bridge, off, enableLogin);
+  }, [phase, scope, bridge, off, enableLogin]);
 
   useLayoutEffect(() => {
     if (failed || pending) return;
@@ -171,6 +185,15 @@ function Frame({
       portRef.current = sessionPort;
       sessionPort.onmessage = async ({ data }) => {
         if (signal.aborted || !data) return;
+        if (loaded && data.focusSync && focusPending.current) {
+          focusPending.current = false;
+          if (!api.overlays.hasOverlay()) ref.current?.focus({ preventScroll: true });
+          return;
+        }
+        if (loaded && data.syncUnavailable) {
+          focusPending.current = false;
+          return syncUnavailable(data.syncUnavailable);
+        }
         if (typeof data.shortcut === "string") {
           if (!loaded || document.activeElement !== ref.current) return;
           handleShortcut(data.shortcut);
@@ -178,9 +201,11 @@ function Frame({
         }
         if (data.error && !loaded) return fail();
         if (data.loaded) {
+          if (loaded) return;
           clearTimeout(timeout);
           loaded = true;
-          setPhase("ready");
+          setPhase({ id: sessionId, signal });
+          onReady();
           return;
         }
         if (data.cancel) return requests.get(data.cancel)?.abort();
@@ -192,7 +217,20 @@ function Frame({
         requests.set(id, task);
         try {
           const result = await send(parsed.data, AbortSignal.any([signal, task.signal]));
-          if (!signal.aborted) sessionPort.postMessage({ id, result });
+          if (!signal.aborted) {
+            sessionPort.postMessage({ id, result });
+            if (
+              parsed.data.method === "POST" &&
+              /^api\/davsync\/(save|auto|off|now|undo|dismiss|restore|upload|follow-server)$/.test(parsed.data.path)
+            ) {
+              if (
+                result.status === 200 &&
+                (parsed.data.path === "api/davsync/save" || parsed.data.path === "api/davsync/auto")
+              )
+                markSaved();
+              void refresh();
+            }
+          }
         } catch (error) {
           if (signal.aborted || task.signal.aborted) return;
           if (error instanceof HostRequestError && [401, 403, 409, 410, 502, 503].includes(error.status)) return fail();
@@ -212,11 +250,12 @@ function Frame({
     return () => {
       window.removeEventListener("message", connect);
       clearTimeout(timeout);
+      focusPending.current = false;
       portRef.current = undefined;
       port?.close();
       controller.abort();
     };
-  }, [bridge, channel, failed, pending]);
+  }, [bridge, channel, failed, pending, refresh, api.overlays]);
 
   useLayoutEffect(() => {
     themeRef.current = theme;

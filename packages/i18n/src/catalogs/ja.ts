@@ -769,7 +769,39 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "magpie.openFailed": "起動を確認できませんでした。この Host で Magpie の状態を確認してください。",
   "magpie.recheck": "再確認",
   "magpie.installGuide": "Magpie を入手",
+  "magpie.syncShort": "同期",
   "magpie.sync": "同期とバックアップ",
+  "magpie.setupSync": "同期を設定",
+  "magpie.manageSync": "同期を管理",
+  "magpie.joinSync": "{host} をどのホストと同期しますか？",
+  "magpie.joinHint":
+    "同期済みのホストを選びます。Magpie が暗号化された設定を送ります。同じパスフレーズを入力し、変更をプレビューしてから同期をオンにしてください。",
+  "magpie.manualSync": "手動で設定",
+  "magpie.useSetup": "この設定を使用",
+  "magpie.syncSourceNotReady": "同期元で Magpie を起動し、同期が成功したことを確認してから再試行してください。",
+  "magpie.syncDraft":
+    "編集中の内容はそのままです。同期設定を読み込む前に、Magpie で開いているフォームを閉じてください。",
+  "magpie.syncUnavailable":
+    "設定を開くか読み込むことができません。接続を確認するか、Magpie の「設定 → 同期とバックアップ」で続けてください。",
+  "magpie.connectHint":
+    "接続すると、このデバイスに相手のホストの完全な管理権限が付与されます。同期設定は別途確認します。",
+  "magpie.connectFailed": "接続を確認できません。設定でホストの接続を確認し、もう一度お試しください。",
+  "magpie.loginGuide": "ログイン時に Magpie を起動すると、このページを閉じても同期が続きます。",
+  "magpie.syncManualOnly": "自動同期はオフです。「同期とバックアップ」で間隔を選ぶと再開します。",
+  "magpie.loginEnable": "ログイン時に起動",
+  "magpie.loginNext": "次回のログイン時に起動します。今すぐ同期を続けるには Magpie を開いてください。",
+  "magpie.loginOn": "Magpie はログイン時に起動します。",
+  "magpie.loginApproval":
+    "「システム設定 → 一般 → ログイン項目 → バックグラウンドでの実行を許可」で Magpie を許可してください。",
+  "magpie.loginUnknown": "起動設定を確認できません。Magpie アプリの「ログイン時に起動」を確認してください。",
+  "magpie.serviceGuide":
+    "バックグラウンドサービスを使うには、このページを閉じ、ゲートウェイの停止を待ってホストで実行します。起動方法は 1 つだけ選んでください。",
+  "magpie.serviceOn": "Magpie サービスは実行中で、起動時またはログイン時に自動起動します。",
+  "magpie.serviceStopped": "サービスは停止中です。ゲートウェイのポートが空いたらホストで起動してください。",
+  "magpie.serviceManual": "サービスは実行中ですが自動起動はオフです。ホストで確認してください。",
+  "magpie.serviceCheck": "サービスの自動起動は有効です。ホストでゲートウェイのプロセスを確認してください。",
+  "magpie.syncBackground":
+    "同期設定は保存されています。このページを離れた後も自動同期するには、Magpie アプリまたはサービスを起動したままにしてください。",
   "magpie.syncGuide":
     "設定を同期するには、各コンピューターで Magpie を開き、「設定 → 同期とバックアップ」に進んでください。",
   "magpie.syncStatus.off": "オフ",

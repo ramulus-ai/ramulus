@@ -3,9 +3,37 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MagpieBridgeService, parseMagpieSync } from "./magpie-bridge.ts";
+import { MagpieBridgeService, parseMagpieLogin, parseMagpieService, parseMagpieSync } from "./magpie-bridge.ts";
 
 describe("the single native Sync display", () => {
+  it("distinguishes an explicit manual schedule from an idle gateway", () => {
+    const saved = "S3 sync s3://private\n  ✓ synced today\n";
+    expect(parseMagpieSync(`${saved}  Syncs only when asked: magpie s3 now syncs once`).automatic).toBe(false);
+    expect(
+      parseMagpieSync(`${saved}  No gateway runs here: nothing syncs by itself until one does (the app)`).automatic,
+    ).toBe(true);
+    expect(parseMagpieSync(`${saved}  Syncs by itself every 3 minutes`).automatic).toBe(true);
+    expect(parseMagpieSync(`${saved}  unknown schedule`).automatic).toBeUndefined();
+  });
+
+  it("separates enabled, manual and stopped services and never accepts a gateway alone", () => {
+    expect(
+      parseMagpieService("the magpie service isn't installed · magpie daemon install\n  another magpie answers"),
+    ).toBe("absent");
+    expect(parseMagpieService("● the magpie service is running · pid 27\n  start    at boot or login\nprivate")).toBe(
+      "enabled",
+    );
+    expect(parseMagpieService("● the magpie service is running\n  start    only when started")).toBe("manual");
+    expect(parseMagpieService("○ the magpie service is not running\n  gateway answers")).toBe("stopped");
+    expect(parseMagpieService("● the magpie service is running")).toBe("unknown");
+    expect(parseMagpieLogin("✓ magpie opens at login, in the tray")).toBe("on");
+    expect(parseMagpieLogin("magpie doesn't open at login")).toBe("off");
+    expect(
+      parseMagpieLogin("magpie is set to open at login, but it is switched off in System Settings › General"),
+    ).toBe("approval");
+    expect(parseMagpieLogin("unsupported")).toBe("unknown");
+  });
+
   it.each([
     ["WebDAV sync is off\nmagpie webdav on <address>", "off", null],
     ["S3 sync s3://private\n  not synced yet\n  follow off", "configured", "S3"],
@@ -42,6 +70,7 @@ describe.skipIf(process.platform === "win32")("bounded Magpie processes", () => 
   function fixture(
     status = '{"running":true,"url":"http://127.0.0.1:3425/v1?key=private","file":"private"}',
     health = "exit 0",
+    schedule = "",
   ) {
     dir = mkdtempSync(join(tmpdir(), "ramulus-magpie-"));
     const file = join(dir, "magpie");
@@ -56,7 +85,9 @@ case "$1" in
   --version) echo "magpie 0.1.123" ;;
   status) echo '${status}' ;;
   healthcheck) ${health} ;;
-  webdav) printf 'WebDAV sync https://private\\n  ✓ synced today\\n' ;;
+  webdav) printf 'WebDAV sync https://private\\n  ✓ synced today\\n${schedule}\\n' ;;
+  autostart) echo "magpie doesn't open at login" ;;
+  daemon) printf "● the magpie service is running · pid 12\\n  start    at boot or login\\n  private management link" ;;
   *) exit 2 ;;
 esac
 `,
@@ -78,6 +109,25 @@ esac
       },
     };
   }
+
+  it("only queries startup for known automatic sync and projects no process or service details", async () => {
+    const { options, calls } = fixture(
+      '{"running":true,"role":"web","url":"http://127.0.0.1:3425","pid":789}',
+      undefined,
+      "  Syncs by itself every 3 minutes",
+    );
+    const data = await new MagpieBridgeService(options).status();
+    expect(data.background).toEqual({ role: "web", login: "off", service: "enabled" });
+    expect(JSON.stringify(data)).not.toMatch(/private|pid|789/);
+    expect(readFileSync(calls, "utf8").trim().split("\n").sort()).toEqual([
+      "--version",
+      "autostart",
+      "daemon status",
+      "healthcheck",
+      "status --json",
+      "webdav",
+    ]);
+  });
 
   it("deduplicates simultaneous reads, accepts silent healthcheck success, and redacts every response", async () => {
     const { options, calls } = fixture();

@@ -77,19 +77,47 @@ export function parseMagpieSync(output: string): Sync {
   if (first === "WebDAV sync is off") return { state: "off", provider: null };
   const match = /^(WebDAV|S3|GitHub|Azure Blob|Google Drive) sync\s+\S/.exec(first ?? "");
   if (!match) return unknownSync;
-  const provider = match[1] as Sync["provider"];
   const has = (pattern: RegExp) => lines.some((line) => pattern.test(line.trimStart()));
-  if (has(/^couldn't (?:sync(?: [^:]+)?|share usage):/)) return { state: "failed", provider };
+  const mode = has(/^Syncs only when asked: magpie /)
+    ? { automatic: false }
+    : has(/^(?:Syncs by itself every |No gateway runs here: nothing syncs by itself until one does )/)
+      ? { automatic: true }
+      : {};
+  const details = { provider: match[1] as Sync["provider"], ...mode };
+  if (has(/^couldn't (?:sync(?: [^:]+)?|share usage):/)) return { state: "failed", ...details };
   if (
     has(
       /^(?:Replaced here by newer ones from another computer|Replaced on the server by this computer's newer ones|This computer follows the server, so what was changed here is replaced by the server's):/,
     )
   ) {
-    return { state: "conflict", provider };
+    return { state: "conflict", ...details };
   }
-  if (has(/^✓ synced\s/)) return { state: "synced", provider };
-  if (has(/^not synced yet\s*$/)) return { state: "configured", provider };
+  if (has(/^✓ synced\s/)) return { state: "synced", ...details };
+  if (has(/^not synced yet\s*$/)) return { state: "configured", ...details };
   return unknownSync;
+}
+
+type Background = NonNullable<MagpieObservation["background"]>;
+
+// Native status can include a management URL, file paths and arbitrary diagnostic
+// text. Project only documented states. Never forward stdout, stderr or exceptions.
+export function parseMagpieService(output: string): Background["service"] {
+  const lines = stripVTControlCharacters(output).trim().split(/\r?\n/);
+  const first = lines[0] ?? "";
+  if (first === "the magpie service isn't installed · magpie daemon install") return "absent";
+  if (/^○ the magpie service is not running(?: · pid \d+)?$/.test(first)) return "stopped";
+  if (!/^● the magpie service is running(?: · pid \d+)?$/.test(first)) return "unknown";
+  if (lines.some((line) => /^\s*start\s+at boot or login$/.test(line))) return "enabled";
+  if (lines.some((line) => /^\s*start\s+only when started$/.test(line))) return "manual";
+  return "unknown";
+}
+
+export function parseMagpieLogin(output: string): Background["login"] {
+  const line = stripVTControlCharacters(output).trim();
+  if (line === "magpie doesn't open at login") return "off";
+  if (line === "✓ magpie opens at login, in the tray") return "on";
+  if (line.startsWith("magpie is set to open at login, but it is switched off in System Settings")) return "approval";
+  return "unknown";
 }
 
 export class MagpieBridgeService {
@@ -166,8 +194,21 @@ export class MagpieBridgeService {
           : "unreachable";
       }
     };
-    const [state, observation] = await Promise.all([health(), sync]);
-    return { ...base, state, endpoint, sync: observation };
+    const background = async (): Promise<Background | undefined> => {
+      const { automatic } = await sync;
+      if (automatic !== true) return;
+      const [login, service] = await Promise.all([
+        query("autostart").then(parseMagpieLogin, () => "unknown" as const),
+        process.platform === "darwin" || process.platform === "linux"
+          ? query("daemon", "status").then(parseMagpieService, () => "unknown" as const)
+          : ("unsupported" as const),
+      ]);
+      const role =
+        status.running && ["app", "tray", "web", "serve", "tui"].includes(status.role) ? status.role : "unknown";
+      return { role, login, service };
+    };
+    const [state, observation, startup] = await Promise.all([health(), sync, background()]);
+    return { ...base, state, endpoint, sync: observation, ...(startup && { background: startup }) };
   }
 
   async handoff({ surface }: MagpieHandoffRequest): Promise<MagpieHandoffResult> {
