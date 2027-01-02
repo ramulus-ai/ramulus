@@ -137,9 +137,10 @@ node scripts/release-policy.mjs plan --channel nightly --manifest manifest.json 
 3. 在 GitHub 页面点击 **Publish release**：
    - GitHub 自动将其锁定为**不可变 Release**并创建正式 `vX.Y.Z` 标签。
    - [Post-Release Distribution](../../../.github/workflows/post-release.yml) 自动在 `release` 环境下检出不可变标签 `refs/tags/vX.Y.Z` 并运行：
-     1. 校验不可变 Release 与 `ramulus-ai-<ver>.tgz` 的 SHA-256，从不可变标签直接打包 4 个纯 JS 开发者 SDK，并通过 OIDC 批量发布全部 5 个公开 npm 包（`npm publish --provenance --tag latest|beta`，已发版本幂等跳过）。
-     2. 跨标签串行分发。读取 Cloudflare KV 中的当前索引，只合并本次发布的通道。拒绝旧标签覆盖新标签，保留较新的组件和另一通道。Worker 从 `channels.json` 派生公开清单。各项 KV 写入和缓存传播需要时间。
-     3. 并行核验 5 个 npm 包的版本、dist-tag 和来源证明，以及已配置的更新通道和下载链接。摘要分别列出两项结果，任一失败都会使分发任务失败。未配置 Cloudflare 时，摘要会标明跳过通道检查。
+     1. 在发布 npm 包或同步 Cloudflare 前，校验线上策略签名并确认剩余有效期超过 48 小时。公开草稿前可运行 `node scripts/release-policy.mjs preflight` 提前检查。策略已过期时，需先审核并发布更高修订号的策略，再重试分发。
+     2. 校验不可变 Release 与 `ramulus-ai-<ver>.tgz` 的 SHA-256，从不可变标签直接打包 4 个纯 JS 开发者 SDK，并通过 OIDC 批量发布全部 5 个公开 npm 包（`npm publish --provenance --tag latest|beta`，已发版本幂等跳过）。
+     3. 跨标签串行分发。读取 Cloudflare KV 中的当前索引，只合并本次发布的通道。拒绝旧标签覆盖新标签，保留较新的组件和另一通道。Worker 从 `channels.json` 派生公开清单。各项 KV 写入和缓存传播需要时间。
+     4. 并行核验 5 个 npm 包的版本、dist-tag 和来源证明，以及已配置的更新通道和下载链接。摘要分别列出两项结果，任一失败都会使分发任务失败。未配置 Cloudflare 时，摘要会标明跳过通道检查。
 
 ## Cloudflare 分发（`releases.ramulus.dev`）与官网（`ramulus.dev`）
 

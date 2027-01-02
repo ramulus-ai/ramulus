@@ -10,7 +10,13 @@ import {
   releaseSettings,
   verifyReleasePolicy,
 } from "../packages/core/src/release-policy.ts";
-import { confirmPublication, inspectRenewal, publishPolicy, signPolicy } from "./release-policy.mjs";
+import {
+  checkDistributionPolicy,
+  confirmPublication,
+  inspectRenewal,
+  publishPolicy,
+  signPolicy,
+} from "./release-policy.mjs";
 
 const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const key = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
@@ -110,6 +116,29 @@ const authorization = { accountId: "test", namespaceId: "test", token: "test", p
 const publicUrl = "https://releases.ramulus.dev/policy-v1.json";
 const kvUrl = "https://api.cloudflare.com/client/v4/accounts/test/storage/kv/namespaces/test/values/policy-v1.json";
 const hour = 3600_000;
+
+test("distribution requires a signed public policy with more than 48 hours left", async (t) => {
+  const issuedAt = Date.parse("2027-01-02T00:00:00.000Z");
+  let now = issuedAt;
+  t.mock.method(Date, "now", () => now);
+  const signed = await signPolicy({ ...input, ttlHours: 168 }, keys.privateKey, key);
+  const expiresAt = issuedAt + 168 * hour;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, publicUrl);
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.method ?? "GET", "GET");
+    return Response.json(signed);
+  });
+  await assert.rejects(checkDistributionPolicy(), /signature/);
+  now = issuedAt - 1;
+  await assert.rejects(checkDistributionPolicy(key), /Stale/);
+  now = expiresAt - 48 * hour - 1;
+  assert.deepEqual(await checkDistributionPolicy(key), { revision: input.revision, expiresAt });
+  now++;
+  await assert.rejects(checkDistributionPolicy(key), /expires within 48 hours/);
+  now = expiresAt;
+  await assert.rejects(checkDistributionPolicy(key), /expired/);
+});
 
 test("renewal uses the live revision and preserves the reviewed TTL, rules, stops and rollout order", async (t) => {
   let now = Date.now();

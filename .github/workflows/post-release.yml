@@ -21,7 +21,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  policy:
+    name: Check signed policy before distribution
+    if: github.repository == 'ramulus-ai/ramulus'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --filter @ramulus/core --frozen-lockfile --ignore-scripts
+      - run: node scripts/release-policy.mjs preflight
+
   distribute:
+    needs: policy
     name: Publish npm (OIDC), sync Cloudflare channels.json, and verify
     if: github.repository == 'ramulus-ai/ramulus'
     environment: release

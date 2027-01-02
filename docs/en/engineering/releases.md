@@ -137,9 +137,10 @@ The planner reads the repo policy each time. Apply one proposal before preparing
 3. Click **Publish release** on GitHub.
    - GitHub seals the release as **immutable** and creates the official `vX.Y.Z` tag.
    - [Post-Release Distribution](../../../.github/workflows/post-release.yml) runs automatically under the `release` environment (checking out the exact immutable tag `refs/tags/vX.Y.Z`):
-     1. Verifies the immutable release and `ramulus-ai-<ver>.tgz` SHA-256, packs the 4 pure-JS developer SDKs directly from the immutable tag, and publishes all 5 public npm packages via OIDC (`npm publish --provenance --tag latest|beta`, idempotently skipping any already-published version).
-     2. Serializes distribution across tags, reads the current Cloudflare KV index and merges only the published channel. An older tag cannot replace a newer one. The merge preserves newer components and the other channel. The Worker derives public feeds from `channels.json`. Separate KV writes and cache propagation can take time.
-     3. Checks the five npm versions, dist-tags and provenance in parallel with the configured channel and download probes. Both results appear in the summary. Either failure fails distribution. When Cloudflare is unconfigured, the summary marks that check as skipped.
+     1. Checks the public policy signature and requires more than 48 hours of validity before publishing to npm or syncing Cloudflare. Run `node scripts/release-policy.mjs preflight` before publishing the Draft to catch problems early. If the policy has expired, publish a reviewed higher revision before retrying distribution.
+     2. Verifies the immutable release and `ramulus-ai-<ver>.tgz` SHA-256, packs the 4 pure-JS developer SDKs directly from the immutable tag, and publishes all 5 public npm packages via OIDC (`npm publish --provenance --tag latest|beta`, idempotently skipping any already-published version).
+     3. Serializes distribution across tags, reads the current Cloudflare KV index and merges only the published channel. An older tag cannot replace a newer one. The merge preserves newer components and the other channel. The Worker derives public feeds from `channels.json`. Separate KV writes and cache propagation can take time.
+     4. Checks the five npm versions, dist-tags and provenance in parallel with the configured channel and download probes. Both results appear in the summary. Either failure fails distribution. When Cloudflare is unconfigured, the summary marks that check as skipped.
 
 ## Cloudflare distribution (`releases.ramulus.dev`) and website (`ramulus.dev`)
 
