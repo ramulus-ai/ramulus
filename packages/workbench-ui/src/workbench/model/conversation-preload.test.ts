@@ -43,7 +43,15 @@ it.each([true, false])("keeps scrolling local and warms only settled, visible ro
       constructor(callback: IntersectionObserverCallback) {
         enter = () =>
           callback(
-            rows.map((target) => ({ target, isIntersecting: true }) as IntersectionObserverEntry),
+            rows.map((target) => ({
+              target,
+              isIntersecting: true,
+              intersectionRatio: 1,
+              rootBounds: root.getBoundingClientRect(),
+              boundingClientRect: target.getBoundingClientRect(),
+              intersectionRect: target.getBoundingClientRect(),
+              time: performance.now(),
+            })),
             this as unknown as IntersectionObserver,
           );
       }
