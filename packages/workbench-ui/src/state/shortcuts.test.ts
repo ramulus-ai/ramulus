@@ -16,6 +16,7 @@ import {
   findChordOwners,
   findShortcutConflicts,
   formatChordText,
+  globalShortcutBindings,
   isShortcutCleared,
   isShortcutModified,
   isTabSwitchShortcut,
@@ -37,6 +38,20 @@ import {
 } from "./shortcuts.ts";
 
 describe("shortcuts model", () => {
+  it("assigns Magpie the next desktop destination chord and a browser-safe preset chord", () => {
+    expect(defaultChords("go-magpie", true)).toEqual(["⌘8"]);
+    expect(defaultChords("go-magpie", false)).toEqual(["⌘8"]);
+    expect(applyShortcutPreset(defaultShortcutPrefs(), "web-safe").bindings["go-magpie"]).toEqual(["⌥⌘8"]);
+
+    expect(
+      resolveShortcutEvent(
+        { key: "8", code: "Digit8", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+        null,
+        true,
+      ),
+    ).toBe("go-magpie");
+  });
+
   it("normalizes chords into canonical modifier order and tokenizes them cleanly", () => {
     expect(normalizeChord("⌘⇧t")).toBe("⇧⌘T");
     expect(normalizeChord("⌘⌥⌃⇧k")).toBe("⌃⌥⇧⌘K");
@@ -266,6 +281,35 @@ describe("shortcuts model", () => {
     expect(resolveShortcutEvent(archive, custom, true)).toBe("next-attention");
     expect(resolveShortcutEvent({ ...archive, key: "}", code: "BracketRight" }, custom, true)).toBe("quick-open");
     expect(resolveShortcutEvent({ ...mods, key: "a", code: "KeyA" }, null, true)).toBeNull();
+  });
+
+  it("upgrades Web-Safe without taking over custom or cleared bindings", () => {
+    const { bindings } = applyShortcutPreset(defaultShortcutPrefs(), "web-safe");
+    delete bindings["go-magpie"];
+    expect(detectShortcutPreset(sanitizeShortcutPrefs({ bindings }))).toBe("web-safe");
+    for (const keys of [[], ["⇧⌘M"]]) {
+      expect(sanitizeShortcutPrefs({ bindings: { ...bindings, "go-magpie": keys } }).bindings["go-magpie"]).toEqual(
+        keys,
+      );
+    }
+    const occupied = sanitizeShortcutPrefs({ bindings: { ...bindings, "go-plugins": ["⌥⌘8"] } });
+    expect(primaryChord("go-magpie", occupied)).toBeUndefined();
+    expect(globalShortcutBindings(occupied, true).get("⌥⌘8")).toBe("go-plugins");
+    expect(globalShortcutBindings(occupied, false).get("⌃⌥8")).toBe("go-plugins");
+    const custom = setShortcutChords(defaultShortcutPrefs(), "go-plugins", ["⌘8"]);
+    expect(globalShortcutBindings(custom, true).get("⌘8")).toBe("go-plugins");
+    expect(globalShortcutBindings(custom, false).get("⌃8")).toBe("go-plugins");
+  });
+
+  it("keeps a single Magpie reset or explicit default across Web-Safe reloads", () => {
+    const web = applyShortcutPreset(defaultShortcutPrefs(), "web-safe");
+    for (const changed of [resetShortcut(web, "go-magpie"), setShortcutChords(web, "go-magpie", ["⌘8"])]) {
+      const restored = sanitizeShortcutPrefs(sanitizeShortcutPrefs(changed));
+      expect(primaryChord("go-magpie", restored)).toBe("⌘8");
+      expect(isShortcutModified("go-magpie", restored)).toBe(false);
+      expect(primaryChord("go-library", restored)).toBe("⌥⌘6");
+      expect(detectShortcutPreset(restored)).toBe("custom");
+    }
   });
 
   it("leaves Plugins unbound and resolves an assigned shortcut to its own destination", () => {

@@ -716,3 +716,13 @@ export function transitionThemePrefs(
 
   runRadialTransition(ui, patch, point, vw, vh);
 }
+
+/** Match the visible theme even when the saved preference follows the system. */
+export function toggleAppearance(ui: UiStore, setWindowAppearance: ThemeTransitionOptions["setWindowAppearance"]) {
+  transitionThemePrefs(
+    ui,
+    { appearance: document.documentElement.dataset.appearance === "dark" ? "light" : "dark" },
+    undefined,
+    { setWindowAppearance },
+  );
+}

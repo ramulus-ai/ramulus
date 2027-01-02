@@ -743,6 +743,9 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "magpie.connections": "연결",
   "magpie.startWeb": "여기서 시작",
   "magpie.webHint": "이 호스트에서 Magpie를 열면 자동으로 연결됩니다.",
+  "magpie.followsAppearance": "Ramulus 외관 설정 사용",
+  "magpie.appearanceManaged":
+    "이 내장 페이지는 Ramulus 외관 설정을 따릅니다. Magpie 자체 외관 선택은 네이티브 앱에 유지됩니다.",
   "magpie.loading": "Magpie 확인 중…",
   "magpie.admin": "Magpie를 보려면 Host 관리자 권한이 필요합니다.",
   "magpie.error": "Magpie 상태를 확인할 수 없습니다. 이 Host에 다시 연결한 후 다시 시도하세요.",

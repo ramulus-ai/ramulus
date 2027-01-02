@@ -1,15 +1,37 @@
 import { type HostClient, HostRequestError } from "@ramulus/client";
 import { MagpieWebRequest } from "@ramulus/core";
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { type ResolvedTheme, useResolvedTheme } from "../../model/use-resolved-theme.ts";
+import { useShell } from "../../shell/context.ts";
+import { useDeviceEnvironment } from "../../shell/environment.ts";
+import { globalShortcutBindings, isMacPlatform, SHORTCUT_BY_ID, type ShortcutPrefs } from "../../state/shortcuts.ts";
+import { useUi } from "../../state/ui-store.ts";
+import { toggleAppearance } from "../../theme-transition.ts";
 import { useSandboxedFrameSrc } from "../../workbench/rich/use-sandbox-frame.ts";
 import runtime from "./frame-runtime.js?raw";
 
 type Bridge = NonNullable<HostClient["magpie"]>;
 const policy =
   "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data: blob:; base-uri 'none'; form-action 'none'";
+
+// Resolve conflicts before filtering. Magpie keeps its own search and all other input.
+function frameShortcuts(prefs: ShortcutPrefs) {
+  const mac = isMacPlatform();
+  const actions = globalShortcutBindings(prefs, mac);
+  for (const [key, action] of actions) {
+    if (
+      !SHORTCUT_BY_ID[action].dest &&
+      action !== "open-settings" &&
+      action !== "shortcuts-cheatsheet" &&
+      action !== "toggle-appearance"
+    ) {
+      actions.delete(key);
+    }
+  }
+  return { actions, config: { mac, chords: [...actions.keys()] } };
+}
 
 // Only send resolved colors. The opaque document cannot inherit the Workbench
 // cascade, and Magpie owns its status, chart and accessibility colors.
@@ -40,10 +62,31 @@ function frameTheme({ appearance }: ResolvedTheme) {
 }
 
 export function MagpieFrame({ bridge, fallback }: { bridge: Bridge; fallback: ReactNode }) {
+  const api = useShell();
+  const env = useDeviceEnvironment();
+  const hideKeys = env.formFactor === "phone" && env.input.keyboardMode === "virtual";
   const t = useT();
   const [attempt, setAttempt] = useState(0);
   return (
     <div className="magpie-embed">
+      <div className="magpie-frame-guide">
+        <button
+          type="button"
+          className="btn xs ghost"
+          aria-label={t("set.appearance")}
+          data-tip={t("magpie.appearanceManaged")}
+          onClick={() => api.openSettings("appearance")}
+        >
+          <Icon name="palette" cls="xs" />
+          {t("magpie.followsAppearance")}
+        </button>
+        {!hideKeys && (
+          <button type="button" className="btn xs ghost" onClick={() => api.openSettings("keys", "keys.go-magpie")}>
+            <Icon name="keyboard" cls="xs" />
+            {t("set.keys")}
+          </button>
+        )}
+      </div>
       <Frame
         key={attempt}
         bridge={bridge}
@@ -73,6 +116,29 @@ function Frame({
   const themeRef = useRef(theme);
   const [channel] = useState(() => crypto.getRandomValues(new Uint32Array(4)).join("-"));
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
+  const api = useShell();
+  const prefs = useUi((s) => s.prefs.shortcuts);
+  const shortcuts = useMemo(() => frameShortcuts(prefs), [prefs]);
+  const currentShortcuts = useEffectEvent(() => shortcuts.config);
+  const handleShortcut = useEffectEvent((chord: string) => {
+    const state = api.ui.getState();
+    if (
+      state.dest !== "magpie" ||
+      state.settings !== null ||
+      state.palette ||
+      state.cheatsheet ||
+      state.onboarding ||
+      api.overlays.hasOverlay()
+    )
+      return;
+    const action = shortcuts.actions.get(chord);
+    if (!action) return;
+    const dest = SHORTCUT_BY_ID[action].dest;
+    if (dest) api.go(dest);
+    else if (action === "open-settings") api.openSettings("general");
+    else if (action === "shortcuts-cheatsheet") api.openCheatsheet();
+    else if (action === "toggle-appearance") toggleAppearance(api.ui, api.platform.window?.setAppearance);
+  });
   const [html] = useState(
     () =>
       `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><script data-channel="${channel}">${runtime.replaceAll("</script>", "<\\/script>")}</script>`,
@@ -105,6 +171,11 @@ function Frame({
       portRef.current = sessionPort;
       sessionPort.onmessage = async ({ data }) => {
         if (signal.aborted || !data) return;
+        if (typeof data.shortcut === "string") {
+          if (!loaded || document.activeElement !== ref.current) return;
+          handleShortcut(data.shortcut);
+          return;
+        }
         if (data.error && !loaded) return fail();
         if (data.loaded) {
           clearTimeout(timeout);
@@ -130,7 +201,12 @@ function Frame({
           requests.delete(id);
         }
       };
-      sessionPort.postMessage({ bundle, boot, theme: frameTheme(themeRef.current) });
+      sessionPort.postMessage({
+        bundle,
+        boot,
+        theme: frameTheme(themeRef.current),
+        shortcuts: currentShortcuts(),
+      });
     };
     window.addEventListener("message", connect);
     return () => {
@@ -146,6 +222,10 @@ function Frame({
     themeRef.current = theme;
     portRef.current?.postMessage({ theme: frameTheme(theme) });
   }, [theme]);
+
+  useLayoutEffect(() => {
+    portRef.current?.postMessage({ shortcuts: shortcuts.config });
+  }, [shortcuts]);
 
   return (
     <>
