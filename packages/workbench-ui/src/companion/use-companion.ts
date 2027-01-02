@@ -2521,7 +2521,11 @@ export function useCompanionArtifactUrl(
 }
 
 /** Voice STT/TTS helpers honoring `HostCompanionDefaults.voice`, `CompanionInstanceConfig.voiceOverride`, and quiet hours. */
-export function useCompanionVoice(config?: CompanionInstanceConfig | null, defaults?: HostCompanionDefaults | null) {
+export function useCompanionVoice(
+  config?: CompanionInstanceConfig | null,
+  defaults?: HostCompanionDefaults | null,
+  prewarm = true,
+) {
   const hostStore = useHostStore();
   const api = useShell();
   const t = useT();
@@ -2536,9 +2540,9 @@ export function useCompanionVoice(config?: CompanionInstanceConfig | null, defau
     if (entry.current) stopSpeechIfActive(entry.current);
   }, []);
   useEffect(() => {
-    void primeVoiceConfig(hostStore.client);
-    return stopSpeaking;
-  }, [hostStore, stopSpeaking]);
+    if (prewarm) void primeVoiceConfig(hostStore.client);
+  }, [hostStore, prewarm]);
+  useEffect(() => stopSpeaking, [stopSpeaking]);
 
   const inQuietHours = useMemo(() => {
     if (config?.quietHoursOverride === "off") return false;
@@ -2592,6 +2596,7 @@ export function useCompanionVoice(config?: CompanionInstanceConfig | null, defau
 
   return useMemo(
     () => ({
+      prewarm,
       sttEnabled,
       ttsEnabled,
       autoReadReplies,
@@ -2604,6 +2609,7 @@ export function useCompanionVoice(config?: CompanionInstanceConfig | null, defau
       stopSpeaking,
     }),
     [
+      prewarm,
       sttEnabled,
       ttsEnabled,
       autoReadReplies,

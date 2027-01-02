@@ -3055,6 +3055,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     store.start();
     await waitFor(() => expect(store.getState().connection).toBe("live"));
     const read = vi.spyOn(customClient, "conversation");
+    const voice = vi.spyOn(customClient, "getVoiceStatus");
     void store.loadConversation("a-load", { silent: true, prefetch: true, intent: "hover" });
     expect(store.getState().conversations["a-load"]?.status).toBe("loading");
     const promote = vi.spyOn(store, "loadConversation");
@@ -3099,6 +3100,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     await waitFor(() => expect(container.querySelector(".thread-loading .thread-skel")).toBeTruthy());
     expect(promote).toHaveBeenCalledWith("a-load", { silent: true, reuseCurrent: true });
     await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    expect(voice).not.toHaveBeenCalled();
 
     await act(async () => store.stop());
     expect(container.querySelector(".notice.err")).toBeNull();
@@ -3110,6 +3112,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     fireEvent.click(retry);
     await waitFor(() => expect(store.getState().connection).toBe("live"));
     const col = await revealLoadedThread(container, resolveConv);
+    await waitFor(() => expect(voice).toHaveBeenCalledOnce());
     expect(container.querySelector(".conv-swr-bar, .thread-loading")).toBeNull();
     expect(col.dataset.ready).toBe("true");
 

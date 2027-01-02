@@ -5034,6 +5034,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           </section>
         ) : (
           <Composer
+            deferVoiceWarmup={!convReady && conv?.status !== "error"}
             onFind={openFind}
             target={target}
             paneId={paneId}

@@ -192,6 +192,8 @@ export interface ComposerProps {
   paneId?: string;
   /** Optional Agent ID when editing an existing conversation (enables live-reactive ContextRing popover). */
   agentId?: string;
+  /** Leave transport capacity for a cold transcript. The mic stays interactive. */
+  deferVoiceWarmup?: boolean;
   workspaceId: string;
   /** Surface context for permission defaults & memory (`workbench` by default; `companion` stays Host-owned). */
   permissionSurface?: PermissionSurface;
@@ -1049,7 +1051,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     targetKey: p.target,
     workspaceId: p.workspaceId,
     disabled: hardBlocked || hidden,
-    prewarm: !hidden,
+    prewarm: !hidden && !p.deferVoiceWarmup,
   });
 
   const [launchingLive, setLaunchingLive] = useState(false);

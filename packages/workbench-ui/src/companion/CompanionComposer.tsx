@@ -863,7 +863,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     targetKey: companion.companionId,
     hostId: companion.hostId,
     disabled: disabled || hidden || !hostOnline || !voice.sttEnabled,
-    prewarm: voice.sttEnabled && hostOnline,
+    prewarm: voice.prewarm && voice.sttEnabled && hostOnline,
   });
 
   const hasExplicitMaterials = Boolean(

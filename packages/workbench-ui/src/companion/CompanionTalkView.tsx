@@ -190,7 +190,11 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   }, [legacyText, localText, companionId, saveText, api.ui, hostStore]);
   const { turns } = useCompanionTurns(companionId, 40);
   const { permissions, answerPermission } = useCompanionPermissions(companionId);
-  const voice = useCompanionVoice(selectedConfig.config, selectedConfig.hostDefaults);
+  const voice = useCompanionVoice(
+    selectedConfig.config,
+    selectedConfig.hostDefaults,
+    !hidden && stream.status !== "loading",
+  );
   const backdrop = companion?.appearance.backdropPreset ?? "none";
   const companionPalette = useMemo(
     () => (companion ? resolveCompanionPalette(companion.appearance) : null),
