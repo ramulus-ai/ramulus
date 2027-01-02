@@ -19,7 +19,10 @@ it.each(["bundled", "patch", "preview", "external Node", "preflight"] as const)(
   "keeps Desktop plugin discovery lazy and bound to its launch mode (%s)",
   async (mode) => {
     const prepare = vi.fn().mockResolvedValue({ report: { connectors: {} }, adapters: {} });
-    vi.doMock("../plugins/source-runtime.ts", () => ({ prepareSourcePlugins: prepare }));
+    vi.doMock(import("../plugins/source-runtime.ts"), async (original) => ({
+      ...(await original()),
+      prepareSourcePlugins: prepare,
+    }));
     vi.doMock("@ramulus/host-service/paths", () => ({ resolveRamulusPaths: () => ({ home: "/missing-fixture" }) }));
     vi.doMock("@ramulus/host-service/runtime", () => ({ managedInstanceId: () => "instance" }));
     vi.doMock("../main.ts", () => ({}));
@@ -52,6 +55,34 @@ it.each(["bundled", "patch", "preview", "external Node", "preflight"] as const)(
       undefined,
       signal,
     );
+  },
+);
+
+it.each([
+  { bundled: true, flags: [], expected: ["bun", "github", "providers"] },
+  { bundled: true, flags: ["--plugin-connectors=github"], expected: ["github"] },
+  { bundled: false, flags: [], expected: [] },
+])(
+  "respects the standalone connector selection for bundled=$bundled flags=$flags",
+  async ({ bundled, flags, expected }) => {
+    const prepare = vi.fn().mockResolvedValue({ report: { scripts: "ready", connectors: {} }, adapters: {} });
+    vi.doMock(import("../plugins/source-runtime.ts"), async (original) => ({
+      ...(await original()),
+      prepareSourcePlugins: prepare,
+    }));
+    vi.doMock("../main.ts", () => ({}));
+    vi.stubGlobal("__RAMULUS_BUNDLED_PLUGIN_RUNTIME__", bundled);
+    const argv = process.argv;
+    try {
+      process.argv = [...argv.slice(0, 2), "start", ...flags];
+      const { takePluginOptions } = await import("../plugins/launch.ts");
+      await import("../standalone-plugins.ts");
+      const signal = new AbortController().signal;
+      await takePluginOptions().loadPrivatePlugins!(signal);
+      expect(prepare).toHaveBeenCalledExactlyOnceWith("start", new Set(expected), undefined, undefined, signal);
+    } finally {
+      process.argv = argv;
+    }
   },
 );
 

@@ -13222,7 +13222,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "互動檢視暫時無法使用，已在下方展開區段。",
   "plugins.bunMissing": "Bun 無法使用，系統動作已暫停。",
   "plugins.bunRepair": "查看修復步驟",
-  "plugins.bunRepairDesktop": "請重新安裝含 Bun 的已簽署桌面應用程式，再重新啟動 Ramulus。",
+  "plugins.bunRepairDesktop": "請重新安裝隨附 Bun 的 Ramulus 應用程式或獨立 Host 套件，然後重新啟動 Host。",
   "plugins.bunRepairSelf":
     "在原始碼或獨立 Host 目錄執行對應的指令檢查 Bun。若要修復，請在指令後加上 --download 或 --import=/絕對路徑，再重新啟動 Host。",
   "plugins.showTable": "顯示表格",

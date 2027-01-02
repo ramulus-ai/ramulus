@@ -77,8 +77,8 @@ export async function prepareDesktopBundle(options: PrepareBundleOptions = {}): 
     },
   });
   if (experimentalPlugins) {
-    const { stageNightlyDesktopPluginFiles } = await import("../../../scripts/npm/host/plugin-files.mjs");
-    await stageNightlyDesktopPluginFiles(repoRoot, resourcesDir, (options.env ?? process.env).RAMULUS_STAGE_PLUGIN_BUN);
+    const { stageNightlyPluginFiles } = await import("../../../scripts/npm/host/plugin-files.mjs");
+    await stageNightlyPluginFiles(repoRoot, resourcesDir, (options.env ?? process.env).RAMULUS_STAGE_PLUGIN_BUN);
   }
   const brandIcons = stageBrandIcons(resourcesDir);
   if (platform === "darwin") {

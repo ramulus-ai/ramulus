@@ -4,6 +4,7 @@ import { bundledPluginRuntime } from "./plugin-node.ts";
 import type { PluginProbe } from "./quickjs-runner.ts";
 
 export type PluginConnector = "github" | "magpie" | "providers" | "pi" | "bun";
+export const nightlyConnectors: ReadonlySet<PluginConnector> = new Set(["bun", "providers", "github"]);
 export type SourcePluginOptions = {
   command: "doctor" | "start";
   connectors: ReadonlySet<PluginConnector>;

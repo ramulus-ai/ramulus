@@ -35,7 +35,7 @@ export async function stageDesktopPluginFiles(root, resources) {
 
 // Both Desktop and standalone Nightly use the native runner's verified Node
 // distribution and the same pinned Bun. The Host qualifies isolation at use.
-export async function stageNightlyDesktopPluginFiles(root, resources, bunSource = "download") {
+export async function stageNightlyPluginFiles(root, resources, bunSource = "download") {
   const { pluginNodeRelease } = await import("../../../apps/host/src/plugins/node-release.ts");
   const { installBun, release } = await import("../../../apps/host/src/plugins/bun-install.ts");
   if (!pluginNodeRelease.digest || process.versions.node !== pluginNodeRelease.version)

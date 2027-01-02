@@ -74,10 +74,13 @@ export function standaloneIdentity(version = "") {
     : { bin: "ramulus-host", profile: ".ramulus-host-preview", port: "14317" };
 }
 
-/** Both packaging and the standalone launcher enforce this narrow target.
+/** Both packaging and the standalone launcher enforce the release matrix.
  * The version alone never grants scripts. A different entry is compiled into ordinary builds. */
 export function nightlyPluginTarget(version, name) {
-  return name === "@ramulus-ai/host-darwin-arm64" && /^\d+\.\d+\.\d+-nightly\.\d+$/.test(version);
+  return (
+    /^@ramulus-ai\/host-(?:darwin-(?:arm64|x64)|linux-(?:arm64|x64)-gnu|win32-x64)$/.test(name) &&
+    /^\d+\.\d+\.\d+-nightly\.\d+$/.test(version)
+  );
 }
 
 export function parseCommand(argv, env, version, scriptBuild = false) {
@@ -97,7 +100,12 @@ export function parseCommand(argv, env, version, scriptBuild = false) {
     return { mode, port, rest };
   }
   if (scriptBuild && mode === "serve") {
-    // Use the same lazy, connector-free loader as an explicit script launch.
+    // Keep the display choice independent from the script runtime.
+    if (rest[0] === "--virtual-desktop") {
+      if (rest.length === 1) return { mode, port, rest: ["--virtual-desktop", "--plugin-scripts"] };
+      if (rest.length === 2 && rest[1] === "--no-plugin-scripts") return { mode, port, rest: ["--virtual-desktop"] };
+      return null;
+    }
     if (!rest.length) return { mode, port, rest: ["--plugin-scripts"] };
     if (rest.length === 1 && rest[0] === "--no-plugin-scripts") return { mode, port, rest: [] };
   }
@@ -362,9 +370,8 @@ async function main() {
   const root = import.meta.dirname;
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const identity = standaloneIdentity(manifest.version);
-  const scriptBuild =
-    manifest.privatePlugins === true ||
-    (manifest.experimentalPlugins === true && nightlyPluginTarget(manifest.version, manifest.name));
+  const bundledPlugins = manifest.experimentalPlugins === true && nightlyPluginTarget(manifest.version, manifest.name);
+  const scriptBuild = manifest.privatePlugins === true || bundledPlugins;
   const usage = `${identity.bin} [--port ${identity.port}] [onboard | connect | serve [--virtual-desktop] | setup [--browser] [--wlroots] [--install | --json] | pair | status | doctor | patches on|off|status | cli <args...>]`;
   if (args[0] === "--help" || args[0] === "-h") {
     console.log(usage);
@@ -378,7 +385,7 @@ async function main() {
       console.log(
         `${identity.bin} [serve | doctor] --plugin-scripts [--plugin-connectors=bun,providers] [--plugin-directory=<file>] [--plugin-operations=<file>]`,
       );
-      console.log(`${identity.bin} plugin-bun [--download | --import=<file>]`);
+      console.log(`${identity.bin} plugin-bun${bundledPlugins ? "" : " [--download | --import=<file>]"}`);
     }
     if (process.platform === "linux") {
       console.log(
@@ -415,7 +422,7 @@ async function main() {
     return fail(t("Invalid Host build metadata.", "Host 构建信息无效。"));
   }
   const cmd = parseCommand(args, process.env, manifest.version, scriptBuild);
-  if (!cmd) return fail(usage);
+  if (!cmd || (bundledPlugins && cmd.mode === "plugin-bun" && cmd.rest.length)) return fail(usage);
   const { mode, rest, port } = cmd;
   if (mode === "setup") {
     if (process.platform !== "linux" || !existsSync(join(root, "linux-setup.mjs"))) {
@@ -465,7 +472,7 @@ async function main() {
   let launchEnv = process.env;
   if (
     mode === "serve" &&
-    !rest.length &&
+    rest[0] !== "--virtual-desktop" &&
     process.platform === "linux" &&
     !launchEnv.DISPLAY &&
     launchEnv.VNC_DISPLAY &&
@@ -548,8 +555,8 @@ async function main() {
     if (portable) process.env.RAMULUS_PORTABLE_HOST = "1";
     process.argv = [process.execPath, join(root, "host/main.mjs")];
     if (mode === "plugin-bun") process.argv.push(mode, ...rest);
-    else if (rest[0] === "--plugin-scripts")
-      process.argv.push(mode === "doctor" ? "doctor" : "start", ...rest.slice(1));
+    else if (rest[virtual ? 1 : 0] === "--plugin-scripts")
+      process.argv.push(mode === "doctor" ? "doctor" : "start", ...rest.slice(virtual ? 2 : 1));
     let runtime;
     try {
       runtime = await import("./host/main.mjs");

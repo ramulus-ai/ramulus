@@ -14242,7 +14242,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Interaktive Ansicht nicht verfügbar. Die Abschnitte werden unten angezeigt.",
   "plugins.bunMissing": "Bun ist nicht verfügbar. Systemaktionen sind pausiert.",
   "plugins.bunRepair": "Reparaturschritte anzeigen",
-  "plugins.bunRepairDesktop": "Installiere die signierte Desktop-App mit Bun erneut und starte Ramulus neu.",
+  "plugins.bunRepairDesktop":
+    "Installiere die Ramulus-App oder das eigenständige Host-Paket mit Bun erneut und starte den Host neu.",
   "plugins.bunRepairSelf":
     "Prüfe Bun im Quellverzeichnis oder im Ordner des eigenständigen Hosts. Ergänze den passenden Befehl zur Reparatur um --download oder --import=/absoluter/pfad und starte den Host neu.",
   "plugins.showTable": "Tabelle anzeigen",

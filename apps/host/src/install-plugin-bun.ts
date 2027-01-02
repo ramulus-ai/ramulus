@@ -1,8 +1,8 @@
 import { isAbsolute } from "node:path";
 import { bundledBun, bunPrincipal, cachedBun, cacheRoot, installBun, release, verify } from "./plugins/bun-install.ts";
+import { bundledPluginRuntime } from "./plugins/plugin-node.ts";
 
-declare const __RAMULUS_BUNDLED_PLUGIN_RUNTIME__: boolean;
-const bundled = typeof __RAMULUS_BUNDLED_PLUGIN_RUNTIME__ !== "undefined" && __RAMULUS_BUNDLED_PLUGIN_RUNTIME__;
+const bundled = bundledPluginRuntime();
 const args = process.argv.slice(2);
 const option = args[0];
 const source = option === "--download" ? "download" : option?.startsWith("--import=") ? option.slice(9) : undefined;

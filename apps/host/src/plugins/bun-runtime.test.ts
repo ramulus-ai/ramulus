@@ -6,14 +6,14 @@ import { restartDelay, ServiceStopped, TrustedRuntimeCooldown } from "../applica
 import * as installer from "./bun-install.ts";
 import { BunReply } from "./bun-reply.ts";
 import { prepareBun } from "./bun-runtime.ts";
-import { pluginNode } from "./darwin-sandbox.ts";
+import { pluginNode } from "./plugin-node.ts";
 import { createPortableBuilder, readScriptArtifact } from "./portable-builder.ts";
 
 const installed =
   !!installer.release.digest &&
   statSync(installer.localBun(), { throwIfNoEntry: false })?.size === installer.release.bytes;
 
-vi.mock(import("./darwin-sandbox.ts"), async (original) => ({
+vi.mock(import("./plugin-node.ts"), async (original) => ({
   ...(await original()),
   pluginNode: vi.fn(() => process.execPath),
 }));

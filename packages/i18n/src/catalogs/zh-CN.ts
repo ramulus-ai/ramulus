@@ -14499,7 +14499,7 @@ export const zhCN = {
   "plugins.sectionsFallback": "交互视图暂不可用，分区内容已在下方展开。",
   "plugins.bunMissing": "Bun 不可用，系统动作已暂停。",
   "plugins.bunRepair": "查看修复方法",
-  "plugins.bunRepairDesktop": "请重新安装随附 Bun 的已签名桌面应用，再重启 Ramulus。",
+  "plugins.bunRepairDesktop": "请重新安装随附 Bun 的 Ramulus 应用或独立 Host 包，然后重启 Host。",
   "plugins.bunRepairSelf":
     "在源码仓库或独立 Host 目录运行对应命令检查 Bun。如需修复，在命令后加 --download 或 --import=/绝对路径，完成后重启 Host。",
   "plugins.showTable": "显示表格",

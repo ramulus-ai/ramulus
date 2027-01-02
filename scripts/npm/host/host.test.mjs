@@ -100,13 +100,14 @@ test("only script-capable builds expose the operator's explicit Bun install and 
     assert.equal(parseCommand(["plugin-bun", ...args], {}, "0.0.1", true), null);
 });
 
-test("only the Apple silicon Nightly standalone target can ship the experimental loader", () => {
+test("only the five supported Nightly standalone targets can ship the experimental loader", () => {
   const name = "@ramulus-ai/host-darwin-arm64";
   const version = "0.1.7-nightly.96";
-  assert.equal(nightlyPluginTarget(version, name), true);
+  for (const arch of ["darwin-arm64", "darwin-x64", "linux-arm64-gnu", "linux-x64-gnu", "win32-x64"])
+    assert.equal(nightlyPluginTarget(version, `@ramulus-ai/host-${arch}`), true);
   for (const v of ["0.1.7", "0.1.7-beta.2", "nightly", "0.1.7-nightly.96-preview", undefined])
     assert.equal(nightlyPluginTarget(v, name), false);
-  for (const arch of ["linux-arm64-gnu", "darwin-x64", "win32-x64"])
+  for (const arch of ["linux-arm64-musl", "linux-x64", "darwin-ia32", "win32-arm64", "win32-x64-gnu"])
     assert.equal(nightlyPluginTarget(version, `@ramulus-ai/host-${arch}`), false);
   const env = { RAMULUS_PLUGIN_SCRIPTS: "1", RAMULUS_DISTRIBUTION: "nightly" };
   assert.equal(parseCommand(["serve", "--plugin-scripts"], env, version), null);
@@ -127,6 +128,14 @@ test("script-capable Hosts default to isolated authoring and allow a built-ins-o
       assert.deepEqual(parseCommand(argv, {}, version, true), { mode: "serve", port, rest: ["--plugin-scripts"] });
     }
     const serve = ["serve", "--port", "15321"];
+    assert.deepEqual(parseCommand([...serve, "--virtual-desktop"], {}, version, true)?.rest, [
+      "--virtual-desktop",
+      "--plugin-scripts",
+    ]);
+    assert.deepEqual(parseCommand([...serve, "--virtual-desktop", "--no-plugin-scripts"], {}, version, true)?.rest, [
+      "--virtual-desktop",
+    ]);
+    assert.equal(parseCommand([...serve, "--virtual-desktop", "--listen"], {}, version, true), null);
     assert.deepEqual(
       parseCommand([...serve, "--plugin-scripts"], {}, version, true),
       parseCommand(serve, {}, version, true),

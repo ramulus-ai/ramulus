@@ -13709,7 +13709,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "대화형 보기를 사용할 수 없어 아래에 섹션을 표시합니다.",
   "plugins.bunMissing": "Bun을 사용할 수 없어 시스템 작업을 일시 중지했습니다.",
   "plugins.bunRepair": "복구 방법 보기",
-  "plugins.bunRepairDesktop": "Bun이 포함된 서명된 데스크톱 앱을 다시 설치한 뒤 Ramulus를 다시 시작하세요.",
+  "plugins.bunRepairDesktop": "Bun이 포함된 Ramulus 앱 또는 독립형 Host 패키지를 다시 설치하고 Host를 다시 시작하세요.",
   "plugins.bunRepairSelf":
     "소스 저장소 또는 독립 실행형 Host 폴더에서 Bun을 확인하세요. 복구하려면 해당 명령 뒤에 --download 또는 --import=/절대/경로를 추가해 실행하고 Host를 다시 시작하세요.",
   "plugins.showTable": "표 보기",

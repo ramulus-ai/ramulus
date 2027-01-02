@@ -14092,7 +14092,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Visualização interativa indisponível. As seções aparecem abaixo.",
   "plugins.bunMissing": "O Bun está indisponível. As ações do sistema foram pausadas.",
   "plugins.bunRepair": "Ver etapas de reparo",
-  "plugins.bunRepairDesktop": "Reinstale o aplicativo assinado para desktop que inclui o Bun e reinicie o Ramulus.",
+  "plugins.bunRepairDesktop":
+    "Reinstale o aplicativo Ramulus ou o pacote independente do Host que inclui o Bun e reinicie o Host.",
   "plugins.bunRepairSelf":
     "Verifique o Bun no repositório de código ou na pasta do Host independente. Para reparar, adicione --download ou --import=/caminho/absoluto ao comando correspondente e reinicie o Host.",
   "plugins.showTable": "Mostrar tabela",

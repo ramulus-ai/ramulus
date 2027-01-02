@@ -13977,7 +13977,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Интерактивный просмотр недоступен. Разделы показаны ниже.",
   "plugins.bunMissing": "Bun недоступен. Системные действия приостановлены.",
   "plugins.bunRepair": "Как исправить",
-  "plugins.bunRepairDesktop": "Переустановите подписанное настольное приложение с Bun и перезапустите Ramulus.",
+  "plugins.bunRepairDesktop":
+    "Переустановите приложение Ramulus или отдельный пакет Host со встроенным Bun и перезапустите Host.",
   "plugins.bunRepairSelf":
     "Проверьте Bun из каталога исходного кода или автономного Host. Для восстановления добавьте к соответствующей команде --download или --import=/абсолютный/путь и перезапустите Host.",
   "plugins.showTable": "Показать таблицу",

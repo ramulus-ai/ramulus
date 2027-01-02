@@ -14308,7 +14308,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Vue interactive indisponible. Les sections s’affichent ci-dessous.",
   "plugins.bunMissing": "Bun est indisponible. Les actions système sont suspendues.",
   "plugins.bunRepair": "Voir les étapes de réparation",
-  "plugins.bunRepairDesktop": "Réinstallez l’application de bureau signée qui inclut Bun, puis redémarrez Ramulus.",
+  "plugins.bunRepairDesktop":
+    "Réinstallez l’application Ramulus ou le paquet Host autonome qui inclut Bun, puis redémarrez le Host.",
   "plugins.bunRepairSelf":
     "Vérifiez Bun dans le dépôt source ou dans le dossier du Host autonome. Pour le réparer, ajoutez --download ou --import=/chemin/absolu à la commande correspondante, puis redémarrez le Host.",
   "plugins.showTable": "Afficher le tableau",

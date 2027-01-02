@@ -1,10 +1,10 @@
 // The private preview runs on Node. Nightly keeps the Electron supervisor
-// and uses a separate signed Node for plugin children, including after patches.
+// and uses its own verified Node for plugin children, including after patches.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { resolveRamulusPaths } from "@ramulus/host-service/paths";
 import { provideScriptRuntime } from "./plugins/launch.ts";
-import { prepareSourcePlugins } from "./plugins/source-runtime.ts";
+import { nightlyConnectors, prepareSourcePlugins } from "./plugins/source-runtime.ts";
 
 const nightly = /^\d+\.\d+\.\d+-nightly\.\d+$/.test(process.env.RAMULUS_RELEASE_VERSION ?? "");
 if (!nightly || process.versions.electron)
@@ -12,7 +12,7 @@ if (!nightly || process.versions.electron)
     const directory = join(resolveRamulusPaths().home, "plugin-directory.json");
     const { report, adapters } = await prepareSourcePlugins(
       nightly ? "nightly" : "desktop",
-      nightly ? new Set(["bun", "providers", "github"]) : new Set(["bun"]),
+      nightly ? nightlyConnectors : new Set(["bun"]),
       existsSync(directory) ? directory : undefined,
       undefined,
       signal,

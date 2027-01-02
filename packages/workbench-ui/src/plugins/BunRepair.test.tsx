@@ -94,7 +94,7 @@ it("offers only the desktop repair path for a locally unavailable Host plugin", 
   expect(trigger.closest("details")?.open).toBe(false);
   fireEvent.click(trigger.closest("summary")!);
   expect(trigger.closest("details")?.open).toBe(true);
-  expect(view.getByText(/signed desktop app/)).toBeTruthy();
+  expect(view.getByText(/app or Host package/)).toBeTruthy();
   expect(view.container.textContent).not.toContain("plugin-bun");
   expect(command).not.toHaveBeenCalled();
 });
@@ -115,7 +115,7 @@ it("offers one read-only repair hint for affected actions and leaves portable ac
   fireEvent.click(view.getByText("Show repair steps").closest("summary")!);
   expect(view.getByText("pnpm --filter @ramulus/host plugins:bun")).toBeTruthy();
   expect(view.getByText("node start.mjs plugin-bun")).toBeTruthy();
-  expect(view.queryByText(/signed desktop app/)).toBeNull();
+  expect(view.queryByText(/app or Host package/)).toBeNull();
   expect(command).not.toHaveBeenCalled();
   expect(invoke).not.toHaveBeenCalled();
   fireEvent.click(view.getByRole("button", { name: "Run" }));

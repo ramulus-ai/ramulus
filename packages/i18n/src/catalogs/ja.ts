@@ -13914,7 +13914,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "対話表示を利用できないため、以下に各セクションを表示します。",
   "plugins.bunMissing": "Bun を利用できないため、システム操作を一時停止しました。",
   "plugins.bunRepair": "修復手順を表示",
-  "plugins.bunRepairDesktop": "Bun を含む署名済みデスクトップアプリを再インストールし、Ramulus を再起動してください。",
+  "plugins.bunRepairDesktop":
+    "Bun を同梱した Ramulus アプリまたは単体の Host パッケージを再インストールし、Host を再起動してください。",
   "plugins.bunRepairSelf":
     "ソースまたはスタンドアロン Host のフォルダで Bun を確認します。修復には該当のコマンドに --download または --import=/絶対パス を追加して実行し、Host を再起動してください。",
   "plugins.showTable": "表を表示",

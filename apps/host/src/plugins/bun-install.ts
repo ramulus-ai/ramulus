@@ -8,8 +8,8 @@ import { promisify } from "node:util";
 import { resolveRamulusPaths } from "@ramulus/host-service/paths";
 import { unzipSync } from "fflate";
 import { systemDirectory, systemRoot } from "./bun-windows.ts";
-import { pluginNode } from "./darwin-sandbox.ts";
 import { readBytes } from "./github-source.ts";
+import { pluginNode } from "./plugin-node.ts";
 
 // Match the official oven-sh/bun release archive, then its single executable.
 // Use the baseline x64 builds so older processors do not require AVX2.

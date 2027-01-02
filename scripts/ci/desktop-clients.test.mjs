@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { nightlyDesktopPlugins } from "../../apps/desktop/scripts/bundle-computer.ts";
 import { verifyNightlyPluginRuntime } from "../../apps/desktop/scripts/verify-packaged-host.mjs";
-import { stageNightlyDesktopPluginFiles, stagePluginFiles } from "../npm/host/plugin-files.mjs";
+import { stageNightlyPluginFiles, stagePluginFiles } from "../npm/host/plugin-files.mjs";
 import { restoreClients, stageClients } from "./desktop-clients.mjs";
 
 const env = { GITHUB_SHA: "a".repeat(40), RAMULUS_RELEASE_VERSION: "0.0.0-beta.0" };
@@ -39,7 +39,7 @@ test("Nightly stages local TypeScript, declarations and QuickJS inputs without c
   const from = process.env.RAMULUS_STAGE_PLUGIN_BUN;
   if (from) {
     mkdirSync(join(dir, "host"));
-    await stageNightlyDesktopPluginFiles(root, dir, from);
+    await stageNightlyPluginFiles(root, dir, from);
     const checks = verifyNightlyPluginRuntime(join(dir, "host"));
     assert.equal(checks.length, process.platform === "darwin" ? 2 : 0);
   } else {

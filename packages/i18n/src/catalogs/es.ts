@@ -14215,7 +14215,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "plugins.bunMissing": "Bun no está disponible. Las acciones del sistema están en pausa.",
   "plugins.bunRepair": "Ver pasos de reparación",
   "plugins.bunRepairDesktop":
-    "Vuelve a instalar la aplicación de escritorio firmada que incluye Bun y reinicia Ramulus.",
+    "Vuelve a instalar la aplicación Ramulus o el paquete independiente de Host que incluye Bun y reinicia el Host.",
   "plugins.bunRepairSelf":
     "Comprueba Bun en el repositorio o en la carpeta del Host independiente. Para repararlo, añade --download o --import=/ruta/absoluta al comando correspondiente y reinicia el Host.",
   "plugins.showTable": "Mostrar tabla",

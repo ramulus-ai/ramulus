@@ -1,8 +1,12 @@
-Bun v1.4.2 for macOS ARM64
+Bun v1.4.2 for macOS, Linux and Windows
 Copyright (c) Oven and the Bun contributors
 
-Ramulus includes the unmodified bun-darwin-aarch64 binary as a separate
-program for locally approved system tools. You can obtain the corresponding
+Ramulus includes the unmodified Bun binary for the current target as a separate
+program for locally approved system tools. The release archives are
+bun-darwin-aarch64, bun-darwin-x64-baseline, bun-linux-aarch64,
+bun-linux-x64-baseline and bun-windows-x64-baseline.
+
+You can obtain the corresponding
 sources and rebuild Bun with modified JavaScriptCore libraries using the
 upstream instructions below. The pinned source revisions are
 

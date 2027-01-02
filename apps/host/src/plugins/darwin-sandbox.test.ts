@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import * as sandbox from "./darwin-sandbox.ts";
 import { darwinPluginProcess } from "./darwin-sandbox.ts";
+import { pluginNode } from "./plugin-node.ts";
 import { qualifyScriptRuntime, supportsScriptRuntime } from "./quickjs-runner.ts";
 import * as launcher from "./script-launcher.ts";
 
@@ -28,12 +29,12 @@ it.runIf(process.platform === "darwin")(
           execPath: { value: execPath },
         }),
       );
-      expect(() => sandbox.pluginNode()).toThrow();
+      expect(() => pluginNode()).toThrow();
       symlinkSync(execPath, node);
-      expect(() => sandbox.pluginNode()).toThrow("isolation_unavailable");
+      expect(() => pluginNode()).toThrow("isolation_unavailable");
       rmSync(node);
       writeFileSync(node, "");
-      expect(sandbox.pluginNode()).toBe(node);
+      expect(pluginNode()).toBe(node);
       const launch = darwinPluginProcess(["--version"], []);
       expect(launch.executable).toBe("/usr/bin/sandbox-exec");
       expect(launch.args.slice(-3)).toEqual([node, "--openssl-config=/dev/null", "--version"]);
@@ -200,7 +201,7 @@ it.each(["linux", "win32"])("anchors the %s launcher to the running Electron ins
         platform: { value: platform },
       }),
     );
-    expect(() => sandbox.pluginNode()).toThrow();
+    expect(() => pluginNode()).toThrow();
     writeFileSync(node, "incorrect Node");
     const launch = launcher.scriptProcess(["--version"], []);
     expect(launch.executable).toBe(node);

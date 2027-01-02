@@ -4,8 +4,6 @@ import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { pluginNode } from "./plugin-node.ts";
 
-export { pluginNode } from "./plugin-node.ts";
-
 /**
  * Hosts supply runtime files from the installed toolchain. No source paths or
  * guest strings go in the profile. Parameters also handle double quotes in paths.
