@@ -59,7 +59,12 @@ import {
   useUiStore,
   visibleRailDests,
 } from "../state/ui-store.ts";
-import { popSystemChromeOverride, pushSystemChromeOverride, transitionThemePrefs } from "../theme-transition.ts";
+import {
+  popSystemChromeOverride,
+  pushSystemChromeOverride,
+  toggleAppearance,
+  transitionThemePrefs,
+} from "../theme-transition.ts";
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
 import { releaseVelocity } from "../ui/gesture-motion.ts";
@@ -4256,14 +4261,7 @@ function useShortcuts(seats: Seats, rightShown: boolean, rememberOpener: () => v
         }
         case "toggle-appearance":
           handled();
-          transitionThemePrefs(
-            api.ui,
-            {
-              appearance: document.documentElement.dataset.appearance === "dark" ? "light" : "dark",
-            },
-            undefined,
-            { setWindowAppearance: api.platform.window?.setAppearance },
-          );
+          toggleAppearance(api.ui, api.platform.window?.setAppearance);
           return;
         case "nav-back":
           handled();

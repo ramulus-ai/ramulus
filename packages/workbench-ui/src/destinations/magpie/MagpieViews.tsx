@@ -278,9 +278,10 @@ function HostMagpie({
   // Connections refreshes the shared observation without replacing the page.
   // A cached "running" observation cannot authorize a new Web process. The
   // user may have stopped Magpie while another Host or destination was active.
+  // A cached stopped result also needs a fresh check after a manual start.
   // Compare the observation itself. refresh() can settle before the updated
   // cache reaches the subscriber, including on cancellation.
-  const awaitingObservation = !panel && !started && !!embedded && data === cached;
+  const awaitingObservation = !panel && !started && !!bridge && data === cached;
   const canOpen = !!(canManage && local && !missing && data?.canOpen && client.magpie?.handoff && !error);
   // The top bar and Stage are siblings. Publish only the eligible scope, never
   // another status request, a client reference or a persisted launch intent.

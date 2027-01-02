@@ -2,13 +2,25 @@
 // loopback gateways configured in local Agent CLI configs).
 // Never reaches outside 127.0.0.1 / localhost; every probe has a strict 600ms budget.
 import { discoverNativeLoopbackGateways } from "@ramulus/agents";
-import type { DiscoveredLocalService } from "@ramulus/core";
+import { type DiscoveredLocalService, isLocalMagpieEndpoint } from "@ramulus/core";
 
 const PROBE_TIMEOUT_MS = 600;
 const LOCAL_SERVICES_CACHE_TTL_MS = 15_000;
 
-let cachedLocalServices: { value: DiscoveredLocalService[]; expiresAt: number } | null = null;
-let inFlightDiscovery: Promise<DiscoveredLocalService[]> | null = null;
+/** Normalize the Host-selected Magpie address to the OpenAI-compatible /v1 base. */
+export function magpieBaseUrlFromEnv(raw: string | undefined): string | null {
+  const value = raw?.trim();
+  if (!value) return null;
+  const candidate = /^https?:\/\//i.test(value) ? value : `http://${value}`;
+  if (!/^https?:\/\/[^/\\?#@\s]+(?:\/(?:v1\/?)?)?$/i.test(candidate) || !isLocalMagpieEndpoint(candidate)) return null;
+  const url = new URL(candidate);
+  if (url.port === "0") return null;
+  return `${url.origin}/v1`;
+}
+
+const defaultMagpie = "http://127.0.0.1:3425/v1";
+let cachedLocalServices: { target: string; value: DiscoveredLocalService[]; expiresAt: number } | null = null;
+let inFlightDiscovery: { target: string; run: Promise<DiscoveredLocalService[]> } | null = null;
 
 async function probeOpenAiLoopback(
   id: string,
@@ -20,6 +32,7 @@ async function probeOpenAiLoopback(
   try {
     const res = await fetch(`${baseUrl}/models`, {
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      redirect: "error",
       headers: { Accept: "application/json" },
     });
     if (!res.ok) {
@@ -64,6 +77,7 @@ async function probeOllama(): Promise<DiscoveredLocalService | null> {
   try {
     const res = await fetch("http://127.0.0.1:11434/api/tags", {
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      redirect: "error",
       headers: { Accept: "application/json" },
     });
     if (!res.ok) {
@@ -97,11 +111,12 @@ export async function discoverLocalServices(
   if (env.RAMULUS_DISABLE_LOCAL_DISCOVERY === "1") return [];
   if (env.VITEST === "true" && env.RAMULUS_ENABLE_LOCAL_DISCOVERY !== "1") return [];
 
-  if (!options.forceRefresh && cachedLocalServices && Date.now() < cachedLocalServices.expiresAt) {
+  const target = magpieBaseUrlFromEnv(env.MAGPIE_ADDR) ?? defaultMagpie;
+  if (!options.forceRefresh && cachedLocalServices?.target === target && Date.now() < cachedLocalServices.expiresAt) {
     return [...cachedLocalServices.value];
   }
-  if (!options.forceRefresh && inFlightDiscovery) {
-    return inFlightDiscovery.then((services) => [...services]);
+  if (!options.forceRefresh && inFlightDiscovery?.target === target) {
+    return inFlightDiscovery.run.then((services) => [...services]);
   }
 
   const run = (async (): Promise<DiscoveredLocalService[]> => {
@@ -113,6 +128,7 @@ export async function discoverLocalServices(
       "http://127.0.0.1:1234",
       "http://localhost:1234",
     ]);
+    knownOrigins.add(new URL(target).origin);
     const nativeLoopbacks = await discoverNativeLoopbackGateways(env).catch(() => []);
     const extraProbes: Array<Promise<DiscoveredLocalService | null>> = [];
     for (const gw of nativeLoopbacks) {
@@ -137,14 +153,19 @@ export async function discoverLocalServices(
       );
     }
 
+    const isDefault = target === defaultMagpie || target === "http://localhost:3425/v1";
+    const magpieTargets = isDefault ? [target] : [target, defaultMagpie];
     const results = await Promise.all([
-      probeOpenAiLoopback(
-        "local-magpie",
-        "magpie",
-        "Magpie Local Gateway",
-        "http://127.0.0.1:3425/v1",
-        "Local unified model routing gateway",
-      ),
+      ...magpieTargets.map((baseUrl) => {
+        const configured = !isDefault && baseUrl === target;
+        return probeOpenAiLoopback(
+          configured ? `local-magpie-${baseUrl.replace(/[^a-z0-9]+/gi, "-")}` : "local-magpie",
+          "magpie",
+          "Magpie Local Gateway",
+          baseUrl,
+          configured ? "Host-configured Magpie gateway" : "Local unified model routing gateway",
+        );
+      }),
       probeOllama(),
       probeOpenAiLoopback(
         "local-lmstudio",
@@ -155,14 +176,17 @@ export async function discoverLocalServices(
       ),
       ...extraProbes,
     ]);
-    const found = results.filter((s): s is DiscoveredLocalService => s !== null);
-    cachedLocalServices = { value: found, expiresAt: Date.now() + LOCAL_SERVICES_CACHE_TTL_MS };
-    return found;
+    return results.filter((s): s is DiscoveredLocalService => s !== null);
   })();
 
-  inFlightDiscovery = run;
-  void run.finally(() => {
-    if (inFlightDiscovery === run) inFlightDiscovery = null;
-  });
-  return run.then((services) => [...services]);
+  inFlightDiscovery = { target, run };
+  try {
+    const value = await run;
+    if (inFlightDiscovery?.run === run) {
+      cachedLocalServices = { target, value, expiresAt: Date.now() + LOCAL_SERVICES_CACHE_TTL_MS };
+    }
+    return [...value];
+  } finally {
+    if (inFlightDiscovery?.run === run) inFlightDiscovery = null;
+  }
 }

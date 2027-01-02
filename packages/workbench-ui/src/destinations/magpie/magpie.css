@@ -12,19 +12,55 @@
   min-height: 0;
   position: relative;
   overflow: clip;
+  display: flex;
+  flex-direction: column;
 }
 .magpie-frame {
   display: block;
+  flex: 1;
+  min-height: 0;
   border: 0;
   width: 100%;
-  height: 100%;
+  height: auto;
 }
 /* Outside taps must reach the Workbench popover handler even over the opaque document. */
 .app:has(.magpie-tools [aria-expanded="true"]) .magpie-frame {
   pointer-events: none;
 }
 .magpie-frame[aria-busy="true"] {
+  position: absolute;
   visibility: hidden;
+}
+.magpie-frame-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 10px;
+  border-block-end: 1px solid var(--hairline);
+}
+.magpie-frame-guide .btn {
+  color: var(--secondary);
+  white-space: normal;
+  height: auto;
+  min-height: 30px;
+  line-height: 1.3;
+}
+.magpie-frame-guide .btn:hover {
+  color: var(--text);
+}
+@media (pointer: coarse) {
+  .magpie-frame-guide .btn {
+    min-height: 44px;
+  }
+}
+@container stage (max-width: 720px) {
+  .magpie-frame-guide {
+    padding: 0 6px;
+  }
+  .magpie-frame-guide .btn {
+    min-height: 44px;
+  }
 }
 .magpie-wait,
 .magpie-intro,
@@ -47,8 +83,7 @@
   color: var(--secondary);
 }
 .magpie-embed .magpie-wait {
-  position: absolute;
-  inset: 0;
+  flex: 1;
   justify-content: safe center;
   overflow: auto;
 }

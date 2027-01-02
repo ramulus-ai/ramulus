@@ -751,6 +751,9 @@ export const de: Record<keyof typeof zhCN, string> = {
   "magpie.connections": "Verbindungen",
   "magpie.startWeb": "In Ramulus starten",
   "magpie.webHint": "Öffne Magpie auf diesem Host, um die Verbindung automatisch herzustellen.",
+  "magpie.followsAppearance": "Darstellung wie in Ramulus",
+  "magpie.appearanceManaged":
+    "Diese eingebettete Seite folgt den Darstellungseinstellungen von Ramulus. Die eigene Darstellungsauswahl von Magpie bleibt für die native App erhalten.",
   "magpie.loading": "Magpie wird geprüft…",
   "magpie.admin": "Um Magpie anzuzeigen, brauchst du Administratorrechte auf dem Host.",
   "magpie.error":
