@@ -51,9 +51,16 @@
     color: var(--text);
   }
 }
+/* Keep the tap area inside the guide. The frame clips the usual .btn.xs hit pad. */
 @media (pointer: coarse) {
-  .magpie-frame-guide .btn {
+  .magpie-frame-guide {
+    padding-block: 0;
+  }
+  :root .magpie-frame-guide .btn.xs {
     min-height: 44px;
+  }
+  :root .magpie-frame-guide .btn.xs::after {
+    content: none;
   }
 }
 @container stage (max-width: 720px) {
