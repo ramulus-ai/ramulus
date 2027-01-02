@@ -72,8 +72,13 @@ describe("mobile plugin channels", () => {
     web.scan(Buffer.from("RamulusFrontend"), "updates.js");
     expect(() => web.finish()).not.toThrow();
     expect(() => web.scan(Buffer.from("plugin.draft.import"), "lazy.js")).toThrow("plugin.draft.import");
-    const native = createMobileCodeCheck(true, "native", nightly.RAMULUS_RELEASE_VERSION);
-    expect(() => native.scan(Buffer.from("remoteViews"), "classes.dex")).toThrow("remoteViews");
+  });
+  it.each([false, true])("distinguishes Android DEX variable names from a remote query for direct %s", (direct) => {
+    const native = createMobileCodeCheck(direct, "native", nightly.RAMULUS_RELEASE_VERSION);
+    native.scan(Buffer.from("remoteViews\0"), "classes.dex");
+    for (const encoding of ["utf8", "utf16le"] as const) {
+      expect(() => native.scan(Buffer.from("?remoteViews=1", encoding), "classes2.dex")).toThrow("remoteViews=");
+    }
   });
   it.each(["utf8", "utf16le"] as const)("scans both APK channels for private plugin code in %s", (encoding) => {
     const scan = (marker: string, direct: boolean) => checkMobileCode(Buffer.from(marker, encoding), "lazy.js", direct);

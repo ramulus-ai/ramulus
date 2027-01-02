@@ -146,7 +146,10 @@ export function checkMobilePluginAssets(entries: readonly string[]) {
 const remoteMarker = "remoteViews";
 export function checkMobileCode(bytes: Buffer, file: string, direct: boolean, remote = false) {
   const markers = direct ? blockedPluginMarkers : [...blockedPluginMarkers, ...directOnly];
-  for (const marker of direct && remote ? markers : [...markers, remoteMarker]) {
+  // Android dependencies already use remoteViews as a DEX variable name.
+  // Match its query form there and keep the bare JS property check elsewhere.
+  const query = file.endsWith(".dex") ? `${remoteMarker}=` : remoteMarker;
+  for (const marker of direct && remote ? markers : [...markers, query]) {
     if (bytes.includes(marker) || bytes.includes(Buffer.from(marker, "utf16le")))
       throw new Error(`Disallowed mobile marker ${marker} in ${file}`);
   }
