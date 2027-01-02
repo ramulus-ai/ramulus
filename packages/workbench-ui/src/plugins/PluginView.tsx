@@ -418,6 +418,8 @@ export function RunDisplay({
             : "plugins.unknown"
           : "plugins.suggestion";
   const builtin = run.installationId === "builtin-changes-ranking";
+  // Both ranking surfaces can start a fresh run. Rereading an expired result cannot recover it.
+  const retryRead = builtin ? undefined : refresh;
   if (!storeBuild && run.push) {
     if (
       !target.operator ||
@@ -463,7 +465,7 @@ export function RunDisplay({
       <PluginProblem
         reason={run.diagnostic.code}
         retryAt={run.diagnostic.retryAt}
-        refresh={timedOut(run) || run.diagnostic.code === "host_cooldown" ? undefined : refresh}
+        refresh={timedOut(run) || run.diagnostic.code === "host_cooldown" ? undefined : retryRead}
       />
     );
   if (run.patchStatus === "applying")
@@ -712,7 +714,7 @@ export function RunDisplay({
       {typeof result?.truncated === "number" && result.truncated > 0 ? (
         <span className="plugin-caption">{t("plugins.truncated", { n: result.truncated.toLocaleString(locale) })}</span>
       ) : null}
-      {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
+      {failure ? <PluginProblem reason={failure} refresh={retryRead} /> : null}
     </>
   );
 }

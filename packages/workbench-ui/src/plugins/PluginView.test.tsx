@@ -460,6 +460,41 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("leaves ranking recovery to the outer rerun button and keeps private result retries", async () => {
+  const { target, command } = session();
+  const refresh = vi.fn();
+  const show = (run: PluginRun) => (
+    <I18nProvider i18n={i18n}>
+      <OverlayProvider>
+        <RunDisplay key={run.installationId} target={target} run={run} offline={false} refresh={refresh} />
+      </OverlayProvider>
+    </I18nProvider>
+  );
+  const { frame: _frame, ...result } = prior;
+  const expired: PluginRun = { ...result, diagnostic: { code: "stale_frame", retry: "refresh" } };
+  const ranking = { ...expired, installationId: "builtin-changes-ranking" };
+  const page = render(show(ranking));
+  const retry = () => page.queryByRole("button", { name: "Refresh" });
+  expect(page.getByRole("status")).toBeTruthy();
+  expect(retry()).toBeNull();
+
+  command.mockImplementationOnce(async (_type, _input, commandId) => ({
+    commandId,
+    status: "rejected",
+    error: { code: "stale_frame" },
+  }));
+  page.rerender(show({ ...prior, installationId: ranking.installationId }));
+  fireEvent.click(page.getByRole("button", { name: "Update" }));
+  expect(await page.findByRole("status")).toBeTruthy();
+  expect(command).toHaveBeenCalledTimes(1);
+  expect(retry()).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+
+  page.rerender(show(expired));
+  fireEvent.click(page.getByRole("button", { name: "Refresh" }));
+  expect(refresh).toHaveBeenCalledTimes(1);
+});
+
 it("keeps only this session's verified ranking read-only while offline and rechecks it after reconnecting", async () => {
   const installed = {
     ...item,
