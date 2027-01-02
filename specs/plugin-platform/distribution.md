@@ -6,11 +6,11 @@
 
 **先作为 Nightly 实验功能交付。** 正式版、Beta 和商店客户端隐藏插件主入口，正式版和 Beta Host 关闭对应 API、命令和事件，保留资源库中的原生 Agent 插件管理。Nightly 桌面和平板默认把全局入口放在主导航末尾，手机只放在「更多」。入口显示「实验性」。所有 Nightly Host 均提供内置改动排行，移动包仍限内置能力。创作和安装以 Host 实际支持和当前身份为准。
 
-首批脚本目标为 [Apple 芯片 Mac 的 Nightly 桌面和独立 Host](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能)。版本、原生目标和构建清单共同确定可用的加载器。首次需要脚本时检查 Darwin 27.3.0、Node 签名与系统沙箱。检查失败保留内置功能。
+[桌面 Nightly](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 面向 macOS ARM64 和 x64、Windows x64 及 glibc Linux x64。独立 Nightly Host 还支持 glibc Linux ARM64，含 Linux 便携版。版本、原生目标和构建清单共同确定可用的加载器。两种发行包均携带 TypeScript、QuickJS/Wasm 以及 `host/plugin-runtime/` 下的插件专用 Node 和 Bun。Electron 管理的 Host 和兼容补丁使用桌面应用内的程序，独立启动的 Host 使用本包程序。启动时不下载替代程序，也不回退到系统或缓存中的 Bun。
 
-普通桌面 Nightly 随附 TypeScript、QuickJS/Wasm 和插件专用的 `host/plugin-runtime/{node,bun}`。Host 仍由 Electron 管理。随包 Host 和桌面端管理的配套独立 Host 补丁自动选用这套运行时，默认请求 `github`、`providers` 和 `bun`，可通过 `~/.ramulus-nightly/plugin-directory.json` 添加只读私有目录。只校验并使用随包 Bun，不下载或回退到用户缓存。Bun 单独失败仅停用系统工具。系统权限仍按版本和执行工作区由本机操作员确认，对每个 Agent 按动作单独授权。
+普通插件代码在 QuickJS/Wasm 中执行。首次使用脚本时验证启动程序和平台限制，实际编译并运行固定样例。macOS 校验上游签名并检查系统沙箱。Windows 和 Linux 校验固定摘要、受限的 Node 权限、环境及模块白名单，不承诺系统级网络隔离。脚本检查失败时保留草稿和内置功能。仅 Bun 检查失败时只停用系统工具。若随包程序损坏，保留配置目录，重装对应版本并重启 Host。
 
-脱离桌面端运行时，独立包在前台和受管启动时均默认支持脚本创作，Bun 仍需单独开启。用 `serve --no-plugin-scripts` 启动可临时关闭脚本，使用同一数据目录正常重启后可继续编辑原草稿。源码开发与显式私有预览继续独立可用。扩至其他平台前分别验证运行时隔离、更新恢复与安装包。
+两种发行包默认请求 `github`、`providers` 和 `bun`。系统权限仍按版本和执行工作区由本机操作者确认，对每个 Agent 按动作单独授权。桌面端可通过 `~/.ramulus-nightly/plugin-directory.json` 添加只读私有目录。独立包前台和受管启动默认开启脚本创作，显式连接器列表会替换默认值。用 `serve --no-plugin-scripts` 临时关闭脚本，使用同一配置目录正常重启后可继续编辑原草稿。显式私有独立构建和本地 Mac 试用版仍限 macOS ARM64。各平台分别验证隔离、安装、更新与恢复。
 
 ## 默认仅在 Host 使用
 

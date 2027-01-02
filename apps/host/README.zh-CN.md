@@ -206,7 +206,7 @@ Host 分别记录草稿最近一次成功样例的工作区和最新编辑的工
 
 更新时[目录](src/application/plugins/catalog.ts)提交新代次。发起更新的工作区中符合条件的只读调用可在上一代完成。[Bun 管理器](src/plugins/bun-runtime.ts)切换已加载的信任组前先预热候选进程。候选失败时原代次保持可用。
 
-Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设备号和 inode 核对暂存目录与已登记的模块，仅删除匹配的文件和空目录，随后结束自己的进程组。插件持久数据保留。重启后须逐项核对中断的服务才能再次启动。Host 与工作进程同时被强停时，临时文件仍可能残留。
+Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设备号和 inode 核对暂存目录与已登记的模块，仅删除匹配的文件和空目录。随后在 macOS 和 Linux 上尝试结束自己的进程组，在 Windows 上用 `taskkill.exe` 尝试结束自己的进程树。插件持久数据保留。重启后须逐项核对中断的服务才能再次启动。Host 与工作进程同时被强停时，临时文件仍可能残留。
 
 同一信任组中，针对同一安装、代次和摘要的调用共用一次[工厂初始化](src/plugins/bun-process.ts)。取消一次调用后，初始化会为其他等待者继续进行。最后一个等待者取消时，Host 才通知工厂停止。工作进程确认取消后，后续调用可在原进程重新加载。若两秒内未收到响应，Host 会停止该进程，其他调用的结果可能未知。
 
@@ -218,9 +218,9 @@ Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设
 
 排队请求、写入和带后续效果的动作没有宽限期。停用、撤权、丢弃数据或启用安全模式也会立即收回相关视图。从 GitHub 目录下架不会移除已安装副本。操作者可停用单个安装或暂停整个 Host 的第三方执行。重启后可查回执和运行状态，画面和执行权限只在内存保留。
 
-只有受信的组合根可以提供 `HostOptions.pluginScripts`。[Darwin 适配器](src/plugins/quickjs-runner.ts)仅用于固定环境的资格验证。安装插件或更改市场策略都不能开启执行器。每次[暂存文件核对](src/plugins/staged-file.ts)将路径、输入和 Git 版本绑定到一次调用。操作者另行确认后，才可在限额内替换同一个工作区文件。中断后未决效果转为结果未知，禁止自动重放。[私人状态](src/application/plugins/private-state.ts)与运行结果在同一 Host 事务中提交，只接受已声明的布尔值和安全整数。
+只有受信的组合根可以提供 `HostOptions.pluginScripts`。[脚本执行器](src/plugins/quickjs-runner.ts)在使用前检查已安装的工具链。安装插件或更改市场策略都不能启用缺失的加载器。每次[暂存文件核对](src/plugins/staged-file.ts)将路径、输入和 Git 版本绑定到一次调用。操作者另行确认后，才可在限额内替换同一个工作区文件。中断后未决效果转为结果未知，禁止自动重放。[私人状态](src/application/plugins/private-state.ts)与运行结果在同一 Host 事务中提交，只接受已声明的布尔值和安全整数。
 
-用 `pnpm --filter @ramulus/host plugins:doctor` 检查[源码 Host](src/private-plugins.ts)，无需打开数据库、凭据库或工作区。退出码 0 代表请求的模块都通过检查，1 代表有模块不可用，2 代表选项错误。用 `pnpm --filter @ramulus/host start:private` 为本次启动开启脚本。请使用独立的 Host 主目录和工作根目录。可以把 `--plugin-connectors=github,magpie,pi,bun` 或子集作为第一个选项。Pi 依赖 Magpie。使用 `--plugin-connectors=providers` 可从 Host 凭据库选择支持的模型账号，不限于本机 Magpie。可与 `github` 或 `bun` 组合，两种模型审查范围互斥。诊断只检查适配器加载，发现和发送时都会复核所选账号，发送前必须由操作者确认。连接器仍需要单独配置账号并取得批准。单个连接器失败不影响其余合格能力。用普通入口重启可收回执行能力。
+用 `pnpm --filter @ramulus/host plugins:doctor` 检查[源码 Host](src/private-plugins.ts)，无需打开数据库、凭据库或工作区。退出码 0 代表请求的模块都通过检查，1 代表有模块不可用，2 代表选项错误。用 `pnpm --filter @ramulus/host start:private` 为本次启动开启脚本。请使用独立的 Host 主目录和工作根目录。可以把 `--plugin-connectors=github,magpie,pi,bun` 或子集作为第一个选项。Pi 依赖 Magpie 和独立的 macOS 审查沙箱。使用 `--plugin-connectors=providers` 可从 Host 凭据库选择支持的模型账号，不限于本机 Magpie。可与 `github` 或 `bun` 组合，两种模型审查范围互斥。账号诊断只检查适配器加载，发现和发送时都会复核所选账号，发送前必须由操作者确认。单个连接器失败不影响其余合格能力。用普通入口重启可收回执行能力。
 
 `web-sections` 视图在隔离环境计算 TSX。支持 `web-graphics` 时，作者可以用网格排列分区，用有界的直线、矩形和圆绘图。Host 校验分区、图形和内置降级结果。只有符合条件的样例才会收到 `offlinePage: true`。提交输入框文字后，后续事件及继承该样例开关状态的热更新都在内置视图显示。
 
@@ -228,13 +228,13 @@ Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设
 
 macOS 上的 `computer.window` 可在隐私同步后测量用户已在观察的窗口。[协调器](src/computer/coordinator.ts)两次核对身份和焦点，只返回获准读取的一项尺寸。插件无法发起观察。
 
-[Apple 芯片 Mac 的桌面 Nightly](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 在随包 Host 和桌面端管理的配套独立 Host 补丁中自动选用插件加载器。Host 仍由 Electron 管理。首次需要脚本时，检查 Darwin 27.3.0、`host/plugin-runtime` 中的 Node 签名、系统沙箱、TypeScript 和 QuickJS/Wasm。加载器默认请求 `github`、`providers` 和 `bun`，并可读取 `~/.ramulus-nightly/plugin-directory.json`。启用连接器不会自动授权。加载器只校验该 Node 旁的 Bun，不下载，也不查询 Shell 或缓存。Bun 失败仅停用系统工具。脚本检查失败仍保留内置功能。
+[桌面 Nightly](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 支持 macOS ARM64 和 x64、Windows x64 及 glibc Linux x64。[独立 Nightly Host](src/standalone-plugins.ts) 还支持 glibc Linux ARM64。两者首次检查通过后默认开启创作，受管启动也一样。由 Electron 管理的 Host 和兼容补丁使用应用内的 `host/plugin-runtime/`。单独运行的 Nightly Host 使用自己的随包程序。两者均不下载替代程序，也不在系统或缓存中查找 Bun。
 
-[独立插件入口](src/standalone-plugins.ts)也能脱离桌面端运行。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。面向 Apple 芯片的 Nightly 独立 Host 也提供此入口。前台和受管启动均在首次通过隔离检查后默认开启创作。检查失败或使用 `serve --no-plugin-scripts` 启动时，保留内置功能和原草稿。独立部署时，Bun 和外部连接器仍需显式配置。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
+Nightly 默认请求 `github`、`providers` 和 `bun`。桌面端可读取配置目录中的 `plugin-directory.json`。独立 Host 可用 `serve --plugin-scripts --plugin-connectors=github,providers` 替换默认列表并停用 Bun。连接器就绪不会自动授权。Bun 检查失败仅停用系统工具。可用 `node start.mjs plugin-bun` 查看状态，如有损坏请重新安装对应版本的 Nightly 包。脚本检查失败或使用 `serve --no-plugin-scripts` 启动时，保留内置功能和草稿。重启后操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
 
-[本地桌面入口](src/desktop-plugins.ts)复用相同的隔离检查，校验随包 Node 旁的 Bun，不查询 Shell 或运行时缓存。可用[试用配置目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)里的 `plugin-directory.json` 指定只读私有来源。缺少 Bun 时仍可使用隔离动作。沙箱校验失败时，核心 Host 和内置功能仍然可用。
+[本地 Mac 试用版](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)和[私有独立构建](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)仍限 macOS ARM64。试用版校验其 Node 旁的 Bun，可读取私有的 `plugin-directory.json`。私有独立构建使用启动 Host 的 Node，需显式配置连接器，可用 `node start.mjs plugin-bun` 查看和修复运行时。
 
-自管源码 Host 可用 `pnpm --filter @ramulus/host plugins:bun` 查看固定的 macOS ARM64 Bun 1.4.2 缓存。加 `--download` 或 `--import=/absolute/path` 显式安装或修复。[安装器](src/plugins/bun-install.ts)校验程序摘要和签名身份。启动时可用匹配的 `~/.bun/bin/bun` 初始化缺失的缓存，不会自动下载。组内受信工具共享系统账号与[进程](src/plugins/bun-runtime.ts)，普通动作保持隔离。可选参数 `--plugin-operations=/absolute/operations.json`、授权与服务期限见[受信宿主工具](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
+自管源码 Host 可用 `pnpm --filter @ramulus/host plugins:bun` 查看固定的 Bun 1.4.2 缓存。加 `--download` 或 `--import=/absolute/path` 显式安装或修复。[安装器](src/plugins/bun-install.ts)校验对应平台的程序摘要，在 macOS 上还校验签名身份。启动时可用 `~/.bun/bin/` 下的匹配程序初始化缺失的缓存。信任绑定到 macOS 和 Linux 的账号 UID 或 Windows 的用户 SID。可选参数 `--plugin-operations=/absolute/operations.json`、授权与服务期限见[受信宿主工具](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
 
 当明确启用的 Bun 准备失败时，[目录](src/application/plugins/catalog.ts)仅向直接连接的本机操作者提供已安装工具的修复方法。未启用可选连接器、处于安全模式或安装数据锁定时不会触发此提示。重启 Host 后重新检查。查看提示不会启动进程或下载文件。
 
@@ -242,7 +242,7 @@ Host 最多同时保留四份导入预览，每份有效 60 秒。`DELETE /api/p
 
 启用私人脚本后，Host 先启动。查询没有私人安装的 Host 目录和 Agent 工具、运行内置功能、查看草稿进度都不需要检查运行时。首次查询私人能力、读取有私人安装的目录或构建私人脚本时，同一 Host 进程内的并发请求共用一次检查。编辑后先提交检查点。等待检查时仍可取消或用新修订替换旧修订。
 
-[源码启动器](src/plugins/source-runtime.ts)核对 Node 签名，在未启用 Node 权限限制的进程内运行固定的[系统沙箱探针](src/plugins/darwin-sandbox.ts)，再编译固定的 TypeScript 动作，用独立实例验证 SDK 和执行结果。探针确认环境变量为空，读取文件元数据、创建子进程和监听回环端口都被拒绝。检查失败时保留内置功能和草稿源码，关闭私人执行与连接器。30 秒后，下一个需要运行时的请求可以重新触发完整检查。关闭 Host 会取消检查。每次调用仍须通过签名和资源检查。运行 `plugins:doctor` 可立即诊断。
+[启动器](src/plugins/plugin-node.ts)验证 Node 后，由[平台探针](src/plugins/script-launcher.ts)检查隔离限制。在 macOS 上，系统沙箱探针在未启用 Node 权限限制的进程中独立验证文件、进程和回环监听限制。Windows 和 Linux 检查固定摘要、Node 权限、空环境和模块白名单。仅靠这些限制无法提供系统级网络隔离。[执行器](src/plugins/quickjs-runner.ts)编译固定的 TypeScript 动作，通过固定的 SDK 在新的 QuickJS/Wasm 实例中运行。检查失败时关闭私人执行与连接器。30 秒后新请求可重新触发检查。关闭 Host 会取消检查。每次调用仍会校验完整性并限制资源。
 
 私人具名动作可用 `optionalUses` 声明一个单独复核的后续步骤。[编译器](src/plugins/portable-builder.ts)对合并后的权限应用同一套动作限制。脚本只接收原有的读取结果。[授权代理](src/application/plugins/access.ts)在执行前复核调用者、渠道、委派、安装及适配器。适配器离线时提案仍覆盖两项权限。SDK 1.2 的动作说明支持 `optionalSteps=1`。此前的 1.2 客户端会获得当前 Host 有效的动作，更早版本无法读取不认识的效果。
 

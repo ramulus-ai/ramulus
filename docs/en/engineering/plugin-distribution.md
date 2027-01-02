@@ -6,17 +6,31 @@
 
 ## Nightly experiment
 
-The initial rollout targets Nightly. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. All Nightly Hosts retain the built-in change ranking. The Nightly Android APK stays limited to built-ins even when paired with a script-capable Host.
+Nightly enables experimental TypeScript plugins on the following direct builds. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. Nightly Hosts keep the built-in change ranking available. The Nightly Android APK remains limited to built-ins even with a script-capable Host.
 
-**Nightly Desktop on Apple silicon.** Open **Plugins** in the ordinary macOS ARM64 app. Start with a template or Agent, preview the sample and review permissions before installation. The package includes TypeScript, QuickJS/Wasm and dedicated Node 24.22.2 and Bun 1.4.2 executables under `host/plugin-runtime/`. Electron manages the Host. The bundled Host and matching standalone Host patches managed by Desktop select this runtime automatically.
+| Host platform | Nightly Desktop | Standalone Nightly Host |
+| --- | --- | --- |
+| macOS, Apple silicon or Intel | Yes | Yes |
+| Windows x64 | Yes | Yes |
+| Linux x64, glibc | Yes | Yes, including portable |
+| Linux ARM64, glibc | No Desktop package | Yes, including portable |
 
-The first request that needs scripts checks Darwin 27.3.0, the Node signature and the OS sandbox. Failure leaves built-ins available. System tools use only the bundled Bun. If its digest or signing identity fails verification, ordinary scripts remain available. Desktop never downloads a replacement or falls back to a cached or system Bun.
+**Desktop.** Open **Plugins**, create a draft from a template or with an Agent, preview the sample and review permissions before installing. Electron manages the Host. The bundled Host and compatible Host patches managed by Desktop use the app’s plugin executables. For a read-only organization directory, save the fields below in `plugin-directory.json` in the Nightly profile (default `~/.ramulus-nightly`) and restart.
 
-Desktop requests `github`, `providers` and `bun` by default. To add a read-only organization directory, save the fields below in `~/.ramulus-nightly/plugin-directory.json` and restart. Personal GitHub sync starts off. Accounts and external actions still require their own setup and approval. A local operator must trust each system plugin version in its execution workspace and grant each Agent access to individual tools.
+**Standalone.** Run `node start.mjs` in the unpacked Host directory. In a second terminal run `node start.mjs pair` and open **Plugins** in the paired same-origin browser. On portable Linux use `./ramulus-host-nightly` in place of `node start.mjs`. Foreground and supervised starts enable authoring after the first successful check. The [launcher guide](../../../scripts/npm/host/README.md#nightly-experiment) covers diagnostics and connector options.
 
-**Nightly standalone Host outside Desktop.** On Apple silicon with Darwin 27.3.0 and signed standalone Node 24.22.2, run `node start.mjs` in the package directory. Run `node start.mjs pair` in a second terminal and open Plugins in the same-origin Web client. TypeScript authoring starts after the first successful isolation check. The package includes a pinned catalog index. Download source when you select a plugin.
+Both packages include TypeScript, QuickJS/Wasm and dedicated Node 24.22.2 and Bun 1.4.2 executables in `host/plugin-runtime/` (`node.exe` and `bun.exe` on Windows). The Host starts without downloading a plugin runtime or searching for a system or cached Bun. Community browsing starts from the pinned index. Fetching a selected community source still needs a network connection.
 
-Use `node start.mjs doctor --plugin-scripts` for diagnostics. For system tools, follow the [launcher instructions](../../../scripts/npm/host/README.md#local-plugin-build-on-apple-silicon) to prepare the pinned Bun and start with `serve --plugin-scripts --plugin-connectors=bun`. Use `serve --no-plugin-scripts` for a built-ins-only launch. Restart normally with the same profile to reopen drafts. Client labels and environment variables cannot add a missing loader.
+Both request `github`, `providers` and `bun` by default. Accounts, personal GitHub sync and external actions still need separate setup or approval. A `host.full` tool can act as the Host’s OS user. Only the local operator can trust a version in an execution workspace and grant each Agent access to named tools. Tools in a trust group share a Bun process.
+
+### Runtime checks and recovery
+
+The build checks native architecture, executable digests, versions and licenses. The first script request verifies the launcher, probes restrictions and compiles and runs a fixed sample. Ordinary plugin code runs in QuickJS/Wasm. The trusted compiler and guest launcher use restricted Node processes.
+
+- **macOS** verifies upstream signatures and uses `sandbox-exec`. A separate probe checks that the OS denies file metadata reads outside the allowed paths, process creation and loopback listening.
+- **Windows and Linux** verify the pinned Node digest, clear the worker environment, restrict modules and use Node permissions. The probe checks filesystem and process restrictions and blocks network module imports. Node permissions alone do not isolate sockets. The untrusted code boundary is QuickJS/Wasm.
+
+Run `node start.mjs doctor --plugin-scripts` to inspect the standalone checks and `node start.mjs plugin-bun` to inspect the bundled Bun. A script check failure preserves drafts and built-ins. A Bun-only failure leaves ordinary scripts usable. For damaged or missing runtime files, reinstall the matching Nightly package, preserve the profile and restart the Host. Nightly rejects Bun import and download commands. To launch a standalone Host temporarily with only built-ins, use `node start.mjs serve --no-plugin-scripts`. Restart normally on the same profile to resume.
 
 ## Local use and GitHub distribution
 
@@ -28,7 +42,7 @@ The default path is a local draft. A user can create, try, keep, edit, export an
 | Recommended plugins | Browse the snapshot from the separate `ramulus-ai/community-plugins` repository. Try a copy as a draft. | The Host refreshes metadata independently from downloading a selected bundle. Installation and upgrades need a separate decision. |
 | Independent author | Paste a public GitHub file or folder link with a full 40-character commit. Inspect the target before fetching. | The Host reads the specified tree anonymously, verifies blobs and rejects redirects, changed ownership and partial results. This action does not list the plugin. |
 | Personal sync | Open sync explicitly, use the local `gh` account and select an owned private repository. Confirm creation of `ramulus-plugins` if needed. Choose which drafts participate. | Review file changes before pushing, pulling or restoring history. A moved branch or an uncertain write requires reconciliation. Disconnect locally even when offline. |
-| Organization | Start a qualified source Host with `--plugin-directory=/absolute/config.json` after any connector option. Provide `sourceId`, `name` and an absolute read-only `root`. | The Host checks the selected files again before import. A changed directory requires another review. This path carries no personal GitHub credentials. |
+| Organization | Provide `sourceId`, `name` and an absolute read-only `root`. On a source or standalone Host, place `--plugin-directory=/absolute/config.json` after any connector option. On standalone, begin with `node start.mjs serve --plugin-scripts`. | The Host checks the selected files again before import. A changed directory requires another review. This path carries no personal GitHub credentials. |
 
 Each source uses the [same limits](../../../packages/core/src/plugins/source-files.ts). Count helpers, examples, vendored dependencies and locks toward the 32 files, 256 KiB per file and 2 MiB of UTF-8 source. A transferable bundle is limited to 5 MiB. Keep secrets, symlinks, generated output and install scripts out. A directory entry never grants [system access](../architecture/plugins.md#trusted-host-tools).
 
@@ -56,7 +70,7 @@ Restoring a plugin creates a local draft with sync off. When restoring the curre
 
 ## Local standalone Host
 
-To run a private Host away from the checkout, build an unpacked directory on macOS ARM64. The current qualification target is Darwin 27.3.0 with signed standalone Node 24.22.2. Use the repository toolchain, built workspace dependencies and the same pinned uv and ripgrep as the standalone Host build. The bundler reads them from the build machine or `RAMULUS_STAGE_RUNTIMES_DIR`. Use a fresh output directory and match the Web and Host versions.
+Build the private unpacked Host on macOS ARM64 with signed standalone Node 24.22.2. Use the repository toolchain, built workspace dependencies and the standalone Host’s pinned uv, ripgrep and jq. The bundler reads them from the build machine or `RAMULUS_STAGE_RUNTIMES_DIR`. Use a fresh output directory and match the Web and Host versions.
 
 ```sh
 VITE_RAMULUS_PRIVATE_PLUGINS=1 VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
@@ -66,7 +80,7 @@ pnpm plugins:host --out /absolute/path/to/private-host
 
 Skip the snapshot command for an index-only build on a clean checkout. An existing pinned snapshot is verified and included. Invalid snapshots fail the build. Move the entire output directory together. Keep the Host profile separate. Follow the [launcher instructions](../../../scripts/npm/host/README.md#local-plugin-build-on-apple-silicon) for diagnostics, startup and optional offline Bun installation. The compiler, type declarations and QuickJS/Wasm are staged from pinned local packages. Bun binaries, accounts, installed plugins and grants are never copied.
 
-Outside Desktop, the local build and the eligible Nightly archive handle `serve` and supervised starts the same way. For a managed Host, verify the Node executable used by the running service. A package manager can select a different version from your terminal. The Host accepts connections before the first request that needs script isolation checks. Use `doctor --plugin-scripts` for immediate diagnostics. Failed checks leave built-ins available. The old `serve --plugin-scripts` command still works. Bun, model access and GitHub write actions require explicit connectors. Personal sync requires a separate user choice. Each trusted version needs local consent, even with Bun ready. A private build carries a marker in both manifests. Release packaging rejects it, including attempts to reuse a prepared private runtime. This directory has no distribution signature or store approval.
+The private build uses the Node running the Host. Check the service executable as well as your terminal. Run `node start.mjs doctor --plugin-scripts` for diagnostics. The private build requires explicit connectors for Bun, model access and GitHub writes. It carries a private marker in both manifests. Release packaging rejects these files, including a prepared private runtime. This directory has no distribution signature or store approval.
 
 ## Local Mac app
 
