@@ -36,6 +36,12 @@ function pressPrimaryShortcut(key: string) {
   fireEvent.keyDown(window, { key, ...(isMacPlatform() ? { metaKey: true } : { ctrlKey: true }) });
 }
 
+function expectMobilePluginTitle() {
+  const title = within(document.querySelector<HTMLElement>('.mob-top[data-mode="detail"] .mob-title-static')!);
+  expect(title.getByText("插件")).toBeTruthy();
+  expect(title.getByText("实验性")).toBeTruthy();
+}
+
 describe("responsive layout solver (computeSeats)", () => {
   it("never traps the right sidebar in sheet mode when saved rbw is below the dock floor", () => {
     for (const width of [1440, 1250, 1140, 1040]) {
@@ -692,7 +698,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(app?.dataset.mobileTab).toBe("more");
       expect(app?.dataset.mobileView).toBe("detail");
       expect(app?.querySelector(".mob-bnav-wrap.is-hidden")).toBeTruthy();
-      expect(app?.querySelector(".mob-title-static")?.textContent).toBe("插件");
+      expectMobilePluginTitle();
       expect(app?.querySelector(".stage")?.hasAttribute("inert")).toBe(false);
       await waitFor(() =>
         expect(app?.querySelector('[data-stage-active="true"][data-stage-scope="plugins"] .pane.single')).toBeTruthy(),
@@ -758,7 +764,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.click(within(document.querySelector<HTMLElement>(".hd-left")!).getByRole("button", { name: "后退" }));
       await act(async () => setViewport(390, 844));
       const app = document.querySelector<HTMLElement>(".app")!;
-      await waitFor(() => expect(app.querySelector(".mob-title-static")?.textContent).toBe("插件"));
+      await waitFor(expectMobilePluginTitle);
       expect(app.dataset.mobileView).toBe("detail");
       expect(app.dataset.mobileTab).toBe("more");
       const detailBar = app.querySelector<HTMLElement>('.mob-top[data-mode="detail"]')!;
