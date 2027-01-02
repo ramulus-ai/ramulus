@@ -1703,6 +1703,8 @@ export const zhCN = {
   "magpie.connections": "连接",
   "magpie.startWeb": "在此启动",
   "magpie.webHint": "在这台主机上打开 Magpie 即可自动连接。",
+  "magpie.followsAppearance": "外观跟随 Ramulus",
+  "magpie.appearanceManaged": "此内嵌页面跟随 Ramulus 的外观设置。Magpie 自己的外观选择仍保留给本机客户端。",
   "magpie.loading": "正在检查 Magpie…",
   "magpie.admin": "需要 Host 管理权限才能查看 Magpie。",
   "magpie.error": "无法检查 Magpie，请重新连接这台 Host 后重试。",

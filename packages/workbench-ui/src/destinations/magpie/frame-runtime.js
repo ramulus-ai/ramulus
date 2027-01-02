@@ -11,6 +11,52 @@
   const stylePromises = new Map();
   let theme;
   let root;
+  let shortcuts = { mac: true, chords: [] };
+
+  const CODE_KEYS = {
+    Backquote: "`",
+    Minus: "-",
+    Equal: "=",
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Semicolon: ";",
+    Quote: "'",
+    Comma: ",",
+    Period: ".",
+    Slash: "/",
+    Space: "Space",
+  };
+  // Use physical modifiers. The parent resolves user overrides and platform defaults.
+  // Only a matched shortcut crosses the port, never ordinary text or other events.
+  function onShortcut(e) {
+    if (!e.isTrusted || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (!e.metaKey && !e.ctrlKey && !/^F([1-9]|1[0-2])$/.test(e.key)) return;
+    const fn = e.getModifierState("Fn");
+    if (
+      shortcuts.mac
+        ? e.ctrlKey && fn
+        : e.getModifierState("AltGraph") || (e.metaKey && (!e.ctrlKey || e.key.startsWith("Arrow")))
+    )
+      return;
+    const code = e.code;
+    const physical = /^Key[A-Z]$/.test(code)
+      ? code.slice(3)
+      : /^Digit[0-9]$/.test(code)
+        ? code.slice(5)
+        : CODE_KEYS[code];
+    let key = e.key === " " ? "Space" : e.key === "Esc" ? "Escape" : e.key;
+    if (shortcuts.mac && fn && (key === "ArrowUp" || key === "ArrowDown"))
+      key = key === "ArrowUp" ? "PageUp" : "PageDown";
+    else if (physical && (e.altKey || key === "Dead" || (e.shiftKey && !/^[A-Z]$/.test(physical)))) key = physical;
+    else if (key.length === 1) key = key.toUpperCase();
+    const chord =
+      (e.ctrlKey ? "⌃" : "") + (e.altKey ? "⌥" : "") + (e.shiftKey ? "⇧" : "") + (e.metaKey ? "⌘" : "") + key;
+    if (!shortcuts.chords.includes(chord)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat) port.postMessage({ shortcut: chord });
+  }
 
   function bytes(text) {
     if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
@@ -322,6 +368,8 @@
     for (const key of ["localStorage", "sessionStorage"]) {
       Object.defineProperty(window, key, { value: memoryStorage() });
     }
+    // document.open() clears window listeners. Install before native scripts load.
+    window.addEventListener("keydown", onShortcut, true);
     window.addEventListener("error", () => port.postMessage({ error: true }), { once: true });
     window.addEventListener("load", () => port.postMessage({ loaded: true }), { once: true });
     document.write(markup);
@@ -336,10 +384,12 @@
 
   port.onmessage = ({ data }) => {
     if (data.theme) theme = data.theme;
+    if (data.shortcuts) shortcuts = data.shortcuts;
     if (data.bundle) {
       mount(data).catch(() => port.postMessage({ error: true }));
       return;
     }
+    if (data.shortcuts) return;
     if (data.theme) {
       applyTheme();
       return;

@@ -735,6 +735,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "magpie.connections": "連線",
   "magpie.startWeb": "在此啟動",
   "magpie.webHint": "在這台 Host 上開啟 Magpie 後，這裡會自動連線。",
+  "magpie.followsAppearance": "外觀跟隨 Ramulus",
+  "magpie.appearanceManaged": "此內嵌頁面跟隨 Ramulus 的外觀設定。Magpie 自己的外觀選擇仍保留給本機客戶端。",
   "magpie.loading": "正在檢查 Magpie…",
   "magpie.admin": "您需要 Host 管理員權限才能查看 Magpie。",
   "magpie.error": "無法檢查 Magpie 的狀態。請重新連線至此 Host，然後再試一次。",

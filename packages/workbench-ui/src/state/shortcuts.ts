@@ -316,7 +316,7 @@ const allShortcuts: readonly ShortcutDef[] = [
     label: "keys.goDest",
     dest: "magpie",
     destLabel: "rail.magpie",
-    defaults: [],
+    defaults: ["⌘8"],
   },
   {
     id: "go-plugins",
@@ -434,6 +434,7 @@ export const SHORTCUT_PRESETS: readonly ShortcutPresetDef[] = [
       "go-plans": ["⌥⌘4"],
       "go-spec": ["⌥⌘5"],
       "go-library": ["⌥⌘6"],
+      "go-magpie": ["⌥⌘8"],
       "go-companion": ["⌥⌘0"],
     },
   },
@@ -952,6 +953,10 @@ function sameIdSet(a: readonly ShortcutId[], b: readonly ShortcutId[]): boolean 
   return a.every((id) => setB.has(id));
 }
 
+function usesWebSafeNavigation(bindings: ShortcutPrefs["bindings"]) {
+  return bindings["go-workbench"]?.includes("⌥⌘1") && bindings["go-library"]?.includes("⌥⌘6");
+}
+
 export function sanitizeShortcutPrefs(raw: unknown, mac = isMacPlatform()): ShortcutPrefs {
   const base = defaultShortcutPrefs();
   if (!raw || typeof raw !== "object") return base;
@@ -974,6 +979,16 @@ export function sanitizeShortcutPrefs(raw: unknown, mac = isMacPlatform()): Shor
   // Older Web-Safe presets stored only the Agent override. Keep their browser key reachable.
   if (obj.bindings?.["new-browser"] === undefined && bindings["new-agent"]?.includes("⌥⌘T")) {
     bindings["new-browser"] = ["⌥⌘/"];
+  }
+  // Missing means an older keymap. An explicit default can be a per-action reset
+  // inside Web-Safe and must survive subsequent loads without another upgrade.
+  const webSafe = usesWebSafeNavigation(bindings);
+  if (obj.bindings?.["go-magpie"] === undefined) {
+    const chord = webSafe ? "⌥⌘8" : "⌘8";
+    if (Object.values(bindings).some((keys) => keys.includes(chord))) bindings["go-magpie"] = [];
+    else if (webSafe) bindings["go-magpie"] = [chord];
+  } else if (webSafe && !bindings["go-magpie"] && Array.isArray(obj.bindings["go-magpie"])) {
+    bindings["go-magpie"] = [...defaultChords("go-magpie", mac)];
   }
   let terminalAllowIds: ShortcutId[] | undefined;
   if (Array.isArray(obj.terminalAllowIds)) {
@@ -1032,7 +1047,7 @@ export function setShortcutChords(prefs: ShortcutPrefs, id: ShortcutId, chords: 
     if (norm && !cleaned.includes(norm)) cleaned.push(norm);
   }
   const nextBindings = { ...prefs.bindings };
-  if (sameChords(cleaned, defaultChords(id))) {
+  if (sameChords(cleaned, defaultChords(id)) && !(id === "go-magpie" && usesWebSafeNavigation(nextBindings))) {
     delete nextBindings[id];
   } else {
     nextBindings[id] = cleaned;
@@ -1042,6 +1057,9 @@ export function setShortcutChords(prefs: ShortcutPrefs, id: ShortcutId, chords: 
 
 export function resetShortcut(prefs: ShortcutPrefs, id: ShortcutId): ShortcutPrefs {
   if (!(id in prefs.bindings)) return prefs;
+  if (id === "go-magpie" && usesWebSafeNavigation(prefs.bindings)) {
+    return setShortcutChords(prefs, id, defaultChords(id));
+  }
   const nextBindings = { ...prefs.bindings };
   delete nextBindings[id];
   return { ...prefs, bindings: nextBindings };
@@ -1147,6 +1165,32 @@ export function swapShortcutChords(
   let next = setShortcutChords(prefs, otherId, nextOther);
   next = setShortcutChords(next, id, nextTarget);
   return next;
+}
+
+/** Precompute the same global winners as resolveShortcutEvent for isolated views.
+ * Ctrl and the primary modifier share a physical key off macOS. */
+export function globalShortcutBindings(prefs: ShortcutPrefs, mac = isMacPlatform()): Map<string, ShortcutId> {
+  const bindings = new Map<string, ShortcutId>();
+  for (const custom of [true, false]) {
+    for (const def of SHORTCUTS) {
+      if (isScopedShortcut(def) || (prefs.bindings[def.id] !== undefined) !== custom) continue;
+      for (const chord of prefs.bindings[def.id] ?? defaultChords(def.id, mac)) {
+        const parsed = parseChord(chord);
+        if (!parsed) continue;
+        const { mods, key } = parsed;
+        const ctrl = mods.includes("⌃") || (!mac && mods.includes("⌘"));
+        const meta = mods.includes("⌘") && (mac || mods.includes("⌃"));
+        const physical =
+          (ctrl ? "⌃" : "") +
+          (mods.includes("⌥") ? "⌥" : "") +
+          (mods.includes("⇧") ? "⇧" : "") +
+          (meta ? "⌘" : "") +
+          key;
+        if (!bindings.has(physical)) bindings.set(physical, def.id);
+      }
+    }
+  }
+  return bindings;
 }
 
 export interface ResolveShortcutOptions {

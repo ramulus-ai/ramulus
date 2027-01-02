@@ -360,6 +360,8 @@ Explicit Magpie bindings for Kilo, Factory Droid and MiniMax Code use loopback m
 
 ## Magpie
 
+Local discovery checks the loopback gateway selected by `MAGPIE_ADDR` first and keeps the default `127.0.0.1:3425` available. Account settings list reachable instances by their `/v1` URLs for explicit selection. Probes reject redirects and a change of gateway address triggers a fresh lookup.
+
 The admin-only `POST /api/magpie/models` reads a stored gateway by credential ID and configuration revision. The Host joins concurrent reads and discards results if the credential changes. The request cannot supply a URL, headers or a key. A read never updates verification status, launches a CLI or publishes a private catalog to other workspaces.
 
 The Magpie bridge observes the Host's own installation on demand. `GET /api/magpie/status` uses the credential administration boundary and returns only a gateway state, loopback origin, version, Sync state, backend name and launch capabilities. The Host coalesces simultaneous probes and bounds each CLI call. Paired administrators can inspect status. Only an operator can request `POST /api/magpie/handoff` with `surface` set to `magpie` or `sync`. Acknowledgement means the native process was started. Sync setup, credentials for backup storage and conflict resolution stay in Magpie.

@@ -142,6 +142,7 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
   return {
     base,
     store,
+    ui,
     officeStatus,
     web,
     request,
@@ -354,6 +355,32 @@ describe("Magpie destination", () => {
     }
   });
 
+  it("does not flash the old stopped state when returning after a manual start", async () => {
+    const h = mount(false, true, "stopped");
+    try {
+      fireEvent.click(await screen.findByText("Start in Ramulus"));
+      await screen.findByTitle("Magpie");
+      await h.pick("home");
+      await screen.findByText("Not found");
+      let resolveStatus!: (value: MagpieObservation) => void;
+      h.officeStatus.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+      );
+      await h.pick("office");
+      await waitFor(() => expect(h.officeStatus).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText("Start in Ramulus")).toBeNull();
+      expect(screen.queryByTitle("Magpie")).toBeNull();
+      resolveStatus({ ...observation, state: "healthy", canEmbed: true });
+      await screen.findByTitle("Magpie");
+      expect(h.open).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
   it("checks a cached running gateway before opening it after a Host switch", async () => {
     const h = mount(false, true);
     try {
@@ -474,6 +501,57 @@ describe("Magpie destination", () => {
       if (theme === undefined) delete root.dataset.theme;
       else root.dataset.theme = theme;
       root.style.setProperty("--button", button);
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("forwards configured destination shortcuts from the opaque frame and exposes outer settings", async () => {
+    const h = mount(false, true);
+    try {
+      h.ui.setState({ dest: "magpie", onboarding: false });
+      const frame = (await screen.findByTitle("Magpie")) as HTMLIFrameElement;
+      const channel = frame.getAttribute("srcdoc")?.match(/data-channel="([^"]+)"/)?.[1];
+      const postMessage = vi.fn();
+      const port = { postMessage, close: vi.fn() } as unknown as MessagePort;
+      window.dispatchEvent(
+        new MessageEvent("message", { source: frame.contentWindow, origin: "null", data: channel, ports: [port] }),
+      );
+      await waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+      const initial = postMessage.mock.calls[0]?.[0];
+      const mod = initial.shortcuts.mac ? "⌘" : "⌃";
+      expect(initial.shortcuts.chords).toContain(`${mod}1`);
+      expect(initial.shortcuts.chords).toContain(`${mod}8`);
+      expect(initial.shortcuts.chords).not.toContain(`${mod}K`);
+      const send = (data: unknown) => port.onmessage?.(new MessageEvent("message", { data }));
+      send({ loaded: true });
+      await waitFor(() => expect(frame.getAttribute("aria-busy")).toBe("false"));
+      send({ shortcut: `${mod}1` });
+      expect(h.ui.getState().dest).toBe("magpie");
+      frame.focus();
+      send({ shortcut: `${mod}K` });
+      send({ shortcut: "workbench" });
+      expect(h.ui.getState().dest).toBe("magpie");
+      send({ shortcut: `${mod},` });
+      expect(h.openSettings).toHaveBeenCalledWith("general");
+      h.ui.setState({ settings: "appearance" });
+      send({ shortcut: `${mod}1` });
+      expect(h.ui.getState().dest).toBe("magpie");
+      h.ui.setState({ settings: null });
+      const prefs = h.ui.getState().prefs;
+      h.ui.setState({ prefs: { ...prefs, shortcuts: { ...prefs.shortcuts, bindings: { "go-workbench": ["⌘9"] } } } });
+      await waitFor(() => expect(postMessage.mock.lastCall?.[0].shortcuts.chords).toContain(`${mod}9`));
+      expect(h.web).toHaveBeenCalledTimes(1);
+      send({ shortcut: `${mod}1` });
+      expect(h.ui.getState().dest).toBe("magpie");
+      send({ shortcut: `${mod}9` });
+      await waitFor(() => expect(h.ui.getState().dest).toBe("workbench"));
+
+      fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+      expect(h.openSettings).toHaveBeenCalledWith("appearance");
+      fireEvent.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      expect(h.openSettings).toHaveBeenCalledWith("keys", "keys.go-magpie");
+    } finally {
       h.store.stop();
       h.base.dispose();
     }

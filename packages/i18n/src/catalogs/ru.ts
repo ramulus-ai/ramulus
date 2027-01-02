@@ -768,6 +768,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "magpie.connections": "Подключения",
   "magpie.startWeb": "Запустить в Ramulus",
   "magpie.webHint": "Откройте Magpie на этом хосте для автоматического подключения.",
+  "magpie.followsAppearance": "Оформление как в Ramulus",
+  "magpie.appearanceManaged":
+    "Эта встроенная страница использует настройки внешнего вида Ramulus. Собственная настройка внешнего вида Magpie сохраняется для нативного приложения.",
   "magpie.loading": "Проверка Magpie…",
   "magpie.admin": "Для просмотра Magpie нужны права администратора Host.",
   "magpie.error": "Не удалось проверить состояние Magpie. Заново подключитесь к этому Host и повторите попытку.",

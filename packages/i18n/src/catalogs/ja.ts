@@ -747,6 +747,9 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "magpie.connections": "接続",
   "magpie.startWeb": "ここで起動",
   "magpie.webHint": "このホストで Magpie を開くと自動的に接続します。",
+  "magpie.followsAppearance": "外観は Ramulus に連動",
+  "magpie.appearanceManaged":
+    "この埋め込みページは Ramulus の外観設定に従います。Magpie 独自の外観設定はネイティブアプリ用に保持されます。",
   "magpie.loading": "Magpie を確認中…",
   "magpie.admin": "Magpie を表示するには、Host の管理者権限が必要です。",
   "magpie.error": "Magpie の状態を確認できませんでした。この Host に再接続してから、もう一度お試しください。",
