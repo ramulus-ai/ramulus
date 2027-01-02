@@ -431,6 +431,62 @@ it.each([false, true])("allows only validated Nightly shared panels, with remote
   expect(commands).toEqual(["cmd-share", "cmd-other"]);
 });
 
+it("revokes Nightly catalog readers immediately without cancelling the WebView response in flight", async () => {
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  vi.stubGlobal("__RAMULUS_REMOTE_PLUGINS__", true);
+  const { createHostClient } = await import("./host-client.ts");
+  const revoke = {
+    seq: 2,
+    reset: false,
+    events: [
+      {
+        seq: 2,
+        type: "plugin.access.changed",
+        workspaceId: "ws",
+        resourceId: "workspace",
+        status: "revoked",
+        revision: 1,
+      },
+    ],
+  };
+  const started = Promise.withResolvers<AbortSignal>();
+  const pending = Promise.withResolvers<Response>();
+  let reads = 0;
+  const fetch = vi.fn(async (url: unknown, init?: RequestInit) => {
+    if (String(url).includes("/events"))
+      return new Response(`event: plugins\ndata: ${JSON.stringify(revoke)}\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    if (!String(url).includes("/installations")) throw new Error("unexpected request");
+    if (++reads === 1) {
+      started.resolve(init!.signal!);
+      return pending.promise;
+    }
+    return Response.json({ canManage: false, items: [], cursor: null, seq: 2 });
+  });
+  const api = createHostClient({ baseUrl: "http://host.local", token: "fixture", fetch }).plugins!;
+  const stale = Promise.allSettled([api.list("ws"), api.list("ws")]);
+  const transport = await started.promise;
+  for await (const batch of api.events("ws", 1, AbortSignal.timeout(3000))) expect(batch).toEqual(revoke);
+  expect(await stale).toEqual(
+    Array(2).fill({ status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) }),
+  );
+  expect(transport.aborted).toBe(false);
+  expect((await api.list("ws")).items).toEqual([]);
+  expect(reads).toBe(2);
+  pending.resolve(Response.json({ canManage: false, items: [panel], cursor: null, seq: 1 }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await expect(
+    api.command("ws", "plugin.invoke", {
+      installationId: panel.installationId,
+      generation: 1,
+      actionId: "open",
+      resourceRefs: [],
+      input: {},
+    }),
+  ).rejects.toThrow("unsupported_channel");
+});
+
 it("keeps verified Nightly panels across catalog pages and drops late continuations after a reset", async () => {
   vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
   vi.stubGlobal("__RAMULUS_REMOTE_PLUGINS__", true);
