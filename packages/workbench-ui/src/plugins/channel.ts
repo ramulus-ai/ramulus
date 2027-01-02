@@ -1,4 +1,4 @@
-export { restrictedPluginBuild as storeBuild } from "@ramulus/core";
+export { remotePluginBuild, restrictedPluginBuild as storeBuild } from "@ramulus/core";
 
 // Navigation is fixed by the client build. Only the Host can authorize execution.
 export function hasPluginPreview(distribution: string, version: string, privateBuild: boolean, dev: boolean) {

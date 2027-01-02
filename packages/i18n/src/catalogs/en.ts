@@ -13732,6 +13732,12 @@ export const en: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Experimental",
   "plugins.scriptsPaused": "Plugin scripts are temporarily unavailable. Try again in a moment.",
   "plugins.builtinOnly": "Only built-in plugins are available here.",
+  "plugins.deviceShare": "Share with devices",
+  "plugins.deviceScope":
+    "Paired devices can open this read-only panel for {workspace}. It runs on the Host. Share again after updating.",
+  "plugins.deviceConfirm": "Share {title} with {device}?",
+  "plugins.sharedPanel": "Shared · Read-only · {workspace}",
+  "plugins.noSharedPanels": "No panels shared for {workspace} yet. Share one from Plugins on your computer.",
   "plugins.workspace": "Plugins on this Host",
   "plugins.fromTemplate": "Use a template",
   "plugins.withAgent": "Create a plugin with an Agent",

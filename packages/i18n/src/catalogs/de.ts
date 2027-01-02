@@ -13886,6 +13886,13 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Experimentell",
   "plugins.scriptsPaused": "Plugin-Skripte sind vorübergehend nicht verfügbar. Versuche es gleich noch einmal.",
   "plugins.builtinOnly": "Hier sind nur integrierte Plugins verfügbar.",
+  "plugins.deviceShare": "Mit Geräten teilen",
+  "plugins.deviceScope":
+    "Gekoppelte Geräte können dieses schreibgeschützte Panel für {workspace} öffnen. Es läuft auf dem Host. Nach einem Update erneut teilen.",
+  "plugins.deviceConfirm": "{title} mit {device} teilen?",
+  "plugins.sharedPanel": "Geteilt · Schreibgeschützt · {workspace}",
+  "plugins.noSharedPanels":
+    "Für {workspace} sind noch keine Panels freigegeben. Teile eines unter „Plugins“ auf deinem Computer.",
   "plugins.workspace": "Plugins auf diesem Host",
   "plugins.fromTemplate": "Vorlage verwenden",
   "plugins.withAgent": "Plugin mit einem Agenten erstellen",

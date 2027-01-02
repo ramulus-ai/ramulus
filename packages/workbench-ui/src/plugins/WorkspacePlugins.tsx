@@ -1,5 +1,12 @@
-import { type PluginCatalog, type PluginChangeSlot, type PluginInstallation, storeRanking } from "@ramulus/core";
-import { useCallback, useState } from "react";
+import {
+  type PluginCatalog,
+  type PluginChangeSlot,
+  type PluginInstallation,
+  remotePluginCommand,
+  remotePluginInstallation,
+  storeRanking,
+} from "@ramulus/core";
+import { useCallback, useEffect, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { type Overlays, useOverlays } from "../ui/overlays.tsx";
@@ -12,7 +19,7 @@ import {
   pluginSourceLabel,
   samePluginInstallation,
 } from "./change-routes.ts";
-import { storeBuild } from "./channel.ts";
+import { remotePluginBuild, storeBuild } from "./channel.ts";
 import {
   type PluginTarget,
   samePluginEditor,
@@ -62,7 +69,7 @@ export function UnavailablePlugin({
 // the management list without turning an endless cursor into an endless fetch.
 const catalogBatch = 16;
 
-export function usePluginList(workspaceId: string | null, selectionTool?: string) {
+export function usePluginList(workspaceId: string | null, selectionTool?: string, retirePanel?: () => void) {
   const target = usePluginTarget(workspaceId);
   const [extension, setExtension] = useState<{ target: PluginTarget; pages: number; previous: PluginCatalog }>();
   const more = extension?.target === target ? extension : undefined;
@@ -92,7 +99,12 @@ export function usePluginList(workspaceId: string | null, selectionTool?: string
     },
     [target, more],
   );
-  const projection = usePluginProjection(target, "list", load, ({ events }, current) => {
+  const projection = usePluginProjection(target, "list", load, ({ events, reset }, current) => {
+    if (retirePanel && (reset || events.some((e) => e.type === "plugin.access.changed"))) {
+      // A later grant may include the same version. Never reuse a previously shared frame.
+      retirePanel();
+      return "retire";
+    }
     const changes = events.filter((e) => e.type === "plugin.installation.changed" && e.seq > current.seq);
     // Replacing a selection is a local edit. Suspend the open result even
     // when a new generation is active, before the catalog request returns.
@@ -154,18 +166,25 @@ export async function invoke(
     actionId,
   };
   const refs: string[] = selection ? [selection] : [];
+  const request = { ...scope, input, resourceRefs: refs };
+  if (storeBuild) {
+    const allowed =
+      plugin.origin === "builtin"
+        ? storeRanking(plugin, target.workspaceId) && actionId === "open"
+        : remotePluginBuild &&
+          paths === undefined &&
+          selection === undefined &&
+          remotePluginInstallation(plugin, target.workspaceId) &&
+          remotePluginCommand("plugin.invoke", request);
+    if (!allowed) throw new Error("unsupported_channel");
+  }
   if (!selection && paths) {
     if (!paths.length || paths.length > 1000) throw new Error("quota_exceeded");
     const { handle } = await sendPlugin(target, "plugin.selection", { ...scope, paths });
     if (!handle) throw new Error("scope_changed");
     refs.push(handle);
   }
-  if (
-    storeBuild &&
-    (plugin.origin !== "builtin" || plugin.installationId !== "builtin-changes-ranking" || actionId !== "open")
-  )
-    throw new Error("unsupported_channel");
-  return openedView(target, await sendPlugin(target, "plugin.invoke", { ...scope, input, resourceRefs: refs }));
+  return openedView(target, await sendPlugin(target, "plugin.invoke", request));
 }
 
 function opensScriptPanel(plugin: PluginInstallation, route?: ChangeRoute) {
@@ -319,9 +338,12 @@ function PluginDialog({
   const paths = route && route.scope.slot !== "workspace.panel" ? route.scope.paths : undefined;
   const t = useT();
   const overlays = useOverlays();
+  const shared = remotePluginBuild && plugin.origin === "private";
+  const [retired, setRetired] = useState(false);
   const { target, data, offline, readFailure, refresh } = usePluginList(
     workspaceId,
     text?.replace ? plugin.installationId : undefined,
+    shared ? () => setRetired(true) : undefined,
   );
   const locale = useLocale();
   const owner = useViewOwner(initial);
@@ -348,16 +370,34 @@ function PluginDialog({
     if (trial === "opening" && data && !offline) setTrial("shown");
     else if (trial !== "paused" && (offline || (trial === "shown" && !data))) setTrial("paused");
   }
-  if (!target || !samePluginEditor(target, origin)) return <PluginProblem reason="scope_changed" />;
+  const current = data?.items.find(
+    (p) =>
+      p.workspaceId === plugin.workspaceId && p.installationId === plugin.installationId && p.origin === plugin.origin,
+  );
+  const changedScope = !target || !samePluginEditor(target, origin);
+  const expired =
+    shared &&
+    (retired ||
+      changedScope ||
+      offline ||
+      target.session !== origin.session ||
+      (data &&
+        (!current ||
+          !remotePluginInstallation(current, target.workspaceId) ||
+          current.generation !== plugin.generation ||
+          current.digest !== plugin.digest)));
+  useEffect(() => {
+    if (expired) {
+      owner.clear();
+      setRetired(true);
+    }
+  }, [expired, owner]);
+  if (changedScope || expired) return <PluginProblem reason={offline ? (readFailure ?? "offline") : "scope_changed"} />;
   // Keep the open ranking mounted only for a transient disconnect. A denied
   // read, a different session or a new installation cannot inherit its rows.
   if (offline && (readFailure || !data || view.session !== target.session || !storeRanking(plugin, target.workspaceId)))
     return <PluginProblem reason={readFailure ?? "offline"} refresh={target.online ? refresh : undefined} />;
   if (!data) return <span role="status">{t("common.loading")}</span>;
-  const current = data.items.find(
-    (p) =>
-      p.workspaceId === plugin.workspaceId && p.installationId === plugin.installationId && p.origin === plugin.origin,
-  );
   if (!current || current.status === "removed") return <PluginProblem reason="not_found" />;
   if (current.status !== "active") return <PluginProblem reason={current.status} refresh={refresh} />;
   if (current.origin !== "builtin" && data.safeMode?.enabled)
@@ -435,7 +475,11 @@ function PluginDialog({
   }
   const script = !storeBuild && current.entry === "script";
   const textTool = script && openedText;
-  const source = storeBuild ? null : (
+  const source = shared ? (
+    <span className="plugin-caption">
+      {t("plugins.sharedPanel", { workspace: target.workspaceName ?? target.workspaceId })}
+    </span>
+  ) : storeBuild ? null : (
     <div className="plugin-line">
       <bdi className="plugin-grow plugin-caption">{pluginSourceLabel(t, current)}</bdi>
       {current.origin === "private" && !textTool && target.workspaceName ? (
@@ -559,7 +603,7 @@ function PluginDialog({
         <span role="status">{t("plugins.changedVersion")}</span>
       )}
       {failure && !offline ? <PluginProblem reason={failure} /> : null}
-      {!offline ? (
+      {!offline && !shared ? (
         <div className="plugin-line">
           <button
             type="button"

@@ -13632,6 +13632,13 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Экспериментально",
   "plugins.scriptsPaused": "Скрипты плагинов временно недоступны. Повторите попытку чуть позже.",
   "plugins.builtinOnly": "Здесь доступны только встроенные плагины.",
+  "plugins.deviceShare": "Поделиться с устройствами",
+  "plugins.deviceScope":
+    "На сопряжённых устройствах можно открыть эту панель для {workspace} в режиме чтения. Она работает на Host. После обновления откройте доступ заново.",
+  "plugins.deviceConfirm": "Открыть устройству «{device}» доступ к панели «{title}»?",
+  "plugins.sharedPanel": "Общий доступ · Только чтение · {workspace}",
+  "plugins.noSharedPanels":
+    "Для {workspace} пока нет общих панелей. Откройте доступ в разделе «Плагины» на компьютере.",
   "plugins.workspace": "Плагины на этом Host",
   "plugins.fromTemplate": "Использовать шаблон",
   "plugins.withAgent": "Создать плагин вместе с агентом",

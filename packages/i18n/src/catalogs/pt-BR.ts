@@ -13747,6 +13747,13 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Experimental",
   "plugins.scriptsPaused": "Os scripts dos plugins estão indisponíveis no momento. Tente novamente em instantes.",
   "plugins.builtinOnly": "Apenas plugins integrados estão disponíveis aqui.",
+  "plugins.deviceShare": "Compartilhar com dispositivos",
+  "plugins.deviceScope":
+    "Os dispositivos pareados podem abrir este painel de {workspace} em modo somente leitura. Ele é executado no Host. Compartilhe novamente após atualizar.",
+  "plugins.deviceConfirm": "Compartilhar {title} com {device}?",
+  "plugins.sharedPanel": "Compartilhado · Somente leitura · {workspace}",
+  "plugins.noSharedPanels":
+    "Ainda não há painéis compartilhados para {workspace}. Compartilhe um em Plugins no computador.",
   "plugins.workspace": "Plugins deste Host",
   "plugins.fromTemplate": "Usar um modelo",
   "plugins.withAgent": "Criar um plugin com um agente",

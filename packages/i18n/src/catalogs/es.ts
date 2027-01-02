@@ -13862,6 +13862,13 @@ export const es: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Experimental",
   "plugins.scriptsPaused": "Los scripts de los complementos no están disponibles. Inténtalo de nuevo en un momento.",
   "plugins.builtinOnly": "Aquí solo están disponibles los complementos integrados.",
+  "plugins.deviceShare": "Compartir con dispositivos",
+  "plugins.deviceScope":
+    "Los dispositivos vinculados pueden abrir este panel de solo lectura de {workspace}. Se ejecuta en el Host. Vuelve a compartirlo tras actualizarlo.",
+  "plugins.deviceConfirm": "¿Compartir {title} con {device}?",
+  "plugins.sharedPanel": "Compartido · Solo lectura · {workspace}",
+  "plugins.noSharedPanels":
+    "Aún no hay paneles compartidos para {workspace}. Comparte uno desde Complementos en tu ordenador.",
   "plugins.workspace": "Plugins de este Host",
   "plugins.fromTemplate": "Usar una plantilla",
   "plugins.withAgent": "Crear un plugin con un agente",

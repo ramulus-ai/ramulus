@@ -13367,6 +13367,12 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "실험적 기능",
   "plugins.scriptsPaused": "플러그인 스크립트를 일시적으로 사용할 수 없습니다. 잠시 후 새로고침하세요.",
   "plugins.builtinOnly": "여기서는 내장 플러그인만 사용할 수 있습니다.",
+  "plugins.deviceShare": "기기와 공유",
+  "plugins.deviceScope":
+    "페어링된 기기에서 {workspace}의 읽기 전용 패널을 열 수 있습니다. 플러그인은 Host에서 실행됩니다. 업데이트 후 다시 공유하세요.",
+  "plugins.deviceConfirm": "{title}을(를) {device}와 공유할까요?",
+  "plugins.sharedPanel": "공유됨 · 읽기 전용 · {workspace}",
+  "plugins.noSharedPanels": "{workspace}에 아직 공유된 패널이 없습니다. 컴퓨터의 플러그인에서 패널을 공유하세요.",
   "plugins.workspace": "이 Host의 플러그인",
   "plugins.fromTemplate": "템플릿으로 만들기",
   "plugins.withAgent": "Agent와 함께 플러그인 만들기",

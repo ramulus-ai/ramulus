@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
+import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { Automations } from "./Automations.tsx";
 import { storeBuild } from "./channel.ts";
 import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
@@ -78,7 +79,7 @@ export function InstallationDetails({
         event.type === "plugin.access.changed" ||
         (event.type === "plugin.installation.changed" &&
           event.resourceId === installationId &&
-          current.data.automation?.actionIds.length === 0) ||
+          (!!current.data.deviceAccess || current.data.automation?.actionIds.length === 0)) ||
         (event.type === "plugin.draft.changed" &&
           event.resourceId === installationId &&
           event.revision !== current.data.authoring?.latestRevision),
@@ -119,6 +120,42 @@ export function InstallationDetails({
   const canCopy = installed && (draft?.agentId || installed.revision !== draft?.latestRevision);
   const version = (n: number) => t("plugins.revision", { n: n.toLocaleString(locale) });
   const stale = busy || snapshot?.id !== refreshId;
+  const access =
+    !storeBuild && target.operator && target.workspaceId !== PLUGIN_HOME && item.origin === "private"
+      ? data.deviceAccess
+      : undefined;
+  const shareScope = access ? t("plugins.deviceScope", { workspace: target.workspaceName ?? target.workspaceId }) : "";
+  const share = (deviceId: string, name: string, enabled: boolean) => {
+    if (!access || stale || !target.online) return;
+    void perform(async () => {
+      if (
+        enabled &&
+        !(await overlays.confirm({
+          title: t("plugins.deviceConfirm", { title: item.title, device: name }),
+          body: shareScope,
+          ok: t("host.invite.share"),
+          focusCancel: true,
+          signal: target.session,
+        }))
+      )
+        return;
+      if (!active.current || target.session.aborted) return;
+      try {
+        const receipt = await sendPlugin(target, "plugin.device.access", {
+          ...scope,
+          digest: item.digest,
+          binding: access.binding,
+          deviceId,
+          enabled,
+        });
+        if (receipt.installationId !== installationId || receipt.generation !== String(generation))
+          throw Error("outcome_unknown");
+      } finally {
+        // The Host binds every change to the displayed version and the entire list of grants.
+        if (active.current) reload((i) => i + 1);
+      }
+    });
+  };
   const copyInstalled = () => {
     if (!draft || !installed || !openDraft || stale) return;
     void perform(async () => {
@@ -242,6 +279,27 @@ export function InstallationDetails({
           {t("plugins.missingActions")}{" "}
           <bdi>{new Intl.ListFormat(locale).format(data.installation.unavailableActions)}</bdi>
         </span>
+      ) : null}
+      {access?.devices.length ? (
+        <Disclosure variant="section" summary={t("plugins.deviceShare")} bodyClassName="plugin-stack">
+          <span className="plugin-caption">{shareScope}</span>
+          <WizardToggleList>
+            {access.devices.map((device) => {
+              const duplicate = access.devices.some((other) => other.id !== device.id && other.name === device.name);
+              const name = duplicate ? `${device.name} · ${device.id.slice(-8)}` : device.name;
+              return (
+                <WizardToggleRow
+                  key={device.id}
+                  icon="phone"
+                  title={name}
+                  checked={device.enabled}
+                  disabled={stale || !target.online}
+                  onChange={(enabled) => share(device.id, name, enabled)}
+                />
+              );
+            })}
+          </WizardToggleList>
+        </Disclosure>
       ) : null}
       {!storeBuild && target.operator && data.automation ? (
         <Automations

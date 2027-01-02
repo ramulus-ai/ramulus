@@ -7,6 +7,8 @@ import {
   type PluginRun,
   pluginPageContent,
   pluginPageFallback,
+  remotePluginInstallation,
+  remotePluginRun,
   storeRanking,
   storeRankingRun,
 } from "@ramulus/core";
@@ -14,7 +16,7 @@ import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
-import { storeBuild } from "./channel.ts";
+import { remotePluginBuild, storeBuild } from "./channel.ts";
 import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
 import { ModelOutcome, ModelReview } from "./ModelReview.tsx";
 import { InlineAnnotation, type OpenPanelAction, type PanelLinks, panelLinks } from "./PanelLinks.tsx";
@@ -893,6 +895,26 @@ export function PluginRunView({
         <PluginView frame={prior.frame} builtin disabled onInput={() => {}} />
       </div>
     );
+  if (
+    storeBuild &&
+    data &&
+    !offline &&
+    (installed?.origin === "private" || data.installationId !== "builtin-changes-ranking")
+  ) {
+    if (
+      !remotePluginBuild ||
+      !installed ||
+      !remotePluginInstallation(installed, target.workspaceId) ||
+      data.installationId !== installed.installationId ||
+      data.generation !== installed.generation ||
+      !remotePluginRun(data, target.workspaceId, runId)
+    )
+      return <PluginProblem reason="scope_changed" />;
+    if (data.diagnostic) return <PluginProblem reason={data.diagnostic.code} retryAt={data.diagnostic.retryAt} />;
+    if (data.frame) return <PluginView frame={data.frame} builtin={false} disabled onInput={() => {}} />;
+    if (data.status === "queued" || data.status === "running") return <span role="status">{t("common.loading")}</span>;
+    return <PluginProblem reason="unavailable" />;
+  }
   if (!storeBuild && measurement && data && !offline) {
     if (
       data.runId !== runId ||

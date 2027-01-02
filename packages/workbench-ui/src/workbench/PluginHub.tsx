@@ -1,9 +1,9 @@
-import { PLUGIN_HOME, type PluginDraft, type Workspace } from "@ramulus/core";
+import { PLUGIN_HOME, type PluginDraft, remotePluginInstallation, type Workspace } from "@ramulus/core";
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { pluginCopyId, pluginSourceLabel } from "../plugins/change-routes.ts";
-import { storeBuild } from "../plugins/channel.ts";
+import { remotePluginBuild, storeBuild } from "../plugins/channel.ts";
 import { sendPlugin, useDraftSupport, usePluginMutation } from "../plugins/connection.ts";
 import { InstallationDetails } from "../plugins/InstallationDetails.tsx";
 import { PinChangeView } from "../plugins/PinnedChangeView.tsx";
@@ -202,7 +202,16 @@ export function PluginHub({
     retry();
     if (data?.items.some((item) => item.unavailable === "isolation_unavailable")) refresh();
   };
-  const builtinsOnly = data?.items.every((item) => item.origin === "builtin") && !data.retained?.length;
+  const catalog = data?.items.filter(
+    (item) =>
+      !storeBuild ||
+      item.origin === "builtin" ||
+      (remotePluginBuild && remotePluginInstallation(item, target.workspaceId)),
+  );
+  const builtinsOnly = catalog?.every((item) => item.origin === "builtin") && !data?.retained?.length;
+  const workspace = target.workspaceName ?? target.workspaceId;
+  const sharedEmpty =
+    remotePluginBuild && hasExecutionTarget && builtinsOnly ? t("plugins.noSharedPanels", { workspace }) : "";
   const activeSection = author && (section !== "discover" || browse) ? section : "installed";
   const select = (next: Section, id: string | null = null, returnPosition: number | null = null) => {
     focusInstallation.current = null;
@@ -271,9 +280,13 @@ export function PluginHub({
   const titles = new Set<string>();
   const seen = new Set<string>();
   const repeats = new Set<string>();
-  const rows = data?.items.map((item) => {
+  const rows = catalog?.map((item) => {
     const title = pluginTitle(t, item.origin, item.title);
-    const source = storeBuild ? "" : pluginSourceLabel(t, item, false);
+    const source = !storeBuild
+      ? pluginSourceLabel(t, item, false)
+      : item.origin === "private"
+        ? t("plugins.sharedPanel", { workspace })
+        : "";
     titles.add(title.normalize("NFKC").toLowerCase());
     const key = JSON.stringify([title, source]).normalize("NFKC").toLowerCase();
     if (seen.has(key)) repeats.add(key);
@@ -332,11 +345,12 @@ export function PluginHub({
           <PluginProblem reason="unavailable" refresh={retry} />
         ) : null}
         {builtinsOnly &&
+        (!sharedEmpty || !!catalog?.length) &&
         !offline &&
         !safety?.enabled &&
         !retryScripts &&
         (storeBuild || !manage || (support && !author)) ? (
-          <span className="plugin-caption">{t("plugins.builtinOnly")}</span>
+          <span className="plugin-caption">{sharedEmpty || t("plugins.builtinOnly")}</span>
         ) : null}
         {offline || failure ? (
           <PluginProblem
@@ -398,7 +412,7 @@ export function PluginHub({
                 onChange={setIdea}
               />
             ) : null}
-            {data.items.length + (data.retained?.length ?? 0) > 4 || titles.size < data.items.length || query ? (
+            {rows && (rows.length + (data.retained?.length ?? 0) > 4 || titles.size < rows.length || query) ? (
               <input
                 className="input"
                 type="search"
@@ -411,7 +425,7 @@ export function PluginHub({
             {!items?.length && !retained?.length && !data.cursor && !offline ? (
               <div className="plugin-hub-empty" role="status">
                 <Icon name="puzzle" />
-                {t(needle ? "library.noMatches" : "plugins.empty")}
+                {needle ? t("library.noMatches") : sharedEmpty || t("plugins.empty")}
               </div>
             ) : null}
             <div className="plugin-hub-list">
@@ -487,7 +501,7 @@ export function PluginHub({
                 ))}
               {items?.map(({ item, title, source, key }) => {
                 const { installationId, generation, origin, status } = item;
-                const byline = repeats.has(key) ? pluginSourceLabel(t, item) : source;
+                const byline = repeats.has(key) ? [source, pluginCopyId(installationId)].join(" · ") : source;
                 const label = item.sourceCredit || repeats.has(key) ? [title, byline].join(" · ") : title;
                 const active = status === "active";
                 const isExpanded = expanded === installationId;
@@ -515,7 +529,7 @@ export function PluginHub({
                         {manage ? <Icon name="chev" cls="sm" /> : null}
                       </span>
                       <span className="plugin-caption">
-                        {!storeBuild && <bdi>{byline}</bdi>}
+                        {byline && <bdi>{byline}</bdi>}
                         {origin === "builtin" && !manage ? <span>{t("plugins.read")}</span> : null}
                         {status === "disabled" ? <span>{t("plugins.inactive")}</span> : null}
                       </span>
