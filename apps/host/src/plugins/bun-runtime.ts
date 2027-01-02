@@ -15,6 +15,7 @@ import {
 } from "../application/plugins/trusted-runtime.ts";
 import { localBun, release, resolveBun, verify } from "./bun-install.ts";
 import { BunProcess } from "./bun-process.ts";
+import { pluginNode } from "./darwin-sandbox.ts";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 type Waiting = {
@@ -44,12 +45,17 @@ type Options = {
   workspace: (workspace: string) => string;
   idleMs?: number;
 };
-export async function prepareBun(mode?: "start" | "doctor" | "desktop") {
-  // A private Desktop always uses the sibling of its signed Node. A damaged
-  // bundle must never silently pick up a different runtime from the account.
-  const binary =
-    mode === "desktop" ? join(dirname(process.execPath), "bun") : mode ? await resolveBun(mode) : localBun();
-  if (!mode || mode === "desktop") await verify(binary);
+export async function prepareBun(mode?: "start" | "doctor" | "desktop" | "nightly") {
+  let binary: string;
+  if (mode === "start" || mode === "doctor") {
+    binary = await resolveBun(mode);
+  } else {
+    // Desktop builds only trust the Bun shipped beside their signed Node.
+    // Nightly's plugin Node is separate from the process running the Host.
+    const node = mode === "nightly" ? pluginNode() : process.execPath;
+    binary = mode ? join(dirname(node), "bun") : localBun();
+    await verify(binary);
+  }
   const bytes = release.bytes;
   const principal = String(userInfo().uid);
   const identity = { version: release.version, digest: release.digest, bytes, principal };

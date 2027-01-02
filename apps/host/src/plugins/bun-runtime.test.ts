@@ -1,12 +1,41 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { restartDelay, ServiceStopped, TrustedRuntimeCooldown } from "../application/plugins/trusted-runtime.ts";
+import * as installer from "./bun-install.ts";
 import { BunReply } from "./bun-reply.ts";
 import { prepareBun } from "./bun-runtime.ts";
+import { pluginNode } from "./darwin-sandbox.ts";
 import { createPortableBuilder, readScriptArtifact } from "./portable-builder.ts";
 import { supportsDarwinRuntime } from "./quickjs-runner.ts";
+
+vi.mock(import("./darwin-sandbox.ts"), async (original) => ({
+  ...(await original()),
+  pluginNode: vi.fn(() => process.execPath),
+}));
+
+it("verifies only the bundled Bun next to each Desktop's Node and never falls back on failure", async () => {
+  const directory = join(tmpdir(), "Nightly Runtime");
+  vi.mocked(pluginNode).mockReturnValue(join(directory, "node"));
+  const verify = vi.spyOn(installer, "verify").mockResolvedValue(installer.release.bytes);
+  const resolve = vi.spyOn(installer, "resolveBun").mockResolvedValue("cache");
+  const local = vi.spyOn(installer, "localBun").mockReturnValue("local");
+  try {
+    await prepareBun("nightly");
+    expect(verify).toHaveBeenCalledExactlyOnceWith(join(directory, "bun"));
+    verify.mockRejectedValueOnce(Error("digest_mismatch"));
+    await expect(prepareBun("nightly")).rejects.toThrow("digest_mismatch");
+    expect(verify).toHaveBeenNthCalledWith(2, join(directory, "bun"));
+    await prepareBun("desktop");
+    expect(verify).toHaveBeenNthCalledWith(3, join(dirname(process.execPath), "bun"));
+    expect(resolve).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalled();
+  } finally {
+    vi.mocked(pluginNode).mockReset();
+    vi.restoreAllMocks();
+  }
+});
 
 const hostSource = `import {defineHost,schema} from "ramulus";
 import {basename} from "node:path";
