@@ -55,10 +55,13 @@ interface AcceptEnvStateSlice {
 
 const APP_ID = "dev.ramulus.mobile";
 const ANDROID_DEBUG_APP_ID = "dev.ramulus.mobile.debug";
+const ANDROID_NIGHTLY_APP_ID = "dev.ramulus.mobile.nightly";
+const ANDROID_NIGHTLY_DEBUG_APP_ID = "dev.ramulus.mobile.nightly.debug";
 const ANDROID_MAIN_ACTIVITY_CLASS = "dev.ramulus.mobile.MainActivity";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const mobileDir = resolve(repoRoot, "apps/mobile");
 const defaultDebugApk = resolve(mobileDir, "android/app/build/outputs/apk/debug/app-debug.apk");
+const nightlyDebugApk = resolve(mobileDir, "android/app/build/outputs/apk/nightly/debug/app-nightly-debug.apk");
 const defaultReleaseApk = resolve(mobileDir, "android/app/build/outputs/apk/release/app-release-unsigned.apk");
 const androidBuildScript = resolve(mobileDir, "scripts/build-android.ts");
 const iosProjectDir = resolve(mobileDir, "ios/App");
@@ -68,6 +71,7 @@ const BOOLEAN_FLAGS = new Set([
   "help",
   "headless",
   "release",
+  "nightly",
   "skip-web-build",
   "clear-data",
   "interactive",
@@ -89,8 +93,8 @@ function usage(): string {
     "  build         Build `@ramulus/mobile` debug/release APK (Android) or unsigned Simulator .app (iOS)",
     "  install       Install built APK or Simulator .app onto the target simulator/emulator",
     "  launch        Launch `dev.ramulus.mobile` (optionally `--clear-data` or `--url <deep-link>`)",
-    "  connect       Bridge a `pnpm accept:env` Host to the simulator (`adb reverse` + loopback `ramulus://invite#...`)",
-    "  open-url      Open a `ramulus://...` deep link in the simulator/emulator",
+    "  connect       Bridge a `pnpm accept:env` Host using the target app's invite scheme",
+    "  open-url      Open a deep link in the simulator/emulator",
     "  screenshot       Capture PNG screenshot to `--output <path>`",
     "  ui-tree          Dump Android UI hierarchy (`--interactive`) or iOS Simulator AX tree (via outer `ramulus computer`)",
     "  tap              Tap `<x> <y>` (Android pixel coords; iOS normalized 0..1, window px, or `--token <ax-token>` via `ramulus computer`)",
@@ -107,7 +111,8 @@ function usage(): string {
     "Common options:",
     "  --platform <android|ios>   Target mobile platform",
     "  --device <id-or-name>      AVD name / adb serial (Android) or UDID / simulator name (iOS)",
-    "  --app-id <id>              Override Android package / iOS bundle ID (auto-detects dev.ramulus.mobile.debug vs dev.ramulus.mobile)",
+    "  --app-id <id>              Override Android package / iOS bundle ID (use dev.ramulus.mobile.nightly.debug for Nightly Debug)",
+    "  --nightly                  Build Android Nightly Debug with the Nightly build metadata",
     "  --avd-home <dir>           Isolated Android AVD root (auto-creates a clean phone AVD if needed; never mutates ~/.android/avd)",
     "  --timeout <duration>       iOS launch budget for lookup and launch (default 2m, e.g. 90s, 4m)",
     "  --json                     Emit structured JSON output",
@@ -986,12 +991,15 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
   const json = boolFlag(parsed.flags, "json");
   const platform = requirePlatform(parsed.flags);
   const isRelease = boolFlag(parsed.flags, "release");
+  const nightly = boolFlag(parsed.flags, "nightly");
+  if (nightly && (platform !== "android" || isRelease)) throw new Error("--nightly requires an Android debug build.");
   const skipWebBuild = boolFlag(parsed.flags, "skip-web-build");
   const outDir = strFlag(parsed.flags, "out-dir")?.trim();
 
   if (platform === "android") {
     const args = [
       androidBuildScript,
+      ...(nightly ? ["--nightly-debug"] : []),
       ...(isRelease ? ["--release"] : []),
       ...(skipWebBuild ? ["--skip-web-build"] : []),
       ...(outDir ? ["--out-dir", resolve(outDir)] : []),
@@ -1005,10 +1013,17 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
     if (res.status !== 0) {
       throw new Error(`Android build failed: ${(res.stderr || res.stdout || "").slice(-1_500)}`);
     }
-    const apkPath = isRelease ? defaultReleaseApk : defaultDebugApk;
-    emit({ ok: true, platform: "android", variant: isRelease ? "release" : "debug", appPath: apkPath }, json, [
-      `[accept:mobile] Android APK ready: ${apkPath}`,
-    ]);
+    const apkPath = nightly ? nightlyDebugApk : isRelease ? defaultReleaseApk : defaultDebugApk;
+    emit(
+      {
+        ok: true,
+        platform: "android",
+        variant: nightly ? "nightly-debug" : isRelease ? "release" : "debug",
+        appPath: apkPath,
+      },
+      json,
+      [`[accept:mobile] Android APK ready: ${apkPath}`],
+    );
     return;
   }
 
@@ -1100,14 +1115,17 @@ async function cmdInstall(parsed: ParsedFlags): Promise<void> {
     const adbBin = resolveAdbBin();
     if (!adbBin) throw new Error("`adb` binary not found.");
     const serial = resolveBootedAndroidSerial(adbBin, requestedDevice);
-    const apk = resolve(explicitApp ?? defaultDebugApk);
+    const requestedAppId = strFlag(parsed.flags, "app-id")?.trim();
+    const apk = resolve(
+      explicitApp ?? (requestedAppId === ANDROID_NIGHTLY_DEBUG_APP_ID ? nightlyDebugApk : defaultDebugApk),
+    );
     if (!existsSync(apk)) {
       throw new Error(
         `APK not found at ${apk}. Run \`pnpm accept:mobile build --platform android\` or pass --app <path>.`,
       );
     }
     runCmd(adbBin, ["-s", serial, "install", "-r", apk], { timeoutMs: 120_000 });
-    const installedAppId = resolveAndroidAppId(adbBin, serial, strFlag(parsed.flags, "app-id"));
+    const installedAppId = resolveAndroidAppId(adbBin, serial, requestedAppId);
     emit({ ok: true, platform: "android", deviceId: serial, appPath: apk, appId: installedAppId }, json, [
       `[accept:mobile] Installed ${apk} (${installedAppId}) on ${serial}`,
     ]);
@@ -1147,6 +1165,8 @@ function resolveAndroidAppId(adbBin: string, serial: string, explicitAppId?: str
       .filter(Boolean);
     if (pkgs.includes(ANDROID_DEBUG_APP_ID)) return ANDROID_DEBUG_APP_ID;
     if (pkgs.includes(APP_ID)) return APP_ID;
+    if (pkgs.includes(ANDROID_NIGHTLY_DEBUG_APP_ID)) return ANDROID_NIGHTLY_DEBUG_APP_ID;
+    if (pkgs.includes(ANDROID_NIGHTLY_APP_ID)) return ANDROID_NIGHTLY_APP_ID;
   }
   return ANDROID_DEBUG_APP_ID;
 }
@@ -1272,6 +1292,13 @@ async function cmdLaunch(parsed: ParsedFlags): Promise<void> {
   ]);
 }
 
+export function mobileInvitationLink(platform: MobilePlatform, appId: string | undefined, invitation: string): string {
+  const payload = invitation.startsWith("ramulus-invite:") ? invitation.slice("ramulus-invite:".length) : invitation;
+  const nightly =
+    platform === "android" && (appId === ANDROID_NIGHTLY_APP_ID || appId === ANDROID_NIGHTLY_DEBUG_APP_ID);
+  return `${nightly ? "ramulus-nightly" : "ramulus"}://invite#${payload}`;
+}
+
 async function cmdConnect(parsed: ParsedFlags): Promise<void> {
   const json = boolFlag(parsed.flags, "json");
   const platform = requirePlatform(parsed.flags);
@@ -1294,11 +1321,13 @@ async function cmdConnect(parsed: ParsedFlags): Promise<void> {
   }
 
   const reversedPorts: number[] = [];
+  let appId = strFlag(parsed.flags, "app-id");
   let deviceId: string;
   if (platform === "android") {
     const adbBin = resolveAdbBin();
     if (!adbBin) throw new Error("`adb` binary not found.");
     deviceId = resolveBootedAndroidSerial(adbBin, requestedDevice);
+    appId = resolveAndroidAppId(adbBin, deviceId, appId);
     const portsToReverse = [
       target.hostPort,
       ...(state.webPort && targetName === "primary" ? [state.webPort] : []),
@@ -1323,11 +1352,10 @@ async function cmdConnect(parsed: ParsedFlags): Promise<void> {
   };
   const invitation = inviteJson.data?.invitation;
   if (!invitation) throw new Error(`Target Host at ${target.hostUrl} did not return a signed invitation`);
-  const payload = invitation.startsWith("ramulus-invite:") ? invitation.slice("ramulus-invite:".length) : invitation;
-  const deepLink = `ramulus://invite#${payload}`;
+  const deepLink = mobileInvitationLink(platform, appId, invitation);
 
   if (shouldOpen) {
-    openUrlOnDevice(platform, deviceId, deepLink, strFlag(parsed.flags, "app-id"));
+    openUrlOnDevice(platform, deviceId, deepLink, appId);
   }
 
   emit(
@@ -1535,7 +1563,7 @@ interface AndroidWebViewConnection {
   cleanup: () => void;
 }
 
-function discoverAndroidWebViewSocket(
+export function discoverAndroidWebViewSocket(
   adbBin: string,
   serial: string,
   explicitAppId?: string,
@@ -1565,7 +1593,7 @@ function discoverAndroidWebViewSocket(
     );
   }
   const preferred = appPids.length > 0 ? sockets.find((s) => appPids.includes(s.pid)) : undefined;
-  const chosen = preferred ?? sockets[0];
+  const chosen = preferred ?? (explicitAppId?.trim() ? undefined : sockets[0]);
   if (!chosen) {
     throw new Error(`No Android Debug WebView CDP socket found for ${appId} on ${serial}`);
   }

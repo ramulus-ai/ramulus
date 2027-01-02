@@ -1201,6 +1201,16 @@ button.mob-title-btn:active {
   padding: 0 4px;
 }
 
+.mob-title-static:has(> .pill) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.mob-title-static > .pill {
+  min-width: 0;
+  font-weight: var(--weight-medium);
+}
+
 .mob-detail-acts {
   display: inline-flex;
   align-items: center;

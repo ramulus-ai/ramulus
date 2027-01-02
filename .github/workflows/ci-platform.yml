@@ -45,6 +45,10 @@ jobs:
       - name: Verify native SQLite WAL and ConPTY smoke
         timeout-minutes: 3
         run: node scripts/ci/smoke-platform.mjs
+      - name: Exercise the staged plugin runtimes on Windows
+        if: contains(github.event.pull_request.labels.*.name, 'test-cross-platform')
+        timeout-minutes: 6
+        run: RAMULUS_STAGE_PLUGIN_BUN=download node --test scripts/ci/desktop-clients.test.mjs
       - name: Exercise Host CLI shims, Git, ConPTY and restart on Windows
         timeout-minutes: 12
         run: node scripts/ci/smoke-windows-cli.mjs
@@ -148,6 +152,10 @@ jobs:
       - name: Verify native SQLite WAL and PTY smoke
         timeout-minutes: 3
         run: node scripts/ci/smoke-platform.mjs
+      - name: Exercise the staged plugin runtimes on macOS
+        if: contains(github.event.pull_request.labels.*.name, 'test-cross-platform')
+        timeout-minutes: 6
+        run: RAMULUS_STAGE_PLUGIN_BUN=download node --test scripts/ci/desktop-clients.test.mjs
       - name: Run launcher tests on macOS
         run: node --test scripts/npm/launcher/*.test.mjs
       - name: Verify account discovery, launch, routing and recovery

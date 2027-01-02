@@ -253,10 +253,12 @@ export async function buildHost({
   try {
     if (!runtime) await stage(root, source, version, privatePlugins, experimentalPlugins);
     copyRuntime(source, dir, version, privatePlugins, experimentalPlugins);
-    if (privatePlugins || experimentalPlugins) {
+    if (experimentalPlugins) {
+      const { stageNightlyPluginFiles } = await import("./plugin-files.mjs");
+      await stageNightlyPluginFiles(root, dir, process.env.RAMULUS_STAGE_PLUGIN_BUN);
+    } else if (privatePlugins) {
       const { stagePluginFiles } = await import("./plugin-files.mjs");
-      // Release builds use the embedded public index, never a checkout's optional snapshot.
-      await stagePluginFiles(root, dir, { includeSnapshot: privatePlugins });
+      await stagePluginFiles(root, dir);
     }
     const dependencies = {};
     for (const name of ["better-sqlite3", "node-pty"])
@@ -326,6 +328,9 @@ export async function buildHost({
         path === join(dir, "cli/main.mjs") ||
         entry.name === "spawn-helper" ||
         dirname(path) === join(dir, "runtimes/bin") ||
+        (experimentalPlugins &&
+          dirname(path) === join(dir, "host/plugin-runtime") &&
+          /^(?:bun|node)(?:\.exe)?$/.test(entry.name)) ||
         (computerFile !== null && path === join(dir, computerFile));
       chmodSync(path, exec ? 0o755 : 0o644);
     }

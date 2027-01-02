@@ -5288,7 +5288,7 @@ export function createApp(
       throw new CommandError("agent_scope_forbidden", "Plugin session changed");
   };
   // A paired credential authenticates the device but cannot prove its distribution.
-  // New routes stay private until explicitly included in the built-in view's protocol.
+  // Shared panels use only the catalog, run and change projections.
   const pluginReader = (c: Context<HostEnv>, surface?: "catalog" | "run" | "changes") => {
     c.header("cache-control", "no-store");
     const access = c.get("access");
@@ -5309,16 +5309,17 @@ export function createApp(
   const runtimeReader = async (c: Context<HostEnv>, surface?: "catalog") => {
     const { id, workspace } = pluginReader(c, surface);
     const access = c.get("access");
-    if (
-      access?.actorKind !== "device" &&
-      (!access?.agentPrincipal || !host.pluginService.restrictedAgent(id, workspace))
-    ) {
-      const ready = host.pluginService.prepareRuntime(surface ? workspace : undefined);
-      if (ready) {
-        await ready;
-        checkPluginSession(c);
-        return pluginReader(c, surface);
-      }
+    if (access?.agentPrincipal && host.pluginService.restrictedAgent(id, workspace)) return { id, workspace };
+    const ready =
+      access?.actorKind === "device"
+        ? surface === "catalog" &&
+          c.req.query("remoteViews") === "1" &&
+          host.pluginService.prepareDevicePanels(id, workspace)
+        : host.pluginService.prepareRuntime(surface ? workspace : undefined);
+    if (ready) {
+      await ready;
+      checkPluginSession(c);
+      return pluginReader(c, surface);
     }
     return { id, workspace };
   };
@@ -5360,6 +5361,7 @@ export function createApp(
     const nodes = c.req.query("viewNodes");
     return {
       actionDocs: c.req.query("actionDocs") === "1",
+      remoteViews: c.req.query("remoteViews") === "1",
       extensions: c.req.query("extensions") === "1",
       textActions: true,
       restoreStatus: true,

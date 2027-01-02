@@ -43,7 +43,7 @@ export function PluginsHome() {
       </div>
     );
   }
-  // A paired device may only read the built-in catalog in a granted workspace.
+  // A paired device can read only the projected catalog in a granted workspace.
   const device = source?.connection === "live" && source.capabilities;
   const blocked =
     device && !device.includes("read")

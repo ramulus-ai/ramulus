@@ -191,7 +191,7 @@ export function Diagnostics({
     <div className="plugin-stack">
       {data.recent ? (
         <Disclosure
-          variant="card"
+          variant="section"
           summary={t("plugins.recent")}
           onToggle={(show) => {
             setExpanded(show);
@@ -220,7 +220,7 @@ export function Diagnostics({
       ) : null}
       <div className="plugin-line">
         <button
-          className="btn xs"
+          className="btn sm ghost"
           type="button"
           aria-expanded={open}
           onClick={() => {

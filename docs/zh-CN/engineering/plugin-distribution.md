@@ -6,11 +6,35 @@
 
 ## Nightly 实验功能
 
-首批只向 Nightly 开放。Stable、Beta 和商店客户端隐藏入口，正式版和 Beta Host 关闭插件接口、命令、事件和 Agent 指南。桌面内置 Host 和其他普通 Nightly Host 只提供内置改动排行。Nightly Android 直装包即使配对了支持脚本的 Host，也仅能使用内置能力。
+以下直接分发的 Nightly 构建提供实验性 TypeScript 插件。正式版、Beta 和商店客户端隐藏入口，正式版和 Beta Host 关闭插件接口、命令、事件和 Agent 指南。Nightly Host 保留内置改动排行。Android Nightly 直装包还可展示 Host 本机操作者明确共享的只读面板。下表列出构建目标，各目标的原生验收和发行证据分开记录。
 
-要体验完整的本地草稿流程，下载 Apple 芯片 Mac 的 **Nightly 独立 Host**。使用签名的独立 Node 24.22.2 和 Darwin 27.3.0。在安装目录运行 `node start.mjs` 即可。Host 首次通过隔离检查后默认开启 TypeScript 创作。需要提前诊断时可运行 `node start.mjs doctor --plugin-scripts`。在另一终端运行 `node start.mjs pair`，从该 Host 的同源网页进入「插件」。可以用模板或 Agent 创建草稿，在样例上预览，核对权限后安装。推荐列表使用固定索引，选择具体源码时才需要下载。个人 GitHub 同步默认关闭。
+| Host 平台 | 桌面 Nightly | 独立 Nightly Host |
+| --- | --- | --- |
+| macOS，Apple 芯片或 Intel | 支持 | 支持 |
+| Windows x64 | 支持 | 支持 |
+| Linux x64，glibc | 支持 | 支持，含便携包 |
+| Linux ARM64，glibc | 无桌面发行包 | 支持，含便携包 |
 
-只有需要系统工具时，才按[启动器说明](../../../scripts/npm/host/README.zh-CN.md#apple-芯片上的本地插件构建)准备固定版本的 Bun，并用 `serve --plugin-scripts --plugin-connectors=bun` 启动。每个版本仍需本机操作员确认。隔离检查失败时仍可使用内置功能。本次只想使用内置插件时，用 `serve --no-plugin-scripts` 启动。在同一配置目录正常重启后即可打开原草稿。客户端标记和运行时环境变量不能为普通安装包增加脚本执行能力。
+**桌面端。** 打开「插件」，用模板或 Agent 创建草稿，预览样例，核对权限后安装。Host 由 Electron 管理。随包 Host 和桌面端管理的兼容 Host 补丁均使用应用内的插件程序。需要只读组织目录时，按下表填写 Nightly 配置目录（默认 `~/.ramulus-nightly`）内的 `plugin-directory.json` 并重启。
+
+**独立 Host。** 进入解压后的 Host 目录运行 `node start.mjs`。在另一终端运行 `node start.mjs pair`，通过配对后的同源浏览器打开「插件」。Linux 便携包将命令中的 `node start.mjs` 换成 `./ramulus-host-nightly`。前台和受管启动均在首次检查通过后开启创作。诊断与连接器选项见[启动器说明](../../../scripts/npm/host/README.zh-CN.md#nightly-实验功能)。
+
+两种发行包均包含 TypeScript、QuickJS/Wasm 和 `host/plugin-runtime/` 下的插件专用 Node 24.22.2 与 Bun 1.4.2（Windows 下为 `node.exe` 和 `bun.exe`）。启动时无需下载插件运行时，也不会改用系统或缓存里的 Bun。社区列表使用随包固定索引，获取选中的社区源码仍需联网。
+
+两种发行包默认请求 `github`、`providers` 和 `bun`。账号、个人 GitHub 同步和外部操作仍需单独配置或批准。`host.full` 工具拥有运行 Host 的系统账号权限。只有本机操作者能在执行工作区确认信任某个版本，并逐项授权给每个 Agent。同一信任组内的工具共用一个 Bun 进程。
+
+**Android Nightly 直装包。** 配对设备并授予工作区读取权限。在 Host 上展开已安装插件的详情，选择「共享给设备」，核对设备和工作区后确认。手机在该工作区打开「更多 → 插件」。每次打开共享面板，Host 执行一次获准的 `open` 动作，手机接收只读结果。只有内置排行保留交互控件。手机无法安装插件、编辑源码或使用 Bun。
+
+关闭设备开关即可撤回共享。安装代次变化、进出安全模式或重新配对后都需重新确认。支持插件的旧 Host 和只支持排行的客户端仍可使用内置排行。未提供插件能力的 Host 没有可用的插件动作。权限检查见[配对设备上的只读面板](../architecture/plugins.md#配对设备上的只读面板)。
+
+### 运行时检查与恢复
+
+构建时校验原生架构、程序摘要、版本和许可证。首次需要脚本时验证启动程序、检查隔离限制，再编译并运行固定样例。普通插件代码在 QuickJS/Wasm 中执行，受信编译器与执行环境的启动程序使用受限的 Node 进程。
+
+- **macOS** 校验上游签名并使用 `sandbox-exec`。独立探针确认系统拒绝读取许可范围外的文件元数据、创建进程和监听回环端口。
+- **Windows 和 Linux** 核对 Node 固定摘要，清空工作进程环境，限制可加载模块并启用 Node 权限。探针检查文件系统和进程限制，验证网络模块无法导入。仅靠 Node 权限无法隔离套接字，不受信任的插件代码由 QuickJS/Wasm 隔离。
+
+独立包可用 `node start.mjs doctor --plugin-scripts` 查看检查结果，用 `node start.mjs plugin-bun` 查看随包 Bun。脚本检查失败时保留草稿和内置功能。仅 Bun 检查失败时仍可运行普通脚本。若运行时文件缺失或损坏，请保留原配置目录，重新安装对应的 Nightly 包并重启 Host。Nightly 拒绝导入或下载 Bun 的命令。独立 Host 可用 `node start.mjs serve --no-plugin-scripts` 临时只启用内置功能，在同一配置目录正常重启后即可恢复。
 
 ## 本地使用与 GitHub 分发
 
@@ -22,7 +46,7 @@
 | 推荐插件 | 浏览独立仓库 `ramulus-ai/community-plugins` 的快照，复制成草稿试用。 | Host 分开刷新元数据和下载选中的包。安装与升级均需另行确认。 |
 | 独立作者 | 粘贴带完整 40 位提交的公开 GitHub 文件或目录链接，先看目标再获取。 | Host 匿名读取指定树并校验文件对象，拒绝跳转、归属变化和不完整结果。此操作不会将插件加入推荐目录。 |
 | 个人同步 | 主动打开同步，通过本机 `gh` 账号选择本人私库。需要时确认创建 `ramulus-plugins`，逐个选择参与同步的草稿。 | 推送、拉取或恢复历史前比较文件。分支变化或写入结果不明时先核对。离线也可以本地解绑。 |
-| 组织目录 | 通过检查的源码 Host 启动时，在连接器选项后加 `--plugin-directory=/absolute/config.json`。配置 `sourceId`、`name` 和只读目录的绝对路径 `root`。 | Host 在导入前复查所选文件。目录变化需再次确认。此路径不使用个人 GitHub 凭据。 |
+| 组织目录 | 配置 `sourceId`、`name` 和只读目录的绝对路径 `root`。源码或独立 Host 启动时，在连接器选项后加 `--plugin-directory=/absolute/config.json`。独立包以 `node start.mjs serve --plugin-scripts` 开头。 | Host 在导入前复查所选文件。目录变化需再次确认。此路径不使用个人 GitHub 凭据。 |
 
 各来源使用[同一套限制](../../../packages/core/src/plugins/source-files.ts)。辅助模块、样例、随包依赖和锁均计入 32 个文件、单文件 256 KiB、UTF-8 源码合计 2 MiB 的额度。传输包最多 5 MiB。排除密钥、链接、生成产物与安装脚本。目录条目不会授予[系统权限](../architecture/plugins.md#受信宿主工具)。
 
@@ -50,7 +74,7 @@
 
 ## 本地独立 Host
 
-要在源码目录之外运行私有 Host，可在 macOS ARM64 上构建一个免解包目录。当前验证环境为 Darwin 27.3.0 和带签名的独立 Node 24.22.2。使用仓库规定的工具链、已构建的工作区依赖和独立 Host 固定版本的 uv 与 ripgrep。打包器从构建机或 `RAMULUS_STAGE_RUNTIMES_DIR` 读取这些工具。使用新的输出目录，确保 Web 与 Host 版本一致。
+在 macOS ARM64 上使用带签名的独立 Node 24.22.2 构建可直接运行的私有 Host 目录。使用仓库规定的工具链、已构建的工作区依赖和独立 Host 固定版本的 uv、ripgrep 与 jq。打包器从构建机或 `RAMULUS_STAGE_RUNTIMES_DIR` 读取这些工具。使用新的输出目录，确保 Web 与 Host 版本一致。
 
 ```sh
 VITE_RAMULUS_PRIVATE_PLUGINS=1 VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
@@ -60,7 +84,7 @@ pnpm plugins:host --out /absolute/path/to/private-host
 
 在干净的工作树中跳过快照命令即可只带索引。已有固定快照时会校验并随包放入，校验失败则停止构建。移动时保留整个目录，Host 配置另存。诊断、启动和可选的 Bun 离线安装见[启动说明](../../../scripts/npm/host/README.zh-CN.md#apple-芯片上的本地插件构建)。编译器、类型声明与 QuickJS/Wasm 来自锁定的本地依赖。包里不含 Bun 二进制、账号、已安装插件或授权。
 
-本地构建和符合条件的 Nightly 独立包采用相同的默认行为，适用于 `serve` 和受管启动。受管 Host 以服务进程实际使用的 Node 为准，包管理器选择的版本可能与终端不同。Host 先开始监听，首次需要脚本运行时再执行隔离检查。需要立即检查可运行 `doctor --plugin-scripts`。失败仍保留内置功能。原有的 `serve --plugin-scripts` 命令继续有效。Bun、模型调用和 GitHub 写入动作需要显式开启相应连接器。个人同步由用户单独开启。即使 Bun 已就绪，每个受信版本仍须本机确认。私有构建在两份清单中都有标记，发行打包会拒绝该产物，包括复用预构建私有运行时的情形。这个目录未经分发签名和商店审核。
+私有构建使用运行 Host 的 Node。除终端外，还要核对服务进程实际使用的 Node。可运行 `node start.mjs doctor --plugin-scripts` 诊断。私有构建的 Bun、模型调用和 GitHub 写入动作需显式开启相应连接器。两份清单均含私有标记，发行打包会拒绝这些文件，包括预构建的私有运行时。这个目录未经分发签名和商店审核。
 
 ## 本地 Mac 应用
 
@@ -117,7 +141,7 @@ pnpm plugins:host --out /absolute/path/to/private-host
 | iOS 和 iPadOS App Store | 内置渲染、用户 Host 上范围明确的项目操作和样例预览。满足下述要求后只提供经过审核的入口。 | 主客户端不下载执行社区脚本，不提供特权原生桥。单独评估软件目录、私有可执行草稿和远程功能。 |
 | TestFlight | 使用审核人员可访问的样例测试计划上架的范围 | 应用同样的审核规则。不能借测试分发开启隐藏运行时。 |
 | Google Play | 跨端组件与 Host 动作。扩大目录前单独评估解释执行的视图。 | 排除自行更新、外部可执行代码下载、不可信原生 WebView 桥和自主设备控制。 |
-| Android 直装 APK | 仅支持内置改动排行，直装更新器有单独的构建开关。 | 产物排除公共来源和可执行插件。插件不能安装应用包或使用更新器。 |
+| Android 直装 APK | Nightly 提供内置排行和明确共享的只读面板。正式版和 Beta 隐藏「插件」。 | 客户端不包含插件代码、源码或安装器。直装更新器不授予插件权限。 |
 | Mac App Store，若计划上架 | 先提供内置工作流和限定范围的已授权数据显示 | 此构建排除社区软件商店、安装器和本地代码下载。向 Apple 确认实际 Host 依赖和远程功能。 |
 | Microsoft Store，若计划上架 | 在已声明的产品用途内提供用户同意的扩展。先开放跨端入口。 | 披露必需的外部软件。排除不支持的驱动、服务、二次安装器和根本性的用途变化。 |
 | macOS、Windows 和 Linux 直装 | 跨端入口、隔离的 Host 逻辑和可选的复杂视图。操作者可以单独接入受信任程序。 | 保留操作系统的打包、签名、同意和沙箱要求。禁止通过有特权的应用更新下发扩展。 |
@@ -142,7 +166,11 @@ pnpm plugins:host --out /absolute/path/to/private-host
 
 在实际功能范围通过审核前，商店体验默认限于内置功能。受限产物排除私人源码启动器、Bun 安装器、第三方创作与同步入口。不得根据查询参数或已配对的 Host 推断信任。扩大渠道范围前检查实际二进制、网页资源、权限、更新路径和网络活动。
 
-当前移动产物的[共用构建检查](../../../apps/mobile/scripts/plugin-distribution.ts)仅允许内置排行的选择、调用、输入、释放视图和取消。Client SDK 核验目标和序列化后的载荷。Vite 检查编译后的资源。[产物验证](../../../apps/mobile/scripts/verify-package.mjs) 将包内前端代码与指定构建逐字节比对，并扫描 Android 清单和 DEX 文件。Apple 构建检查主应用、分享扩展的可执行文件和各自同目录下的动态库，包括 Xcode 调试库。这些检查能识别已知标记。商店与直装 APK 仍须在设备上分别验证更新路径。
+所有移动构建均使用受限协议。[共用构建检查](../../../apps/mobile/scripts/plugin-distribution.ts)仅允许选择、调用、输入、释放视图和取消这五种命令。只有 Nightly 直装 APK 可额外复用 `plugin.invoke` 打开共享面板。[Client SDK](../../../packages/client/src/store-plugin-views.ts) 核验目标和序列化后的载荷，只允许当前排行的开关发送输入。Play、App Store 和 TestFlight 构建排除共享面板请求并隐藏「插件」。
+
+整包和前端补丁要编入共享面板请求，必须设置 `RAMULUS_DIRECT_APK=1`，将 `RAMULUS_DISTRIBUTION` 和 `VITE_RAMULUS_DISTRIBUTION` 均设为 `nightly`，并为 `RAMULUS_RELEASE_VERSION` 和 `VITE_RAMULUS_RELEASE_VERSION` 指定相同的 `X.Y.Z-nightly.N` 版本号。这些字段决定客户端的构建内容。Host 独立核验设备授权。
+
+Vite 检查编译后的资源。[产物验证](../../../apps/mobile/scripts/verify-package.mjs)将包内前端代码与指定构建逐字节比对，并扫描 Android 清单和 DEX 文件。Nightly 直装 APK 传入 `--nightly-version X.Y.Z-nightly.N`，Play APK 传入 `--store-apk`。Apple 构建检查主应用、分享扩展的可执行文件和各自同目录下的动态库，包括 Xcode 调试库。这些检查能识别已知标记。商店与直装 APK 仍须在设备上分别验证更新路径。
 
 ## 必要改造与发布证据
 

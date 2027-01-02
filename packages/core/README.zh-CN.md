@@ -6,6 +6,8 @@
 
 `AgentContextView.skillActivity` 为可选字段。每条记录按技能、轮次和操作汇总，区分用户明确指定、成功读取指南和成功调用。没有记录不代表没有使用。
 
+[配对面板契约](src/plugins/remote-views.ts)只允许共享插件提供一个只读的 `open` 动作，输入为空对象且不携带资源引用。只有本机操作员可查看 `PluginDetails.deviceAccess`，并对指定设备、工作区、代次、摘要和当前授权状态发送 `plugin.device.access`。Host 把控件转成静态标签，把页面转成静态数据。客户端校验完整结果后再显示。
+
 [工作台扩展](src/plugins/extensions.ts)定义标签页、主题和模型提供商的静态字段。虚拟创作 SDK 和安装契约沿用同一组字段，受限构建拒绝这三种扩展。
 
 创作 SDK 还为发现提供有界的 `meta.description`、动作说明和静态示例。根目录可选的 `SKILL.md` 是绑定源码摘要的不可信参考数据，不会进入 Guest 编译图。Host 只通过显式指南查询返回它。

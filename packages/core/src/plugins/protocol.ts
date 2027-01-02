@@ -272,6 +272,13 @@ export const PluginCommands = [
           agentId: PluginRef,
           enabled: z.boolean(),
         }),
+        operation("plugin.device.access", {
+          ...installation,
+          digest: PluginDigest,
+          binding: PluginDigest,
+          deviceId: PluginRef,
+          enabled: z.boolean(),
+        }),
         operation("plugin.permission.revoke", { ...installation, agentId: PluginRef }),
         operation("plugin.data.delete", installation),
         operation("plugin.draft.create", { title: z.string().trim().min(1).max(128) }),
@@ -553,6 +560,17 @@ export const PluginRetainedCredit = z.strictObject({ provenance: PluginRegistryC
 const PluginDraftLink = z.strictObject({ agentId: PluginRef.optional(), latestRevision: z.int().positive() });
 export const PluginDetails = z
   .strictObject({
+    /** Local operator only. A share always targets this installed generation's read-only panel. */
+    deviceAccess: (restrictedPluginBuild
+      ? z.never()
+      : z.strictObject({
+          binding: PluginDigest,
+          devices: z
+            .array(z.strictObject({ id: PluginRef, name: z.string().min(1).max(256), enabled: z.boolean() }))
+            .max(256)
+            .refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
+        })
+    ).optional(),
     /** What the installed actions declare. Running them still requires current Host authorization. */
     actionAccess: (restrictedPluginBuild ? z.never() : PluginInstalledAccess).optional(),
     seq: z.int().nonnegative(),

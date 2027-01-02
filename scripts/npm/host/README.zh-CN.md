@@ -41,13 +41,26 @@ cd ramulus-host
 
 ## Nightly 实验功能
 
-Apple 芯片 Mac 的 Nightly 独立 Host 在通过隔离检查后默认开启 TypeScript 创作。默认端口为 `24317`。运行 `node start.mjs`，另开一个终端运行 `node start.mjs pair`。在本机浏览器打开配对链接，再进入「插件」。该包只带推荐索引，按下方的在线流程获取源码。桌面内置 Host 和其他平台的 Nightly 包只提供内置插件。
+独立 Nightly Host 在 macOS ARM64 和 x64、Windows x64 及 glibc Linux x64 和 ARM64 上提供实验性 TypeScript 插件。首次运行时检查通过后自动开启创作。若检查失败，仍可使用内置功能。正式版和 Beta 不提供此功能。
+
+进入解压目录，使用 Node 24.x（最低 24.22.2）运行 `node start.mjs`。在另一终端运行 `node start.mjs pair`，通过配对后的浏览器打开「插件」。默认端口为 `24317`。Linux 便携包将这些命令中的 `node start.mjs` 换成 `./ramulus-host-nightly`。
+
+| 目的 | 命令 |
+| --- | --- |
+| 检查编译器、执行环境和默认连接器 | `node start.mjs doctor --plugin-scripts` |
+| 查看随包 Bun 的状态 | `node start.mjs plugin-bun` |
+| 仅启用 GitHub 和模型提供方连接器 | `node start.mjs serve --plugin-scripts --plugin-connectors=github,providers` |
+| 临时只启用内置功能 | `node start.mjs serve --no-plugin-scripts` |
+
+Host 默认请求 `github`、`providers` 和 `bun`。显式指定的列表会替换默认列表。每个系统工具版本都须由本机操作者在执行工作区确认信任。受信工具拥有运行 Host 的系统账号权限。个人 GitHub 同步默认关闭，需自行开启。随包提供社区索引，选中社区源码并导入时需要联网。
+
+插件专用的 Node 和 Bun 均已随包提供。Host 不会下载替代程序，也不会改用缓存或系统中的 Bun。仅 Bun 检查失败时，普通脚本仍可运行。如果运行时文件缺失或损坏，请重装对应的 Nightly 包，并在原配置目录重启以保留草稿。Bun 的导入和下载选项仅用于自管构建。
 
 ## Apple 芯片上的本地插件构建
 
 本地构建命令 `pnpm plugins:host` 不会将外层 Host 的提交号写入两份清单。请单独记录工作树版本和本地修改。Nightly 打包仍须提供发行提交号。
 
-[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和 Apple 芯片 Mac 的 Nightly 独立包在首次使用时检查运行环境。请在 Darwin 27.3.0 上使用通过验证的 Node 24.22.2，使用独立的配置目录和相同端口。需要提前诊断时可运行 `node start.mjs --port 15321 doctor --plugin-scripts`。进入安装目录启动 Host。
+[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)在首次使用时检查启动 Host 的 Node 和隔离环境。请使用带签名的 Node 24.22.2、独立的配置目录和相同端口。需要提前诊断时可运行 `node start.mjs --port 15321 doctor --plugin-scripts`。进入安装目录启动 Host。
 
 ```sh
 node start.mjs --port 15321 serve

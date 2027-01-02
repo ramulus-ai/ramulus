@@ -755,7 +755,7 @@ function requirePrivateRuntime(target: {
     throw Error("The isolated Host did not qualify the pinned Bun runtime.");
   if (!Array.isArray(entries) || !entries.includes("script")) {
     throw new Error(
-      "The isolated Host did not qualify for private plugin execution. Check the launcher and OS sandbox.",
+      "The isolated Host did not qualify for private plugin execution. Check the launcher and script sandbox.",
     );
   }
 }
@@ -1037,8 +1037,8 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
     await readDirectoryConfig(pluginDirectory);
   }
   if (pluginScripts) {
-    const { supportsDarwinRuntime } = await import("../apps/host/src/plugins/quickjs-runner.ts");
-    if (!supportsDarwinRuntime())
+    const { supportsScriptRuntime } = await import("../apps/host/src/plugins/quickjs-runner.ts");
+    if (!supportsScriptRuntime())
       throw new Error("Private script qualification is unavailable for this OS and Node runtime");
   }
   const autoBuild = boolFlag(parsed.flags, "build");

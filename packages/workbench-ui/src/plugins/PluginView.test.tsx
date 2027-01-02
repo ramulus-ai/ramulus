@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { OverlayLayer, OverlayProvider } from "../ui/overlays.tsx";
+import * as channel from "./channel.ts";
 import type { PluginTarget } from "./connection.ts";
 import * as connection from "./connection.ts";
 import { panelLinks } from "./PanelLinks.tsx";
@@ -51,6 +52,34 @@ const prior: PluginRun = {
     },
   },
 };
+
+it("scales meters against their siblings unless the plugin specifies a maximum", () => {
+  const view = render(
+    <I18nProvider i18n={i18n}>
+      <PluginView
+        frame={{
+          ...prior.frame!,
+          root: {
+            kind: "panel",
+            key: "root",
+            title: "Changes",
+            children: [
+              { kind: "meter", key: "a", label: "a.ts", value: 6 },
+              { kind: "meter", key: "b", label: "b.css", value: 3 },
+              { kind: "meter", key: "coverage", label: "Coverage", value: 25, max: 100 },
+              { kind: "stack", key: "nested", children: [{ kind: "meter", key: "empty", label: "c.ts", value: 0 }] },
+            ],
+          },
+        }}
+        builtin={false}
+        disabled
+        onInput={vi.fn()}
+      />
+    </I18nProvider>,
+  );
+  const bars = view.container.querySelectorAll<HTMLElement>(".plugin-bar > span");
+  expect(Array.from(bars, (bar) => bar.style.width)).toEqual(["100%", "50%", "25%", "0%"]);
+});
 
 it("offers one explicit retry after a timed-out action instead of polling the failed run", async () => {
   const target = {
@@ -430,6 +459,88 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it("leaves ranking recovery to the outer rerun button and keeps private result retries", async () => {
+  const { target, command } = session();
+  const refresh = vi.fn();
+  const show = (run: PluginRun) => (
+    <I18nProvider i18n={i18n}>
+      <OverlayProvider>
+        <RunDisplay key={run.installationId} target={target} run={run} offline={false} refresh={refresh} />
+      </OverlayProvider>
+    </I18nProvider>
+  );
+  const { frame: _frame, ...result } = prior;
+  const expired: PluginRun = { ...result, diagnostic: { code: "stale_frame", retry: "refresh" } };
+  const ranking = { ...expired, installationId: "builtin-changes-ranking" };
+  const page = render(show(ranking));
+  const retry = () => page.queryByRole("button", { name: "Refresh" });
+  expect(page.getByRole("status")).toBeTruthy();
+  expect(retry()).toBeNull();
+
+  command.mockImplementationOnce(async (_type, _input, commandId) => ({
+    commandId,
+    status: "rejected",
+    error: { code: "stale_frame" },
+  }));
+  page.rerender(show({ ...prior, installationId: ranking.installationId }));
+  fireEvent.click(page.getByRole("button", { name: "Update" }));
+  expect(await page.findByRole("status")).toBeTruthy();
+  expect(command).toHaveBeenCalledTimes(1);
+  expect(retry()).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+
+  page.rerender(show(expired));
+  fireEvent.click(page.getByRole("button", { name: "Refresh" }));
+  expect(refresh).toHaveBeenCalledTimes(1);
+});
+
+it.each(["reset", "revoked"])("retires the shared result without reading it again on %s", async (kind) => {
+  vi.spyOn(channel, "storeBuild", "get").mockReturnValue(true);
+  vi.spyOn(channel, "remotePluginBuild", "get").mockReturnValue(true);
+  const { installedGeneration: _, ...base } = item;
+  const installed: PluginInstallation = { ...base, generation: 1, entry: "script", view: "open" };
+  const { target, run, command, notify } = session({
+    ...prior,
+    frame: {
+      ...prior.frame!,
+      root: {
+        kind: "panel",
+        key: "root",
+        title: "Summary",
+        children: [{ kind: "text", key: "headline", text: "Shared result" }],
+      },
+    },
+  });
+  const view = render(
+    <I18nProvider i18n={i18n}>
+      <PluginRunView target={target} runId="original" installed={installed} />
+    </I18nProvider>,
+  );
+  expect(await view.findByText("Shared result")).toBeTruthy();
+  await act(async () =>
+    notify({
+      seq: 6,
+      reset: kind === "reset",
+      events:
+        kind === "reset"
+          ? []
+          : [
+              {
+                seq: 6,
+                type: "plugin.access.changed",
+                workspaceId: "w",
+                resourceId: "workspace",
+                revision: 1,
+                status: "revoked",
+              },
+            ],
+    }),
+  );
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(view.queryByText("Shared result")).toBeNull();
+  expect(command).not.toHaveBeenCalled();
 });
 
 it("keeps only this session's verified ranking read-only while offline and rechecks it after reconnecting", async () => {

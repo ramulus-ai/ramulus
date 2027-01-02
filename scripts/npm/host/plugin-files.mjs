@@ -1,4 +1,17 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { installRegistry } from "../../../apps/host/src/plugins/install-registry.ts";
@@ -18,6 +31,57 @@ export async function stageDesktopPluginFiles(root, resources) {
   copyFileSync(localBun(), join(destination, "bun"));
   await verify(join(destination, "bun"));
   await stagePluginFiles(root, resources);
+}
+
+// Both Desktop and standalone Nightly use the native runner's verified Node
+// distribution and the same pinned Bun. The Host qualifies isolation at use.
+export async function stageNightlyPluginFiles(root, resources, bunSource = "download") {
+  const { pluginNodeRelease } = await import("../../../apps/host/src/plugins/node-release.ts");
+  const { installBun, release } = await import("../../../apps/host/src/plugins/bun-install.ts");
+  if (!pluginNodeRelease.digest || process.versions.node !== pluginNodeRelease.version)
+    throw Error("Use the pinned Node release for this Nightly plugin target");
+  const destination = join(resources, "host", "plugin-runtime");
+  mkdirSync(destination);
+  const windows = process.platform === "win32";
+  const node = join(destination, windows ? "node.exe" : "node");
+  copyFileSync(process.execPath, node);
+  if (!windows) chmodSync(node, 0o755);
+  const hash = createHash("sha256");
+  for await (const bytes of createReadStream(node)) hash.update(bytes);
+  if (hash.digest("hex") !== pluginNodeRelease.digest) throw Error("Unexpected Nightly plugin Node binary");
+  if (process.platform === "darwin")
+    execFileSync("/usr/bin/codesign", ["--verify", "--strict", "-R", pluginNodeRelease.requirement, node], {
+      env: {},
+      timeout: 15000,
+    });
+  copyFileSync(join(dirname(process.execPath), windows ? "LICENSE" : "../LICENSE"), join(destination, "NODE-LICENSE"));
+  copyFileSync(join(root, "scripts/licenses", `bun-${release.version}.txt`), join(destination, "BUN-LICENSE"));
+  if (!windows) {
+    chmodSync(join(destination, "NODE-LICENSE"), 0o644);
+    chmodSync(join(destination, "BUN-LICENSE"), 0o644);
+  }
+
+  // Reuse the same archive, digest and signing-team checks for downloads
+  // and offline packaging. Keep the temporary install out of user data.
+  const staging = mkdtempSync(join(destination, ".bun-"));
+  const bun = join(destination, release.binary);
+  try {
+    const binary = await installBun(staging, bunSource);
+    if (!windows) chmodSync(binary, 0o755);
+    renameSync(binary, bun);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  // Packaging runs on each native target. Catch incompatible executables here,
+  // before signing a build that would silently lose its plugin runtime.
+  for (const [path, version] of [
+    [node, `v${pluginNodeRelease.version}`],
+    [bun, release.version],
+  ]) {
+    const actual = execFileSync(path, ["--version"], { encoding: "utf8", timeout: 15000, windowsHide: true });
+    if (actual.trim() !== version) throw Error(`Unexpected plugin runtime version from ${path}`);
+  }
+  await stagePluginFiles(root, resources, { includeSnapshot: false });
 }
 
 // Guests and the compiler resolve these files at runtime. Stage their exact

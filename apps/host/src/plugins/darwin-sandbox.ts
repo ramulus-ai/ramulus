@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
+import { pluginNode } from "./plugin-node.ts";
+
+// A translated x64 child must map Apple's runtime before Node can start.
+// Keep the exception to this system file, outside all plugin-controlled paths.
+const rosettaLibrary = "/Library/Apple/usr/libexec/oah/libRosettaRuntime";
+function translationRule() {
+  return process.arch === "x64" && existsSync(rosettaLibrary)
+    ? `(allow file-read* file-map-executable (literal "${rosettaLibrary}"))`
+    : "";
+}
 
 /**
  * Hosts supply runtime files from the installed toolchain. No source paths or
@@ -9,14 +19,14 @@ import { promisify } from "node:util";
  * Keep both the lexical and physical paths for package manager symlinks.
  */
 export function darwinPluginProcess(args: string[], files: readonly string[]) {
-  if (process.platform !== "darwin" || process.versions.electron) throw Error("isolation_unavailable");
+  if (process.platform !== "darwin") throw Error("isolation_unavailable");
   const bindings: string[] = [];
   const parameter = (path: string) => {
     const key = `P${bindings.length}`;
     bindings.push("-D", `${key}=${path}`);
     return `(param "${key}")`;
   };
-  const binary = realpathSync(process.execPath);
+  const binary = pluginNode();
   const exe = parameter(binary);
   const inputs = new Set(files.flatMap((file) => [file, realpathSync(file)]));
   const parents = new Set<string>();
@@ -27,6 +37,7 @@ export function darwinPluginProcess(args: string[], files: readonly string[]) {
     (deny default)
     (allow process-exec (literal ${exe}))
     (allow sysctl-read)
+    ${translationRule()}
     (allow file-map-executable (literal ${exe}))
     (allow file-read* (literal ${exe} "/" "/dev/null" "/dev/urandom" "/dev/random"))
     (allow file-write-data (literal "/dev/null"))
@@ -95,6 +106,7 @@ export function darwinPiReviewProcess({
    (deny default)
    (allow process-exec (literal (param "P0")))
    (allow sysctl-read)
+   ${translationRule()}
    (allow file-map-executable (literal (param "P0")))
    (allow file-read* (literal (param "P0") "/" "/dev/null" "/dev/urandom" "/dev/random")
     (subpath (param "P1")) (subpath (param "P2")))
@@ -108,8 +120,4 @@ export function darwinPiReviewProcess({
     cwd: "/",
     env: {},
   };
-}
-
-export function packageMetadata(entry: string) {
-  return join(dirname(dirname(entry)), "package.json");
 }

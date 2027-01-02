@@ -1291,6 +1291,11 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
           ) : (
             <div className="mob-title-static">
               <b className="ell">{t(dest.label)}</b>
+              {dest.id === "plugins" ? (
+                <span className="pill">
+                  <span className="ell">{t("plugins.experimental")}</span>
+                </span>
+              ) : null}
             </div>
           )}
         </>

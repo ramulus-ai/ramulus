@@ -41,13 +41,26 @@ You can use the [general launcher](https://github.com/ramulus-ai/ramulus/blob/ma
 
 ## Nightly experiment
 
-On Apple silicon, the standalone Nightly Host enables TypeScript authoring by default after isolation checks pass. Its default port is `24317`. Run `node start.mjs` and then `node start.mjs pair` in a second terminal. Open the pairing link in a local browser and choose Plugins. This archive ships the index only. Follow the online instructions below to fetch source. Desktop’s bundled Host and other Nightly platforms offer built-ins only.
+The standalone Nightly Host includes experimental TypeScript plugins on macOS ARM64 and x64, Windows x64 and glibc Linux x64 and ARM64. Authoring starts automatically after the first successful runtime check. Built-ins stay available if that check fails. Stable and Beta omit this feature.
+
+From the unpacked directory, run `node start.mjs` with Node 24.x from 24.22.2. In a second terminal run `node start.mjs pair` and open **Plugins** in the paired browser. The default port is `24317`. On portable Linux replace `node start.mjs` in these commands with `./ramulus-host-nightly`.
+
+| Goal | Command |
+| --- | --- |
+| Check the compiler, guest and default connectors | `node start.mjs doctor --plugin-scripts` |
+| Inspect the bundled Bun | `node start.mjs plugin-bun` |
+| Start with GitHub and provider connectors only | `node start.mjs serve --plugin-scripts --plugin-connectors=github,providers` |
+| Temporarily use built-ins only | `node start.mjs serve --no-plugin-scripts` |
+
+The Host defaults to `github`, `providers` and `bun`. A connector list replaces those defaults. A local operator must approve each trusted system tool version in its execution workspace. Trusted tools can act as the Host’s OS user. Personal GitHub sync stays off until you choose it. The community index ships with the package. Selecting community source for import requires a network connection.
+
+The package supplies a separate plugin Node and Bun. The Host never downloads replacements or uses a cached or system Bun. If only Bun fails, ordinary scripts still work. If runtime files are missing or damaged, reinstall the matching Nightly package and restart on the same profile to keep your drafts. Bun import and download options apply only to self-managed builds.
 
 ## Local plugin build on Apple Silicon
 
 For local builds, `pnpm plugins:host` omits the surrounding Host’s commit from both manifests. Record the checkout and any local changes separately. The nightly packaging checks still require a release revision.
 
-Both the [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) and the standalone Apple silicon Nightly archive check the runtime on first use. Use the verified Node 24.22.2 binary on Darwin 27.3.0, a dedicated profile and the same port for every command. For an optional diagnostic, run `node start.mjs --port 15321 doctor --plugin-scripts`. Start the Host from the package directory.
+The [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) checks the launching Node and isolation on first use. Use signed Node 24.22.2, a dedicated profile and the same port for every command. For an optional diagnostic, run `node start.mjs --port 15321 doctor --plugin-scripts`. Start the Host from the package directory.
 
 ```sh
 node start.mjs --port 15321 serve

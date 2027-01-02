@@ -110,7 +110,7 @@ export function releaseAssets(dir, version, desktopSource) {
       execFileSync("tar", ["-xOzf", file.name, "package/host/build-manifest.json"], { cwd: dir, encoding: "utf8" }),
     );
     const pluginFiles =
-      /^package\/(?:plugin-runtime|host\/(?:plugin-registry|node_modules\/(?:@jitl|quickjs-emscripten-core|typescript|bun-types)))(?:\/|$)/i;
+      /^package\/(?:plugin-runtime|host\/(?:plugin-runtime|plugin-registry|node_modules\/(?:@jitl|quickjs-emscripten-core|typescript|bun-types)))(?:\/|$)/i;
     if (
       build.privatePlugins !== undefined ||
       build.experimentalPlugins !== undefined ||

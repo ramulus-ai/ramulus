@@ -25,6 +25,7 @@ import {
   pluginReviewMaxBytes,
   pluginSampleChanges,
   rankChanges,
+  remotePluginFrame,
   resolvePluginInput,
   validTestTarget,
 } from "@ramulus/core";
@@ -44,6 +45,7 @@ import {
   pluginDevice,
   reject,
 } from "./context.ts";
+import { sharedPanel } from "./device-panels.ts";
 import { type HookApproval, type ModelApproval, ModelReviews } from "./model-review.ts";
 import { type OperationApproval, OperationReviews } from "./operations.ts";
 import { readPreferences, updatePreference } from "./preferences.ts";
@@ -78,6 +80,7 @@ import { PluginWorkspaceBatches, type WorkspaceBatch } from "./workspace-batches
 type ReviewSlot = "batchApproval" | "modelApproval" | "pullApproval" | "pushApproval" | "testApproval";
 type Drain = { since: number; generation: number; digest: string };
 interface ActiveView {
+  remotePanel?: true;
   draining?: Drain;
   automation?: { authorizationId: string; expiresAt: number; check: () => void };
   lease?: { id: string; released: boolean };
@@ -463,7 +466,7 @@ export class PluginRuns {
 
   #retain(view: ActiveView) {
     if (view.lease?.released) return;
-    if (view.draining) this.#freeze(view);
+    if (view.draining || view.remotePanel) this.#freeze(view);
     this.#views.delete(view.run.runId);
     const now = this.#ctx.now();
     const retained = [...this.#views.values()];
@@ -497,6 +500,7 @@ export class PluginRuns {
     };
     return {
       owner: actor.id,
+      ...(actor.kind === "device" && pkg.script ? { remotePanel: true } : {}),
       ...(actor.authority ? { authority: actor.authority } : {}),
       session: actor.session,
       pkg,
@@ -795,6 +799,11 @@ export class PluginRuns {
       (id, carriesNote) => declared.some((a) => a.id === id && (!carriesNote || isPluginTextAction(a))),
       run.mode === "sample" && !view.hasPrivateInput,
     );
+    if (view.remotePanel) {
+      const snapshot = remotePluginFrame(frame);
+      if (!snapshot) reject("incompatible_contract");
+      return { ...updated, status: "succeeded" as const, frame: snapshot };
+    }
     view.bindings = { slots, expected: output.expected };
     view.flags = output.flags;
     return { ...updated, status: "succeeded" as const, frame };
@@ -1439,7 +1448,10 @@ export class PluginRuns {
       checkSystemTrust(this.#ctx, actor, pkg, cmd.actionId);
     }
     const mode =
-      synthetic || (!hostAction && !operation && programSource(pkg, [cmd.actionId]) === "sample") ? "sample" : "read";
+      synthetic ||
+      (actor.kind !== "device" && !hostAction && !operation && programSource(pkg, [cmd.actionId]) === "sample")
+        ? "sample"
+        : "read";
     if (mode === "read" && action.uses.includes("state.read") && (actor.kind !== "operator" || actor.readOnly))
       reject("permission_denied");
     if (
@@ -1543,7 +1555,9 @@ export class PluginRuns {
       installed.origin === "builtin" ||
       (view.preview
         ? actor.kind === "operator"
-        : view.pkg.subjects.includes(actor.id) || sharedTools(this.#ctx, actor, view.pkg).includes(actionId));
+        : view.pkg.subjects.includes(actor.id) ||
+          sharedTools(this.#ctx, actor, view.pkg).includes(actionId) ||
+          (actionId === "open" && sharedPanel(this.#ctx, actor, view.pkg)));
     const channel =
       this.#catalog.acceptsEntry(actor, view.pkg) && entry.kind === (view.pkg.script ? "script" : "builtin");
     const available =
@@ -2676,6 +2690,9 @@ export class PluginRuns {
             : "health_failed";
       this.#ctx.repo.write(() => {
         this.#save(view.owner, { ...view.run, status: "failed", diagnostic: { code, retry: "refresh" } });
+        // Paired readers get the diagnostic for this lease only. The device
+        // cannot fall back to reading the stored history after the view ends.
+        if (view.remotePanel) this.#ctx.repo.afterCommit(() => this.#retain(view));
         if (rendering && !controller.signal.aborted && (code === "health_failed" || error instanceof ScriptBudgetError))
           this.#catalog.report(rendering, view.pkg, false);
       });
@@ -2691,6 +2708,27 @@ export class PluginRuns {
   /** Constrained turns see only their active views. Direct turns retain
    * their own history. Check the draft too for samples from older Hosts. */
   visibleToCaller(actor: PluginActor, workspace: string, id: string) {
+    if (actor.kind === "device") {
+      const row = this.#ctx.repo.plugins.record(workspace, "run", id);
+      if (!row || row.owner !== actor.id) return false;
+      if ((row.data as PluginRun).installationId !== builtinRankingId) {
+        // An explicit share is a live view, never access to run history.
+        const view = this.#views.get(id) ?? this.#jobs.get(id)?.view;
+        if (
+          !view?.remotePanel ||
+          view.preview ||
+          view.draining ||
+          view.lease?.released ||
+          view.run.workspaceId !== workspace ||
+          view.session !== actor.session ||
+          view.owner !== actor.id ||
+          view.run.actionId !== "open"
+        )
+          return false;
+        this.#valid(view);
+      }
+      return true;
+    }
     if (!actor.deviceGrant && !actor.upstream) {
       const store = this.#ctx.repo.plugins;
       const scope = store.record(workspace, "runScope", id);
@@ -2848,6 +2886,7 @@ export class PluginRuns {
     const item = resolvePluginInput(view.run.frame, cmd);
     if (!item) reject("stale_frame");
     if (view.pkg.script) {
+      if (actor.kind === "device") reject("permission_denied");
       const slot = view.bindings?.slots.get(cmd.event);
       if (!slot || !view.bindings || this.#jobs.has(cmd.instance)) reject("stale_frame");
       if (this.#jobs.size >= 16) reject("quota_exceeded");
@@ -2923,12 +2962,12 @@ export class PluginRuns {
     return { runId: id };
   }
 
-  revokeTool(workspace: string, installation: string, action: string, agent: string) {
+  revokeAction(workspace: string, installation: string, action: string, owner: string) {
     const views = new Set([...this.#views.values(), ...Array.from(this.#jobs.values(), (job) => job.view)]);
     for (const view of views) {
       if (
         !view.preview &&
-        view.owner === `agent:${agent}` &&
+        view.owner === owner &&
         view.run.workspaceId === workspace &&
         view.run.installationId === installation &&
         view.run.actionId === action

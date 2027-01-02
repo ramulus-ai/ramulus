@@ -13618,6 +13618,15 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "試験機能",
   "plugins.scriptsPaused": "プラグインのスクリプトは一時的に利用できません。しばらくしてから更新してください。",
   "plugins.builtinOnly": "ここでは組み込みプラグインのみ利用できます。",
+  "plugins.deviceShare": "デバイスと共有",
+  "plugins.deviceScope":
+    "ペアリング済みのデバイスで「{workspace}」の読み取り専用パネルを開けます。プラグインは Host 上で実行されます。更新後は再度共有してください。",
+  "plugins.deviceConfirm": "「{title}」を「{device}」と共有しますか？",
+  "plugins.deviceShareAction": "共有する",
+  "plugins.sharedPanelExpired": "この共有パネルは無効になりました。",
+  "plugins.backToList": "プラグイン一覧に戻る",
+  "plugins.sharedPanel": "共有済み · 読み取り専用 · {workspace}",
+  "plugins.noSharedPanels": "「{workspace}」にはまだ共有パネルがありません。パソコンの「プラグイン」から共有できます。",
   "plugins.workspace": "この Host のプラグイン",
   "plugins.fromTemplate": "テンプレートから作成",
   "plugins.withAgent": "Agent とプラグインを作成",
@@ -13963,7 +13972,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "対話表示を利用できないため、以下に各セクションを表示します。",
   "plugins.bunMissing": "Bun を利用できないため、システム操作を一時停止しました。",
   "plugins.bunRepair": "修復手順を表示",
-  "plugins.bunRepairDesktop": "Bun を含む署名済みデスクトップアプリを再インストールし、Ramulus を再起動してください。",
+  "plugins.bunRepairDesktop":
+    "Bun を同梱した Ramulus アプリまたは単体の Host パッケージを再インストールし、Host を再起動してください。",
   "plugins.bunRepairSelf":
     "ソースまたはスタンドアロン Host のフォルダで Bun を確認します。修復には該当のコマンドに --download または --import=/絶対パス を追加して実行し、Host を再起動してください。",
   "plugins.showTable": "表を表示",

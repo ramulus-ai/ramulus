@@ -13797,10 +13797,20 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Experimental",
   "plugins.scriptsPaused": "Os scripts dos plugins estão indisponíveis no momento. Tente novamente em instantes.",
   "plugins.builtinOnly": "Apenas plugins integrados estão disponíveis aqui.",
+  "plugins.deviceShare": "Compartilhar com dispositivos",
+  "plugins.deviceScope":
+    "Os dispositivos pareados podem abrir este painel de {workspace} em modo somente leitura. Ele é executado no Host. Compartilhe novamente após atualizar.",
+  "plugins.deviceConfirm": "Compartilhar {title} com {device}?",
+  "plugins.deviceShareAction": "Compartilhar",
+  "plugins.sharedPanelExpired": "Esta visualização compartilhada expirou.",
+  "plugins.backToList": "Voltar aos plugins",
+  "plugins.sharedPanel": "Compartilhado · Somente leitura · {workspace}",
+  "plugins.noSharedPanels":
+    "Ainda não há painéis compartilhados para {workspace}. Compartilhe um em Plugins no computador.",
   "plugins.workspace": "Plugins deste Host",
   "plugins.fromTemplate": "Usar um modelo",
   "plugins.withAgent": "Criar um plugin com um agente",
-  "plugins.idea": "Por exemplo, reunir as alterações desta semana em um relatório",
+  "plugins.idea": "Resuma as mudanças da semana",
   "plugins.toAgent": "Continuar em uma nova conversa",
   "plugins.creationInvalid": "Volte ao espaço de trabalho original ou remova a solicitação do plugin.",
   "plugins.detachCreation": "Remover solicitação do plugin",
@@ -14143,7 +14153,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Visualização interativa indisponível. As seções aparecem abaixo.",
   "plugins.bunMissing": "O Bun está indisponível. As ações do sistema foram pausadas.",
   "plugins.bunRepair": "Ver etapas de reparo",
-  "plugins.bunRepairDesktop": "Reinstale o aplicativo assinado para desktop que inclui o Bun e reinicie o Ramulus.",
+  "plugins.bunRepairDesktop":
+    "Reinstale o aplicativo Ramulus ou o pacote independente do Host que inclui o Bun e reinicie o Host.",
   "plugins.bunRepairSelf":
     "Verifique o Bun no repositório de código ou na pasta do Host independente. Para reparar, adicione --download ou --import=/caminho/absoluto ao comando correspondente e reinicie o Host.",
   "plugins.showTable": "Mostrar tabela",

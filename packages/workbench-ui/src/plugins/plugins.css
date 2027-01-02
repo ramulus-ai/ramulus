@@ -319,7 +319,8 @@
   max-height: 46dvh;
   width: 100%;
   font-family: var(--font-mono);
-  line-height: 1.5;
+  font-size: max(var(--ios-input-min), var(--text-editor));
+  line-height: var(--editor-line-height);
   white-space: pre;
   overflow: auto;
   resize: vertical;
@@ -624,9 +625,6 @@
 .plugin-entry-actions {
   margin-inline-start: auto;
   justify-content: flex-end;
-}
-.plugin-entry [aria-expanded="true"] svg {
-  transform: rotate(90deg);
 }
 @media (max-height: 768px) {
   /* The veil already reserves the keyboard and safe-area insets. Use its

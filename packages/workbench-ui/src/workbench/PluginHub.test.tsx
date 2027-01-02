@@ -1,6 +1,6 @@
-import { PLUGIN_HOME, type PluginCatalog, type PluginInstallation } from "@ramulus/core";
+import { PLUGIN_HOME, type PluginCatalog, type PluginInstallation, type PluginRun } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
 import * as channel from "../plugins/channel.ts";
@@ -8,7 +8,7 @@ import * as connection from "../plugins/connection.ts";
 import * as pinned from "../plugins/PinnedChangeView.tsx";
 import { replyAction } from "../plugins/ReplyPlugins.tsx";
 import { rememberTextAction, textActions } from "../plugins/text-actions.ts";
-import { openPlugin } from "../plugins/WorkspacePlugins.tsx";
+import { invoke, openPlugin } from "../plugins/WorkspacePlugins.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
@@ -23,6 +23,7 @@ afterEach(() => {
 
 function setup({
   store = false,
+  remote = false,
   paused = false,
   offline = false,
   operator = true,
@@ -41,6 +42,7 @@ function setup({
     address: workspaceId,
     sourceHost: { hostId: "host", dataEpoch: "epoch" },
     workspaceId,
+    workspaceName: remote ? "Garden" : undefined,
     online: !offline,
     operator,
     scriptLoader,
@@ -51,6 +53,7 @@ function setup({
   } as unknown as connection.PluginTarget;
   const scope = vi.spyOn(connection, "usePluginTarget").mockReturnValue(target);
   vi.spyOn(channel, "storeBuild", "get").mockReturnValue(store);
+  vi.spyOn(channel, "remotePluginBuild", "get").mockReturnValue(remote);
   vi.spyOn(pinned, "PinChangeView").mockReturnValue(null);
   const data: PluginCatalog = {
     seq: 1,
@@ -90,6 +93,163 @@ function setup({
     redraw: () => view.rerender(element()),
   };
 }
+
+const panel: PluginInstallation = {
+  workspaceId: "w",
+  installationId: "panel",
+  generation: 2,
+  digest: "a".repeat(64),
+  title: "Weekly",
+  status: "active",
+  origin: "private",
+  entry: "script",
+  view: "open",
+  actions: ["open"],
+};
+
+function sharedPanel(changes: Partial<PluginRun> = {}) {
+  const ctx = setup({ store: true, remote: true, operator: false });
+  const { data, command, target, refresh, redraw } = ctx;
+  const run: PluginRun = {
+    runId: "r",
+    workspaceId: "w",
+    installationId: "panel",
+    generation: 2,
+    actionId: "open",
+    mode: "read",
+    status: "succeeded",
+    frame: {
+      protocol: 1,
+      instance: "r",
+      generation: changes.generation ?? 2,
+      revision: 1,
+      root: {
+        kind: "panel",
+        title: "Summary",
+        key: "root",
+        children: [{ kind: "text", key: "headline", text: "Shared result" }],
+      },
+    },
+    ...changes,
+  };
+  command.mockImplementation(async (_type, _input, commandId) => ({
+    commandId,
+    status: "accepted",
+    result: { runId: "r", viewLease: "lease" },
+  }));
+  vi.mocked(connection.usePluginProjection).mockImplementation((_target, key) => ({
+    offline: false,
+    refresh,
+    data: key === "list" ? data : { target, run, seq: 2 },
+  }));
+  data.items = [panel];
+  redraw();
+  return ctx;
+}
+
+it("opens a paired panel once, drops it on access changes and never exposes authoring or callback controls", async () => {
+  const { view, data, command, capabilities } = sharedPanel();
+  expect(view.getByText("Shared · Read-only · Garden")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Open · Weekly" }));
+  expect(await view.findByText("Shared result")).toBeTruthy();
+  expect(command).toHaveBeenCalledExactlyOnceWith(
+    "plugin.invoke",
+    {
+      workspaceId: "w",
+      installationId: "panel",
+      generation: 2,
+      actionId: "open",
+      input: {},
+      resourceRefs: [],
+    },
+    expect.any(String),
+  );
+  expect(capabilities).not.toHaveBeenCalled();
+  expect(view.queryByRole("switch")).toBeNull();
+  expect(view.queryByRole("textbox")).toBeNull();
+  expect(view.queryByText(/Refresh|My drafts|Private script/)).toBeNull();
+  const dialog = vi.mocked(connection.usePluginProjection).mock.calls.findLast(([, key]) => key === "list");
+  await act(async () => {
+    dialog?.[3](
+      {
+        seq: 3,
+        reset: false,
+        events: [
+          {
+            seq: 3,
+            type: "plugin.access.changed",
+            workspaceId: "w",
+            status: "revoked",
+            resourceId: "workspace",
+            revision: 2,
+          },
+        ],
+      },
+      data,
+    );
+  });
+  expect(view.queryByText("Shared result")).toBeNull();
+  expect(view.getByText("This shared view has expired.")).toBeTruthy();
+  const back = view.getByRole("button", { name: "Back to plugins" });
+  expect(back.closest(".plugin-dialog > .plugin-line")).toBeTruthy();
+  fireEvent.click(back);
+  expect(view.queryByText("This shared view has expired.")).toBeNull();
+  expect(command).toHaveBeenLastCalledWith(
+    "plugin.view.release",
+    { workspaceId: "w", runId: "r", lease: "lease" },
+    expect.any(String),
+  );
+  expect(command).toHaveBeenCalledTimes(2);
+});
+
+it.each([{ installationId: "other" }, { generation: 3 }])(
+  "rejects a panel result for another installation or version %j",
+  async (changes) => {
+    const { view } = sharedPanel(changes);
+    fireEvent.click(view.getByRole("button", { name: "Open · Weekly" }));
+    expect(await view.findByText(/scope changed/)).toBeTruthy();
+    expect(view.queryByText("Shared result")).toBeNull();
+  },
+);
+
+it("only offers projected shared panels for real workspaces and rejects inputs before selecting any resources", async () => {
+  const { view, data, redraw, target, command } = setup({ store: true, remote: true, operator: false });
+  expect(view.getAllByText(/No panels shared for Garden/)).toHaveLength(1);
+  data.items = [
+    { ...panel, actions: ["open", "send"] },
+    { ...panel, workspaceId: "other" },
+  ];
+  redraw();
+  expect(view.queryByText("Weekly")).toBeNull();
+  await expect(invoke(target, panel, ["work.txt"])).rejects.toThrow("unsupported_channel");
+  await expect(invoke(target, panel, undefined, "open", { query: "work" })).rejects.toThrow("unsupported_channel");
+  await expect(invoke(target, panel, undefined, "open", {}, "handle")).rejects.toThrow("unsupported_channel");
+  expect(command).not.toHaveBeenCalled();
+});
+
+it("keeps an ordinary store build on the built-in catalog even if a private panel is returned", async () => {
+  const { view, data, redraw, target, command } = setup({ store: true, operator: false });
+  data.items = [panel];
+  data.cursor = "panel";
+  redraw();
+  expect(view.queryByText("Weekly")).toBeNull();
+  expect(view.queryByRole("button", { name: "Load more" })).toBeNull();
+  expect(view.getByText("Only built-in plugins are available here.")).toBeTruthy();
+  await expect(invoke(target, panel)).rejects.toThrow("unsupported_channel");
+  expect(command).not.toHaveBeenCalled();
+});
+
+it("lets a paired Nightly reader request another batch without exposing authoring", () => {
+  const { view, data, redraw } = setup({ store: true, remote: true, operator: false });
+  data.items = [panel];
+  data.canManage = false;
+  data.cursor = "panel";
+  redraw();
+  const more = view.getByRole("button", { name: "Load more" });
+  fireEvent.click(more);
+  expect(more.hasAttribute("disabled")).toBe(true);
+  expect(view.queryByRole("switch")).toBeNull();
+});
 
 it("keeps the next batch reachable when a search has no loaded matches", () => {
   const { view, data, redraw } = setup();
@@ -458,6 +618,37 @@ it("preserves the original answer, rejecting changed, cached, streaming and mism
   view.cached = false;
   agent.workspaceId = "other";
   expect(open(reply)).toBeUndefined();
+});
+
+it("expands the plugin identity without opening or toggling it and keeps read-only scope visible", () => {
+  const { view, data, redraw, command } = setup();
+  data.items = [
+    {
+      workspaceId: "w",
+      installationId: "builtin-changes-ranking",
+      generation: 1,
+      digest: "a".repeat(64),
+      origin: "builtin",
+      title: "Ranking",
+      status: "active",
+      actions: ["open"],
+    },
+  ];
+  redraw();
+  const details = view.getByRole("button", { name: "Details · Ranking" });
+  expect(details.getAttribute("aria-expanded")).toBe("false");
+  expect(view.queryByText(/Read file names/)).toBeNull();
+  fireEvent.click(view.getByText("Ranking"));
+  expect(details.getAttribute("aria-expanded")).toBe("true");
+  expect(view.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+  expect(view.getByRole("button", { name: "Open · Ranking" })).toBeTruthy();
+  fireEvent.click(details);
+  expect(details.getAttribute("aria-expanded")).toBe("false");
+  data.canManage = false;
+  redraw();
+  expect(view.queryByRole("switch")).toBeNull();
+  expect(view.getByText(/Read file names/)).toBeTruthy();
+  expect(command).not.toHaveBeenCalled();
 });
 
 it("offers search even for two copies with different authors", () => {

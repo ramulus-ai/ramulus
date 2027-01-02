@@ -24,7 +24,8 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { DESKTOP_HOST_PROTOCOL } from "@ramulus/host-service";
 import { distributionNotices, matchesToolVersion, toolVersions } from "../../../scripts/distribution-notices.mjs";
-import { PLUGIN_PREVIEW_ID, PLUGIN_PREVIEW_NAME } from "../src/main/distribution.ts";
+import { getPluginNodeRelease } from "../../host/src/plugins/node-release.ts";
+import { isNightlyReleaseVersion, PLUGIN_PREVIEW_ID, PLUGIN_PREVIEW_NAME } from "../src/main/distribution.ts";
 import { buildMacPermissionGuide } from "./build-permission-guide.ts";
 import {
   DEFAULT_LOCAL_MAC_SIGNING_IDENTITY,
@@ -614,9 +615,13 @@ export interface BundleHostRuntimeOptions {
   distribution?: "desktop" | "npm" | undefined;
   /** Explicit local standalone build. Never available to Electron or release staging. */
   privatePlugins?: boolean | undefined;
-  /** Standalone Apple silicon Nightly archive only. Plain serve keeps scripts off. */
+  /** Standalone Nightly archive. Desktop uses its own packaging target. */
   experimentalPlugins?: boolean | undefined;
   managedRuntimes?: StageManagedRuntimesOptions | undefined;
+}
+
+export function nightlyDesktopPlugins(version: string, platform: NodeJS.Platform, arch: string): boolean {
+  return isNightlyReleaseVersion(version) && !!getPluginNodeRelease(platform, arch);
 }
 
 function hashDirectoryTree(rootDir: string): string | null {
@@ -709,15 +714,18 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
 
   const releaseVersion = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
   const nightly = /^\d+\.\d+\.\d+-nightly\.\d+$/.test(releaseVersion);
+  const platform = options.managedRuntimes?.platform ?? process.platform;
+  const arch = options.managedRuntimes?.arch ?? process.arch;
+  const desktopPlugins = options.distribution === "desktop" && nightlyDesktopPlugins(releaseVersion, platform, arch);
+  const bundledPlugins = !!options.experimentalPlugins || desktopPlugins;
   if (
-    options.experimentalPlugins &&
-    (!nightly ||
-      options.distribution !== "npm" ||
-      options.privatePlugins ||
-      process.platform !== "darwin" ||
-      process.arch !== "arm64")
+    (options.experimentalPlugins && (options.distribution !== "npm" || options.privatePlugins)) ||
+    (bundledPlugins &&
+      (!nightlyDesktopPlugins(releaseVersion, platform, arch) ||
+        process.platform !== platform ||
+        process.arch !== arch))
   )
-    throw Error("Experimental scripts require the standalone macOS ARM64 Nightly Host");
+    throw Error("Build Nightly plugin runtimes on their supported target platform and architecture");
   const plugins = nightly || pluginPreview || !!options.privatePlugins;
   const buildSha = process.env.RAMULUS_BUILD_SHA;
   if (nightly && !/^[a-f0-9]{40}$/.test(buildSha ?? ""))
@@ -737,13 +745,14 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
   const releaseDefines = {
     "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(releaseVersion),
     __RAMULUS_PLUGIN_PREVIEW__: JSON.stringify(plugins),
+    __RAMULUS_BUNDLED_PLUGIN_RUNTIME__: JSON.stringify(bundledPlugins),
   };
 
   esbuild.buildSync({
     entryPoints: [
       join(
         hostRoot,
-        pluginPreview
+        pluginPreview || desktopPlugins
           ? "src/desktop-plugins.ts"
           : options.privatePlugins || options.experimentalPlugins
             ? "src/standalone-plugins.ts"
@@ -902,7 +911,7 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
     options.distribution ?? "desktop",
     releaseVersion,
     pluginPreview || options.privatePlugins,
-    options.experimentalPlugins,
+    bundledPlugins,
   );
 
   console.log(`[bundle-computer] bundled local Host runtime at ${hostEntryOut}`);

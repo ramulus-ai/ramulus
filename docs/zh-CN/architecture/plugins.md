@@ -2,7 +2,7 @@
 
 # Ramulus 的 TypeScript 插件设计
 
-**Nightly 实验功能。** 桌面和平板从主导航末尾进入「插件」，手机从「更多」进入。[符合条件的独立 Host](../engineering/plugin-distribution.md#nightly-实验功能) 在通过隔离检查后默认开启 TypeScript 创作。其他 Nightly Host 提供内置改动排行。Stable、Beta 和商店包不显示这个入口。资源库里的原生 Agent 插件继续独立管理。
+**Nightly 实验功能。** 桌面和平板从主导航末尾进入「插件」，手机从「更多」进入。[符合条件的桌面和独立 Host](../engineering/plugin-distribution.md#nightly-实验功能) 在通过隔离检查后默认开启 TypeScript 创作。其他 Nightly Host 提供内置改动排行。Stable、Beta 和商店包不显示这个入口。资源库里的原生 Agent 插件继续独立管理。
 
 **先在本地使用。** 可以让 Agent 写一个工具，也可以直接写一个 TypeScript 文件。面板用 TSX。Host 构建私人草稿并显示样例，出错时保留最近可用的预览。安装时确认目标 Host、修订和动作。即使 Host 无法运行第三方代码，也能使用内置改动排行。
 
@@ -11,6 +11,14 @@
 读取、外部操作、私有数据、系统信任和 Agent 授权均归属执行工作区。切换活动代次时，各工作区的旧授权失效。仅在确认受信 Bun 更新的工作区可保留系统信任。安全模式暂停整个 Host 的第三方执行。
 
 [分发指南](../engineering/plugin-distribution.md)介绍独立社区仓库、固定提交的作者链接、私有目录和可选的个人 GitHub 同步。读取源码不授予权限。通过环境检查的 Host 用 QuickJS/Wasm 执行普通动作。完整系统权限需要[本机单独授信](#受信宿主工具)。面向用户的构建启用任一执行器前需检查渠道矩阵。
+
+### 配对设备上的只读面板
+
+在 [Android Nightly 直装包](../engineering/plugin-distribution.md#nightly-实验功能)中打开「更多 → 插件」。除内置改动排行外，还能看到当前工作区共享给这台设备的面板。Host 本机操作者在安装详情的「共享给设备」中开启设备开关。列表只显示当前可读取该工作区的配对设备。浏览器会话、Agent 和受委派的回合无权授予共享。设备上的 Agent 不继承面板权限。
+
+Host 检查已安装的私人 QuickJS 面板的 `open` 动作。它必须接受 `{}`，只产生读取效果，最多使用 `workspace.changes.read`，且没有可选权限。仅共享该动作。设备不会收到其他动作、扩展元数据、源码、私人状态和运行历史。[Host 投影](../../../packages/core/src/plugins/remote-views.ts)保留文本、提示、徽标、仪表、表格和布局节点。手机上的面板不能提交输入、打开其他动作或加载页面。
+
+[设备授权](../../../apps/host/src/application/plugins/service.ts)绑定 Host 和数据纪元、工作区、安装标识、代次、摘要、动作与安全模式修订号。关闭设备开关即可撤回。更新、回退到新代次、进出安全模式或重新配对后需重新确认。权限变化时工作台释放当前视图，断开连接后清除结果。目录刷新后可手动重开。不支持面板共享的旧端在可用时保留内置改动排行。
 
 ### 工作台扩展
 
@@ -111,17 +119,19 @@ Provider 发现和模型审查的网络边界比普通 Host 连接器更窄。�
 
 若响应丢失，在原仓库与分支上选择核对。重启后可重新打开已安装的动作再核对。匹配的结果同时更新原运行记录。结果未明时，同一 Host 上其他工作树也不能重复创建。最终核对与 GitHub 处理请求之间分支仍可能改变，信息不符时保留未知状态。本地试用、样例和插件脚本都无法使用该账号。Host 在发送前记录派发状态。重启后，若能证明没有开始派发，则可以重新复核。已派发或缺少证明时必须先查询。只有唯一匹配的草稿能确认原结果。
 
-自管源码 Host 先执行 `pnpm --filter @ramulus/host plugins:doctor`，依次检查平台、程序签名、沙箱、固定版本的 TypeScript 编译器和完整脚本执行。JSON 报告列出首个失败阶段和连接器状态，不打开 Host 数据库。使用独立的 Host 主目录，执行 `pnpm --filter @ramulus/host start:private` 启用私人脚本。默认关闭全部外部连接器。两个命令都可将 `--plugin-connectors=github,magpie,pi,bun` 或子集作为第一个选项。Pi 依赖 Magpie。检查不会授权请求或验证账号。缺少连接器只停用依赖它的动作。停止该进程并启动普通 Host 可收回脚本执行能力。
+自管源码 Host 先执行 `pnpm --filter @ramulus/host plugins:doctor`，依次检查平台、启动程序身份、执行限制、固定版本的 TypeScript 编译器和完整脚本执行。JSON 报告列出首个失败阶段和连接器状态，不打开 Host 数据库。使用独立的 Host 主目录，执行 `pnpm --filter @ramulus/host start:private` 启用私人脚本。默认关闭全部外部连接器。两个命令都可将 `--plugin-connectors=github,providers,bun` 或子集作为第一个选项。使用本地模型审查时，将 `providers` 换成 `magpie`。Pi 审查还需启用 `pi` 和 Magpie，并依赖单独的 macOS 审查沙箱。检查不会授权请求或验证账号。缺少连接器只停用依赖它的动作。停止该进程并启动普通 Host 可收回脚本执行能力。
 
-执行 `pnpm accept:env up --name plugin-check --plugin-scripts` 可在独立数据环境中用同一入口请求可选的审查连接器。它要求 Darwin 27.3.0、arm64、独立 Node 24.22.2 和系统沙箱。每次执行使用新进程运行固定版本的 QuickJS/Wasm，线性内存上限 64 MiB，脚本堆上限 40 MiB，另有中断预算和十秒看门狗。峰值常驻内存检查无法强制执行系统级内存硬上限。签名辅助程序打包、进程强约束和跨平台验收仍待完成。普通发行包使用独立的 Host 入口。显式启用的[本地独立目录](../engineering/plugin-distribution.md#本地独立-host)可以脱离工作树运行同样的检查和脚本。执行 `pnpm accept:env down --name plugin-check` 可停止环境。
+执行 `pnpm accept:env up --name plugin-check --plugin-scripts local` 可在独立环境启动[源码 Host](../../../apps/host/src/private-plugins.ts)，不启用可选连接器。在[已有固定版本的平台](../../../apps/host/src/plugins/node-release.ts)上使用独立 Node 24.22.2。每次执行使用新进程运行固定版本的 QuickJS/Wasm，线性内存上限 64 MiB，脚本堆上限 40 MiB，另有中断预算和十秒看门狗。峰值常驻内存检查无法强制执行系统级内存硬上限。执行 `pnpm accept:env down --name plugin-check` 可停止环境。
 
-首次使用时，Host 检查 Node 签名，核实操作系统可以独立阻止文件元数据访问、创建子进程及监听回环端口，最后运行固定的 SDK 样例。检查不读取草稿和用户凭据。运行时检查失败时，源码 Host 保留内置改动排行。指定 `--plugin-scripts` 的验收环境会报告未达标。每个编译进程限制 V8 老生代为 384 MiB，接收结果前按 512 MiB 上限检查常驻内存峰值。超限时丢弃结果并回收进程，峰值检查不能阻止瞬时分配。
+桌面 Nightly 面向 macOS ARM64 和 x64、Windows x64 及 glibc Linux x64，独立 Nightly Host 还面向 glibc Linux ARM64。Electron 管理的桌面 Host 和兼容补丁均使用应用内 `host/plugin-runtime/` 下的程序，独立 Nightly 使用本包程序。两者按需加载 TypeScript 和 QuickJS/Wasm。系统工具只使用 Node 旁的固定版本 Bun，不下载或改用其他本机副本。若只有 Bun 校验失败，隔离动作仍可使用。显式启用的[私有独立构建](../engineering/plugin-distribution.md#本地独立-host)和[本地 Mac 试用版](../engineering/plugin-distribution.md#本地-mac-应用)仍限 macOS ARM64。
+
+首次使用时，Host 验证 [Node 启动程序](../../../apps/host/src/plugins/plugin-node.ts)，[检查平台限制](../../../apps/host/src/plugins/script-launcher.ts)，然后运行固定的 SDK 样例。macOS 核对上游签名，独立检查操作系统对文件元数据访问、创建子进程及监听回环端口的限制。Windows 和 Linux 验证固定摘要、清空工作进程环境并检查 Node 权限和模块白名单。单靠这些检查无法隔离套接字。不受信任的代码在 QuickJS/Wasm 中执行。检查不读取草稿和用户凭据。检查失败时保留内置改动排行。请求了脚本的验收环境会报告未达标。每个编译进程限制 V8 老生代为 384 MiB，接收结果前按 512 MiB 上限检查常驻内存峰值。超限时丢弃结果并回收进程。
 
 ## 受信宿主工具
 
-在通过检查的 Apple Silicon 环境上，自管源码 Host 可启用 `host.full`。先用 `pnpm --filter @ramulus/host plugins:bun` 查看固定版本、来源、大小、摘要、账号和缓存状态。用 `plugins:bun --download` 获取指定发行包，或用 `plugins:bun --import=/absolute/path` 导入对应的 ZIP 或解压后的可执行文件。[安装器](../../../apps/host/src/plugins/bun-install.ts)先校验压缩包再解压，核对程序摘要和签名团队后原子替换。下载失败保留原有副本。
+在支持的目标平台上，自管源码 Host 可启用 `host.full`。先用 `pnpm --filter @ramulus/host plugins:bun` 查看固定版本、来源、大小、摘要、账号和缓存状态。用 `plugins:bun --download` 获取指定发行包，或用 `plugins:bun --import=/absolute/path` 导入对应的 ZIP 或解压后的可执行文件。[安装器](../../../apps/host/src/plugins/bun-install.ts)先校验压缩包再解压，核对程序摘要，在 macOS 上还核对签名团队，然后原子替换。下载失败保留原有副本。
 
-用 `plugins:doctor --plugin-connectors=bun` 只读检查，用 `start:private --plugin-connectors=bun` 显式启用。启动时优先用已验证缓存，缺失时可从符合要求的 `~/.bun/bin/bun` 建立缓存，不自动下载。缓存损坏需重新导入固定发行包。Bun 不可用时普通隔离动作仍可运行。
+用 `plugins:doctor --plugin-connectors=bun` 只读检查，用 `start:private --plugin-connectors=bun` 显式启用。启动时优先用已验证缓存，缺失时可从符合要求的 `~/.bun/bin/` 建立缓存，不自动下载。缓存损坏需重新导入固定发行包。Bun 不可用时普通隔离动作仍可运行。
 
 用 `defineHost` 声明工具的输入、输出和静态样例。同包有普通动作时，把系统模块导入放在独立的宿主模块里。预览不执行作者工厂。授信前核对整个版本、运行时、系统账号和同组成员。每个工具单独选择可调用的本机 Agent。同版其他工具仍须分别授权，受管服务由操作者控制。工具换版后重新授信。代码能访问运行账号可用的文件、网络和程序。共享进程无法防范恶意同组成员或以相同账号运行的其他代码。
 

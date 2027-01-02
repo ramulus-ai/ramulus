@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Releases and app updates](../../docs/en/engineering/releases.md)
 
-Desktop ships license and copyright notices in `Resources/legal/` (`resources/legal/` on Windows and Linux). Release installers include uv, uvx, ripgrep (rg) and jq. Use an existing Bun or Git installation, or install Bun and Windows MinGit on demand through runtime management. Initial downloads require a network connection.
+Desktop ships license and copyright notices in `Resources/legal/` (`resources/legal/` on Windows and Linux). Release installers include uv, uvx, ripgrep (rg) and jq. For general development, use an existing Bun or Git installation, or install Bun and Windows MinGit on demand through runtime management. Initial downloads require a network connection.
 
 Native media and attachment I/O (`src/main/file-io.ts`) exposes trusted-renderer-only `saveFile`, `copyFile`, `copyImage`, and `revealPath` bridges: saving defaults to atomic deduplicated writes into OS Downloads (with an actionable Reveal toast) and supports **Save as…** via native dialogs, copying local files and attachments writes OS file pasteboard references (`text/uri-list` → macOS `NSFilenamesPboardType` / Windows `CF_HDROP`) plus composite PNG bitmaps for images, local workspace files bypass HTTP/renderer memory via verified `realpath` containment, remote direct Hosts stream strictly from allowlisted `/media-stream/` tickets, and **Reveal in file manager** works for registered local workspace files, Companion workspace files, and session-saved downloads while blocking symlink escapes and untrusted paths.
 
@@ -14,13 +14,17 @@ The embedded browser keeps a weak reference to the selected node in the owned gu
 
 Ramulus Desktop runs on Electron.
 
-Nightly Desktop puts experimental Plugins last in the default navigation. Its bundled Host runs the built-in change ranking. For local script authoring use the [Nightly standalone Host](../../docs/en/engineering/plugin-distribution.md#nightly-experiment) and its same-origin Web client. Stable and Beta omit this destination.
+Nightly Desktop puts experimental Plugins last in the default navigation. On [supported Hosts](../../docs/en/engineering/plugin-distribution.md#nightly-experiment), open Plugins to create, preview and install TypeScript plugins directly in Desktop. Stable and Beta omit this destination.
 
-The [Host bundler](scripts/bundle-computer.ts) supports both a [standalone plugin Host](../../docs/en/engineering/plugin-distribution.md#local-standalone-host) and an explicit [local Mac app](../../docs/en/engineering/plugin-distribution.md#local-mac-app). `package:local --private-plugins` creates **Ramulus Plugins.app** with a separate profile and signed Node and Bun executables. Normal packaging rejects private runtime files. Installing a managed Bun alone grants no plugin access.
+Electron manages the Host. Nightly Desktop for macOS (Apple silicon and Intel), Windows x64 and Linux x64 (glibc) includes TypeScript, QuickJS/Wasm and dedicated Node and Bun executables in `host/plugin-runtime/`. Windows uses `node.exe` and `bun.exe`. The standalone Nightly Host also covers Linux ARM64 (glibc).
+
+The first request that needs scripts triggers the isolation checks. If those fail, the built-in change ranking remains available. If only Bun fails verification, ordinary scripts still work. System tools use only the bundled Bun and require approval for each plugin version.
+
+The [Host bundler](scripts/bundle-computer.ts) also supports a [standalone plugin Host](../../docs/en/engineering/plugin-distribution.md#local-standalone-host) and a separate [local Mac preview](../../docs/en/engineering/plugin-distribution.md#local-mac-app). `package:local --private-plugins` creates **Ramulus Plugins.app** with its own profile and signed Node and Bun executables. Release packaging rejects private preview files.
 
 The preview uses its own data folder at `~/.ramulus-plugins`. Set `RAMULUS_PLUGINS_HOME` to a fresh absolute path for a separate trial. The application checks ownership and directory links before opening Electron storage or starting a Host. Preserve any folder that an older local build marked `official` and choose a new one.
 
-For an isolated [Desktop integration check](../../docs/en/engineering/plugin-distribution.md#check-the-desktop-client-locally), the Electron development client can use a separate plugin-enabled Node Host. Only the local operator can browse a private directory or confirm trust for an exact version. Packaging the ordinary Desktop app does not include that Host variant.
+For an isolated [Desktop integration check](../../docs/en/engineering/plugin-distribution.md#check-the-desktop-client-locally), the Electron development client can use a separate plugin-enabled Node Host. Only the local operator can browse a private directory or confirm trust for an exact version.
 
 ### Passkey sign-in
 

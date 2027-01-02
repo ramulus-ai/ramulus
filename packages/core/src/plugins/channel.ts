@@ -2,9 +2,14 @@ import type { PluginSupport } from "./manifest.ts";
 import type { PluginChanges, PluginCommand, PluginInstallation, PluginRun } from "./protocol.ts";
 
 declare const __RAMULUS_STORE_BUILD__: boolean;
+declare const __RAMULUS_REMOTE_PLUGINS__: boolean;
 
 /** Mobile distributors set this when bundling. Request fields and remote configuration cannot change it. */
 export const restrictedPluginBuild = typeof __RAMULUS_STORE_BUILD__ !== "undefined" && __RAMULUS_STORE_BUILD__;
+
+/** A direct Nightly APK still uses the restricted schema, renderer and updater boundary. */
+export const remotePluginBuild =
+  restrictedPluginBuild && typeof __RAMULUS_REMOTE_PLUGINS__ !== "undefined" && __RAMULUS_REMOTE_PLUGINS__;
 
 /** Cap both ends of a connection independently. SDK negotiation cannot expand this list. */
 export function storePluginSupport(support: PluginSupport): PluginSupport {
@@ -145,6 +150,34 @@ function reference(value: unknown): value is string {
 }
 function positive(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** The sole extra device call. A valid envelope does not establish a grant. */
+export function remotePluginCommand(type: string, input: unknown) {
+  if (type !== "plugin.invoke" || !input || typeof input !== "object" || Array.isArray(input)) return false;
+  const {
+    workspaceId,
+    installationId,
+    generation,
+    actionId,
+    input: args,
+    resourceRefs,
+    ...extra
+  } = input as Record<string, unknown>;
+  return (
+    !Object.keys(extra).length &&
+    reference(workspaceId) &&
+    workspaceId !== "plugin-home" &&
+    reference(installationId) &&
+    installationId !== "builtin-changes-ranking" &&
+    positive(generation) &&
+    actionId === "open" &&
+    !!args &&
+    typeof args === "object" &&
+    !Array.isArray(args) &&
+    !Object.keys(args).length &&
+    (resourceRefs === undefined || (Array.isArray(resourceRefs) && !resourceRefs.length))
+  );
 }
 
 /** Limit the wire payload as well as the operation. The Client also

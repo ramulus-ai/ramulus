@@ -6,6 +6,8 @@
 
 `AgentContextView.skillActivity` is optional. Each entry groups evidence for one Skill, turn and action. A structured request, a successful guide read and a successful invocation are distinct. Missing records cannot establish non-use.
 
+The [paired panel contract](src/plugins/remote-views.ts) limits shared installations to a single read-only `open` action with empty input and no resource references. Only a local operator can receive `PluginDetails.deviceAccess` or issue `plugin.device.access` for a specific device, workspace, generation, digest and current decision. The Host converts controls to inert labels and pages to static data. A client validates the full result before displaying it.
+
 [Workbench extensions](src/plugins/extensions.ts) define literal tab, theme and model provider metadata. The virtual author SDK and installation contract use the same fields. Restricted builds reject all three.
 
 The author SDK also carries bounded `meta.description`, action descriptions and static examples for discovery. A root `SKILL.md` is optional untrusted reference data bound to the source digest and excluded from the guest compiler graph. The Host exposes it only through the explicit guide query.

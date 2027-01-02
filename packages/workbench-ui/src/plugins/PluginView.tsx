@@ -7,6 +7,8 @@ import {
   type PluginRun,
   pluginPageContent,
   pluginPageFallback,
+  remotePluginInstallation,
+  remotePluginRun,
   storeRanking,
   storeRankingRun,
 } from "@ramulus/core";
@@ -14,8 +16,14 @@ import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
-import { storeBuild } from "./channel.ts";
-import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
+import { remotePluginBuild, storeBuild } from "./channel.ts";
+import {
+  invalidatesSharedPanel,
+  type PluginTarget,
+  sendPlugin,
+  usePluginMutation,
+  usePluginProjection,
+} from "./connection.ts";
 import { ModelOutcome, ModelReview } from "./ModelReview.tsx";
 import { InlineAnnotation, type OpenPanelAction, type PanelLinks, panelLinks } from "./PanelLinks.tsx";
 
@@ -103,14 +111,22 @@ export function PluginView({
   const area = (key: string) =>
     key === "all" ? t("changes.allShort") : key === "staged" ? t("changes.staged") : t("changes.unstaged");
   let pageIndex = 0;
-  const node = (item: PluginNode): ReactNode => {
+  const children = (items: readonly PluginNode[]) => {
+    // Unscaled meters in one group compare with each other. Explicit scales stay independent.
+    const peak = items.reduce(
+      (max, item) => (item.kind === "meter" && item.max === undefined ? Math.max(max, item.value) : max),
+      0,
+    );
+    return items.map((item) => node(item, peak || 1));
+  };
+  const node = (item: PluginNode, peak = 1): ReactNode => {
     switch (item.kind) {
       case "panel":
       case "stack":
       case "list":
         return (
           <div className="plugin-stack" key={item.key}>
-            {item.children.map(node)}
+            {children(item.children)}
           </div>
         );
       case "text":
@@ -188,7 +204,7 @@ export function PluginView({
               <strong className="num">{number.format(item.value)}</strong>
             </div>
             <span className="plugin-bar" aria-hidden="true">
-              <span style={{ width: `${Math.min(100, (100 * item.value) / (item.max ?? (item.value || 1)))}%` }} />
+              <span style={{ width: `${100 * Math.min(1, item.value / (item.max ?? peak))}%` }} />
             </span>
           </div>
         );
@@ -313,7 +329,7 @@ export function PluginView({
                   {item.sections.map((part) => (
                     <section className="plugin-stack" key={part.key}>
                       <strong dir="auto">{part.title}</strong>
-                      {part.children.map(node)}
+                      {children(part.children)}
                     </section>
                   ))}
                 </div>
@@ -408,6 +424,8 @@ export function RunDisplay({
             : "plugins.unknown"
           : "plugins.suggestion";
   const builtin = run.installationId === "builtin-changes-ranking";
+  // Both ranking surfaces can start a fresh run. Rereading an expired result cannot recover it.
+  const retryRead = builtin ? undefined : refresh;
   if (!storeBuild && run.push) {
     if (
       !target.operator ||
@@ -453,7 +471,7 @@ export function RunDisplay({
       <PluginProblem
         reason={run.diagnostic.code}
         retryAt={run.diagnostic.retryAt}
-        refresh={timedOut(run) || run.diagnostic.code === "host_cooldown" ? undefined : refresh}
+        refresh={timedOut(run) || run.diagnostic.code === "host_cooldown" ? undefined : retryRead}
       />
     );
   if (run.patchStatus === "applying")
@@ -702,7 +720,7 @@ export function RunDisplay({
       {typeof result?.truncated === "number" && result.truncated > 0 ? (
         <span className="plugin-caption">{t("plugins.truncated", { n: result.truncated.toLocaleString(locale) })}</span>
       ) : null}
-      {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
+      {failure ? <PluginProblem reason={failure} refresh={retryRead} /> : null}
     </>
   );
 }
@@ -843,7 +861,9 @@ export function PluginRunView({
     offline: interrupted,
     readFailure,
     refresh,
-  } = usePluginProjection(target, runId, load, ({ events }, current) => {
+  } = usePluginProjection(target, runId, load, (updates, current) => {
+    if (remotePluginBuild && installed?.origin === "private" && invalidatesSharedPanel(updates)) return "retire";
+    const { events } = updates;
     if (
       installed &&
       events.some(
@@ -893,6 +913,26 @@ export function PluginRunView({
         <PluginView frame={prior.frame} builtin disabled onInput={() => {}} />
       </div>
     );
+  if (
+    storeBuild &&
+    data &&
+    !offline &&
+    (installed?.origin === "private" || data.installationId !== "builtin-changes-ranking")
+  ) {
+    if (
+      !remotePluginBuild ||
+      !installed ||
+      !remotePluginInstallation(installed, target.workspaceId) ||
+      data.installationId !== installed.installationId ||
+      data.generation !== installed.generation ||
+      !remotePluginRun(data, target.workspaceId, runId)
+    )
+      return <PluginProblem reason="scope_changed" />;
+    if (data.diagnostic) return <PluginProblem reason={data.diagnostic.code} retryAt={data.diagnostic.retryAt} />;
+    if (data.frame) return <PluginView frame={data.frame} builtin={false} disabled onInput={() => {}} />;
+    if (data.status === "queued" || data.status === "running") return <span role="status">{t("common.loading")}</span>;
+    return <PluginProblem reason="unavailable" />;
+  }
   if (!storeBuild && measurement && data && !offline) {
     if (
       data.runId !== runId ||

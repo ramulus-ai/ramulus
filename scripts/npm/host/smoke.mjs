@@ -18,7 +18,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveBuildSha, standaloneIdentity, target } from "./start.mjs";
+import { nightlyPluginTarget, resolveBuildSha, standaloneIdentity, target } from "./start.mjs";
 
 const packed = resolve(process.argv[2]);
 const platform = target();
@@ -36,7 +36,7 @@ const port = await freePort();
 const origin = `http://127.0.0.1:${port}`;
 const identity = standaloneIdentity(version);
 const nightly = identity.bin === "ramulus-host-nightly";
-const experimental = nightly && platform.name === "@ramulus-ai/host-darwin-arm64";
+const experimental = nightlyPluginTarget(version, platform.name);
 const profile = join(home, identity.profile, String(port));
 const env = {
   PATH: portable ? "/usr/bin:/bin" : process.env.PATH,
@@ -233,8 +233,8 @@ async function pair() {
         await snapshot.body?.cancel();
       }
     }
-    // A shipped loader may still fail the machine's isolation checks. No default
-    // launch may grant system tools, model access or GitHub write connectors.
+    // A browser session cannot grant system trust or push to GitHub even
+    // when the local operator has an available, bundled Bun.
     const plugins = await fetch(`${origin}/api/plugins/capabilities`, {
       headers: { origin, cookie },
       redirect: "error",
@@ -246,8 +246,8 @@ async function pair() {
     assert.ok(entries.includes("builtin"));
     if (!expectLoader) assert.deepEqual(entries, ["builtin"]);
     assert.ok(!entries.includes("host"));
-    for (const cap of ["host.full", "model.request", "agent.delegate", "git.pr.draft", "git.push"])
-      assert.ok(!capabilities.includes(cap), cap);
+    for (const cap of ["host.full", "agent.delegate", "git.push"]) assert.ok(!capabilities.includes(cap), cap);
+    if (!expectLoader) for (const cap of ["model.request", "git.pr.draft"]) assert.ok(!capabilities.includes(cap), cap);
   };
 }
 
@@ -297,6 +297,7 @@ try {
   assert.equal(hostBuild.experimentalPlugins, packageManifest.experimentalPlugins);
   assert.equal(existsSync(join(pkg, "builtins/skills/ramulus-plugin/SKILL.md")), nightly);
   assert.equal(existsSync(join(pkg, "plugin-runtime")), false);
+  assert.equal(existsSync(join(pkg, "host/plugin-runtime")), experimental);
   assert.equal(existsSync(join(pkg, "host/plugin-registry")), false);
   for (const file of [
     "typescript/lib/typescript.js",
@@ -305,10 +306,26 @@ try {
   ])
     assert.equal(existsSync(join(pkg, "host/node_modules", file)), experimental, file);
   const help = run(bin, [...entry, "--help"]);
+  if (linux) {
+    // Run the read-only setup check before plugin diagnostics create the profile.
+    const setup = JSON.parse(run(bin, [...entry, "setup", "--json"]));
+    assert.equal(setup.driver, "ready");
+    assert.equal(setup.virtualDesktop, true);
+    assert.equal(existsSync(profile), false, "setup must not create a profile");
+  }
   if (experimental) {
     assert.match(help, /--plugin-scripts/);
     assert.match(help, /--no-plugin-scripts/);
     assert.match(help, /plugin-bun/);
+    assert.doesNotMatch(help, /plugin-bun.*--download/);
+    const runtime = join(pkg, "host/plugin-runtime");
+    for (const license of ["NODE-LICENSE", "BUN-LICENSE"]) assert.ok(statSync(join(runtime, license)).size > 0);
+    const inspection = JSON.parse(run(bin, [...entry, "plugin-bun"]));
+    assert.equal(inspection.ready, true, "Bundled Bun is missing or invalid");
+    assert.equal(run(join(runtime, windows ? "bun.exe" : "bun"), ["--version"]).trim(), inspection.version);
+    const doctor = JSON.parse(run(bin, [...entry, "doctor", "--plugin-scripts"]));
+    assert.equal(doctor.scripts, "ready");
+    for (const key of ["bun", "providers", "github"]) assert.equal(doctor.connectors[key], "ready", key);
   } else {
     assert.doesNotMatch(help, /--(no-)?plugin-scripts|plugin-bun/);
     for (const args of [
@@ -331,10 +348,6 @@ try {
       assert.ok(statSync(join(pkg, "legal", file)).size > 0, file);
     }
     assert.match(readFileSync(join(pkg, "legal/dependencies.txt"), "utf8"), /Cargo wayland-protocols-plasma@/);
-    const setup = JSON.parse(run(bin, [...entry, "setup", "--json"]));
-    assert.equal(setup.driver, "ready");
-    assert.equal(setup.virtualDesktop, true);
-    assert.equal(existsSync(profile), false, "setup must not create a profile");
     const computerBin = join(pkg, "bin", "ramulus-computer");
     assert.ok(packageManifest.files.includes("bin"), "Host manifest must include bundled bin/");
     assert.equal(statSync(computerBin).isFile(), true);
@@ -378,7 +391,7 @@ try {
   assert.equal(readFileSync(proof, "utf8").trim(), portable ? `${join(pkg, "bin/node")} ramulus-host` : "ramulus-host");
   assert.equal(cli("terminal", "close", terminal.id).closed, true);
   await stop();
-  await start(...(linux ? ["--virtual-desktop"] : experimental ? ["--no-plugin-scripts"] : []));
+  await start(...(linux ? ["--virtual-desktop"] : []), ...(experimental ? ["--no-plugin-scripts"] : []));
   await checkSession(false);
   if (linux) {
     // A new Workbench terminal must see this Host's display and cookie, even

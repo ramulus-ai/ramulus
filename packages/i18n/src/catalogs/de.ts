@@ -13936,10 +13936,20 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Experimentell",
   "plugins.scriptsPaused": "Plugin-Skripte sind vorübergehend nicht verfügbar. Versuche es gleich noch einmal.",
   "plugins.builtinOnly": "Hier sind nur integrierte Plugins verfügbar.",
+  "plugins.deviceShare": "Mit Geräten teilen",
+  "plugins.deviceScope":
+    "Gekoppelte Geräte können dieses schreibgeschützte Panel für {workspace} öffnen. Es läuft auf dem Host. Nach einem Update erneut teilen.",
+  "plugins.deviceConfirm": "{title} mit {device} teilen?",
+  "plugins.deviceShareAction": "Teilen",
+  "plugins.sharedPanelExpired": "Diese geteilte Ansicht ist abgelaufen.",
+  "plugins.backToList": "Zurück zu Plugins",
+  "plugins.sharedPanel": "Geteilt · Schreibgeschützt · {workspace}",
+  "plugins.noSharedPanels":
+    "Für {workspace} sind noch keine Panels freigegeben. Teile eines unter „Plugins“ auf deinem Computer.",
   "plugins.workspace": "Plugins auf diesem Host",
   "plugins.fromTemplate": "Vorlage verwenden",
   "plugins.withAgent": "Plugin mit einem Agenten erstellen",
-  "plugins.idea": "Zum Beispiel die Änderungen dieser Woche in einem Bericht zusammenfassen",
+  "plugins.idea": "Wochenbericht erstellen",
   "plugins.toAgent": "In einem neuen Chat fortfahren",
   "plugins.creationInvalid": "Wechsle zum ursprünglichen Arbeitsbereich oder entferne die Plugin-Anfrage.",
   "plugins.detachCreation": "Plugin-Anfrage entfernen",
@@ -14293,7 +14303,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Interaktive Ansicht nicht verfügbar. Die Abschnitte werden unten angezeigt.",
   "plugins.bunMissing": "Bun ist nicht verfügbar. Systemaktionen sind pausiert.",
   "plugins.bunRepair": "Reparaturschritte anzeigen",
-  "plugins.bunRepairDesktop": "Installiere die signierte Desktop-App mit Bun erneut und starte Ramulus neu.",
+  "plugins.bunRepairDesktop":
+    "Installiere die Ramulus-App oder das eigenständige Host-Paket mit Bun erneut und starte den Host neu.",
   "plugins.bunRepairSelf":
     "Prüfe Bun im Quellverzeichnis oder im Ordner des eigenständigen Hosts. Ergänze den passenden Befehl zur Reparatur um --download oder --import=/absoluter/pfad und starte den Host neu.",
   "plugins.showTable": "Tabelle anzeigen",

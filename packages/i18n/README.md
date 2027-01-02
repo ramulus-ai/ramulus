@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-The Nightly plugin preview uses `plugins.experimental` for the badge and `plugins.builtinOnly` when only built-in tools are available. Use `plugins.scriptsPaused` for a temporary failure with a refresh action. `library.plugins.*` continues to describe Agent bundles.
+The Nightly plugin preview uses `plugins.experimental` for the badge and `plugins.builtinOnly` when only built-in tools are available. On direct Android Nightly, `plugins.noSharedPanels` explains how to share a panel and `plugins.sharedPanel` names the workspace. The Host uses `plugins.deviceShare`, `plugins.deviceScope` and `plugins.deviceConfirm` for per-device access. Use `plugins.scriptsPaused` for a temporary failure with a refresh action. `library.plugins.*` continues to describe Agent bundles.
 
 [Team preview](../../docs/en/architecture/team-protocol.md) · `team.*` covers the team directory, shared Host controls and conversation attribution in `device-messages.ts` and `zh-CN.ts`.
 

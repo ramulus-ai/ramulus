@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { isVirtualFileRoot } from "../model/file-reference.ts";
 import { useTabHidden } from "../shell/context.ts";
-import { pluginPreview } from "./channel.ts";
+import { pluginPreview, remotePluginBuild } from "./channel.ts";
 
 export type PluginTarget = {
   id: string;
@@ -160,6 +160,12 @@ export async function sendPlugin<T extends PluginCommand["type"]>(
   return receipt.result ?? {};
 }
 
+// The device stream reports workspace-wide access changes. Even a later
+// grant for the same version cannot authorize a previously opened result.
+export function invalidatesSharedPanel({ events, reset }: PluginChanges) {
+  return reset || events.some((event) => event.type === "plugin.access.changed");
+}
+
 type Snapshot = { seq: number };
 type Data<T> = { session: AbortSignal; key: string; value: T };
 export function usePluginProjection<T extends Snapshot>(
@@ -210,10 +216,9 @@ export function usePluginProjection<T extends Snapshot>(
         const snapshot = await load(signal);
         if (signal.aborted || started !== epoch) return;
         if (pendingThrough <= snapshot.seq) pendingThrough = 0;
-        value = snapshot;
-        setData({ session: target.session, key, value });
-        if (!streamInterrupted) setInterruption(null);
-        clearTimeout(retry);
+        // Joining a stream with a newer cursor synchronously resets this read.
+        // Subscribe before exposing the snapshot so a new panel can catch up
+        // without retiring a view that has never been shown.
         if (!unsubscribe && listen)
           unsubscribe = observePlugins(target.api, target.workspaceId, snapshot.seq, (updates, ended) => {
             if (signal.aborted) return;
@@ -257,9 +262,24 @@ export function usePluginProjection<T extends Snapshot>(
               value = action.interim;
               setData({ session: target.session, key, value });
             }
-            if (!value || (inFlight && invalidated)) void read();
+            if (
+              remotePluginBuild &&
+              resource === "list" &&
+              updates.events.some((e) => e.type === "plugin.access.changed")
+            ) {
+              // Revoke above immediately. Wait for a batch of device changes to
+              // settle before starting another catalog request in the WebView.
+              pendingThrough = 0;
+              clearTimeout(retry);
+              retry = setTimeout(() => void read(), 150);
+            } else if (!value || (inFlight && invalidated)) void read();
             else if (action) void read(invalidated ? Infinity : updates.seq);
           });
+        if (signal.aborted || started !== epoch) return;
+        value = snapshot;
+        setData({ session: target.session, key, value });
+        if (!streamInterrupted) setInterruption(null);
+        clearTimeout(retry);
       } catch (error) {
         if (signal.aborted || started !== epoch) return;
         const status = error instanceof Error && "status" in error ? Number(error.status) : 0;
@@ -296,7 +316,7 @@ export function usePluginProjection<T extends Snapshot>(
       unsubscribe?.();
       clearTimeout(retry);
     };
-  }, [target, load, listen, key]);
+  }, [target, load, listen, key, resource]);
   return {
     data: target && !target.session.aborted && data?.session === target.session && data.key === key ? data.value : null,
     offline: !!interrupted || !target?.online || target.session.aborted,

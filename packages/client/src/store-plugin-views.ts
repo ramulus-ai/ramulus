@@ -1,13 +1,18 @@
 import {
+  type PluginCatalog,
   type PluginChanges,
   type PluginRun,
+  remotePluginBuild,
+  remotePluginCommand,
+  remotePluginRun,
   storePluginChanges,
   storePluginCommand,
   storeRankingRun,
 } from "@ramulus/core";
 
-interface RankingView {
+interface RestrictedView {
   workspace: string;
+  installationId: string;
   generation: number;
   revision: number;
   event?: string;
@@ -17,9 +22,37 @@ interface RankingView {
 /** One authenticated client. Keep only the current control identity,
  * never the paths, displayed data, submitted values or full frames. */
 export class StorePluginViews {
-  #views = new Map<string, RankingView>();
+  #views = new Map<string, RestrictedView>();
+  // Only remember installation identities from this authenticated client's
+  // filtered catalog. A share never supplies arbitrary input or callbacks.
+  #panels = new Map<string, { seq: number; ids: Map<string, number> }>();
   clear() {
     this.#views.clear();
+    this.#panels.clear();
+  }
+
+  catalogReader(workspace: string, cursor?: string) {
+    const previous = this.#panels.get(workspace);
+    return (page: PluginCatalog) => {
+      // A late continuation cannot repopulate a revoked or replaced catalog.
+      if (this.#panels.get(workspace) !== previous || (cursor && !previous)) return page;
+      // Load more rechecks page one before reusing a prefix at the same sequence.
+      const panels =
+        previous && (cursor || (page.cursor && previous.seq === page.seq))
+          ? previous
+          : { seq: page.seq, ids: new Map<string, number>() };
+      for (const item of page.items) {
+        if (item.origin === "private") panels.ids.set(item.installationId, item.generation);
+      }
+      this.#panels.delete(workspace);
+      if (!panels.ids.size && !page.cursor) return page;
+      if (this.#panels.size >= 32) {
+        const oldest = this.#panels.keys().next();
+        if (!oldest.done) this.#panels.delete(oldest.value);
+      }
+      this.#panels.set(workspace, panels);
+      return page;
+    };
   }
 
   // Keep the sequence and revision floor when a response cannot be trusted.
@@ -31,7 +64,14 @@ export class StorePluginViews {
 
   observe(run: PluginRun, workspace: string, id: string) {
     const previous = this.#views.get(id);
-    if (!storeRankingRun(run, workspace, id)) {
+    if (
+      !storeRankingRun(run, workspace, id) &&
+      !(
+        remotePluginBuild &&
+        remotePluginRun(run, workspace, id) &&
+        this.#panels.get(workspace)?.ids.get(run.installationId) === run.generation
+      )
+    ) {
       this.invalidate(workspace, id);
       throw new Error("unsupported_channel");
     }
@@ -41,6 +81,7 @@ export class StorePluginViews {
     if (
       previous &&
       (previous.workspace !== workspace ||
+        previous.installationId !== run.installationId ||
         previous.generation !== run.generation ||
         seq < previous.seq ||
         (frame && frame.revision < previous.revision))
@@ -53,6 +94,7 @@ export class StorePluginViews {
     }
     this.#views.set(id, {
       workspace,
+      installationId: run.installationId,
       seq,
       generation: run.generation,
       revision: frame?.revision ?? 0,
@@ -69,6 +111,14 @@ export class StorePluginViews {
   }
 
   allows(type: string, input: unknown) {
+    if (remotePluginBuild && remotePluginCommand(type, input)) {
+      const { workspaceId, installationId, generation } = input as {
+        workspaceId: string;
+        installationId: string;
+        generation: number;
+      };
+      return this.#panels.get(workspaceId)?.ids.get(installationId) === generation;
+    }
     if (!storePluginCommand(type, input)) return false;
     if (type === "plugin.input") {
       const { instance, workspaceId, generation, revision, event } = input as Record<string, unknown>;
@@ -113,10 +163,12 @@ export class StorePluginViews {
         }
       }
     }
-    if (invalidate)
+    if (invalidate) {
+      this.#panels.delete(workspace);
       for (const [id, view] of this.#views) {
         if (view.workspace === workspace) this.#views.delete(id);
       }
+    }
     return { ...changes, events };
   }
 }

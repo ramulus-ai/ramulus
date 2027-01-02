@@ -12,8 +12,10 @@ import {
   PluginPageProgram,
   type PluginPushRequest,
   type PluginSelectionRequest,
+  remotePluginRun,
   storeRankingRun,
 } from "@ramulus/core";
+import { CommandError } from "../command-error.ts";
 import { setToolAccess, toolAccess } from "./agent-tools.ts";
 import { PluginAutomations } from "./automation.ts";
 import { sourceDigest } from "./build.ts";
@@ -27,6 +29,7 @@ import {
 } from "./catalog.ts";
 import {
   type DraftCopyScope,
+  devicePanelRequest,
   type PluginActor,
   PluginContext,
   type PluginOptions,
@@ -35,6 +38,7 @@ import {
   pluginSupportForActor,
   reject,
 } from "./context.ts";
+import { setDeviceAccess } from "./device-panels.ts";
 import { PluginDrafts } from "./drafts.ts";
 import { retireExecutionGrants } from "./removal.ts";
 import { PluginRuns } from "./runs.ts";
@@ -218,11 +222,38 @@ export class PluginService {
     return this.#ctx.prepareRuntime();
   }
 
+  /** Reject unshared invocations before creating a device receipt. The
+   * transaction rechecks the grant after any asynchronous runtime startup. */
+  allowsDevicePanel(id: string, cmd: PluginCommand) {
+    if (cmd.type !== "plugin.invoke" || !devicePanelRequest(cmd)) return false;
+    try {
+      const actor = this.#ctx.actor(id, cmd.workspaceId, "builtin");
+      if (actor.kind !== "device") return false;
+      const pkg = this.#catalog.lookupAction(actor, cmd.workspaceId, cmd.installationId, cmd.actionId);
+      return pkg.installation.generation === cmd.generation;
+    } catch (error) {
+      if (!(error instanceof CommandError)) throw error;
+      return false;
+    }
+  }
+
+  prepareDevicePanels(id: string, workspace: string) {
+    if (!this.#ctx.options.prepareRuntime || this.#ctx.options.scripts) return;
+    if (
+      this.#ctx.repo.plugins.records("deviceAccess", workspace).some((row) => {
+        const recipients = (row.data as { devices?: unknown } | null)?.devices;
+        return row.owner === "local-operator" && Array.isArray(recipients) && recipients.includes(id);
+      })
+    )
+      return this.#ctx.prepareRuntime();
+  }
+
   prepareCommand(actorId: string, cmd: PluginCommand) {
     if (!this.#ctx.options.prepareRuntime || this.#ctx.options.scripts) return;
     // Never wait on a probe to stop work, withdraw access or use a builtin.
     if (
       ("installationId" in cmd && cmd.installationId === builtinRankingId) ||
+      (cmd.type === "plugin.device.access" && !cmd.enabled) ||
       (cmd.type.startsWith("plugin.draft.") && cmd.type !== "plugin.draft.import") ||
       [
         "plugin.safeMode",
@@ -240,7 +271,7 @@ export class PluginService {
     )
       return;
     const actor = this.#ctx.authorize(actorId, cmd);
-    if (!pluginDevice(actor)) return this.prepareRuntime();
+    if (!pluginDevice(actor) || this.allowsDevicePanel(actorId, cmd)) return this.prepareRuntime();
   }
 
   support() {
@@ -513,6 +544,22 @@ export class PluginService {
   subscribe(listener: (workspace: string) => void) {
     return this.#ctx.subscribe(listener);
   }
+  /** Invalidate the operator's sharing choices without exposing the device roster or revoking any panel. */
+  panelDevicesChanged() {
+    this.#ctx.repo.write(() =>
+      this.#ctx.notify(
+        "local-operator",
+        {
+          workspaceId: PLUGIN_HOME,
+          type: "plugin.access.changed",
+          resourceId: "devices",
+          status: "expired",
+          revision: 0,
+        },
+        true,
+      ),
+    );
+  }
   watchSource(actorId: string, workspace: string, stop: () => void) {
     const actor = this.#ctx.actor(actorId, workspace, "builtin");
     return this.#ctx.watchSource(actor, workspace, stop);
@@ -559,7 +606,9 @@ export class PluginService {
   list(actorId: string, workspace: string, cursor?: string, includeSlots = false, availability?: ActionAvailability) {
     const actor = this.#ctx.actor(actorId, workspace, "builtin");
     if (pluginDevice(actor)) {
-      const page = this.#catalog.list(actor, workspace, cursor);
+      const page = this.#catalog.list(actor, workspace, cursor, false, {
+        remoteViews: actor.kind === "device" && availability?.remoteViews === true,
+      });
       return { ...page, items: page.items.map((item) => ({ ...item, actions: ["open"] })) };
     }
     return this.#catalog.list(actor, workspace, cursor, includeSlots, availability);
@@ -698,8 +747,33 @@ export class PluginService {
   run(actorId: string, workspace: string, id: string) {
     const actor = this.#ctx.actor(actorId, workspace, "builtin");
     const run = this.#runs.inspect(actor, workspace, id);
-    if (pluginDevice(actor) && !storeRankingRun(run, workspace, id)) reject("not_found");
-    return { ...run, seq: this.#ctx.changes(actorId, workspace, -1).seq };
+    const seq = this.#ctx.changes(actorId, workspace, -1).seq;
+    if (pluginDevice(actor) && !storeRankingRun(run, workspace, id)) {
+      const { runId, workspaceId, installationId, generation, actionId, mode, status, frame, diagnostic } = run;
+      const panel = {
+        runId,
+        workspaceId,
+        installationId,
+        generation,
+        actionId,
+        mode,
+        status,
+        seq,
+        ...(status === "succeeded" && frame ? { frame } : {}),
+        ...(diagnostic
+          ? {
+              diagnostic: {
+                code: diagnostic.code,
+                retry: diagnostic.retry,
+                ...(diagnostic.retryAt !== undefined ? { retryAt: diagnostic.retryAt } : {}),
+              },
+            }
+          : {}),
+      };
+      if (actor.kind !== "device" || !remotePluginRun(panel, workspace, id)) reject("not_found");
+      return panel;
+    }
+    return { ...run, seq };
   }
   /** Page bytes are requested separately and never enter a run, event or receipt. */
   pageProgram(actorId: string, workspace: string, id: string, generation: number, revision: number) {
@@ -906,11 +980,18 @@ export class PluginService {
           { serviceSeconds: cmd.seconds },
         );
       }
+      case "plugin.device.access": {
+        const pkg = this.#catalog.lookup(actor, workspace, cmd.installationId);
+        if (cmd.enabled) this.#catalog.guard(actor, pkg);
+        const result = setDeviceAccess(this.#ctx, actor, pkg, cmd);
+        if (!cmd.enabled) this.#runs.revokeAction(workspace, cmd.installationId, "open", cmd.deviceId);
+        return result;
+      }
       case "plugin.tool.access": {
         const pkg = this.#catalog.lookup(actor, workspace, cmd.installationId);
         this.#catalog.guard(actor, pkg);
         const result = setToolAccess(this.#ctx, actor, pkg, pluginAction(pkg, cmd.actionId), cmd);
-        if (!cmd.enabled) this.#runs.revokeTool(workspace, cmd.installationId, cmd.actionId, cmd.agentId);
+        if (!cmd.enabled) this.#runs.revokeAction(workspace, cmd.installationId, cmd.actionId, `agent:${cmd.agentId}`);
         return result;
       }
       case "plugin.host.trust": {

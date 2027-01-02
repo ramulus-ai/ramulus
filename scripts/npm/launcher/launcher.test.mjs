@@ -129,7 +129,7 @@ test("only the matching standalone Nightly archive can carry the experimental ru
   for (const wrong of [
     { version: "0.1.7" },
     { version: "0.1.7-beta.3" },
-    { name: "@ramulus-ai/host-darwin-x64" },
+    { name: "@ramulus-ai/host-linux-x64-musl" },
     { bin: { "ramulus-host": "./start.mjs" } },
     { buildSha: "" },
     { experimentalPlugins: false },
@@ -193,7 +193,12 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   createPackage(name);
   assert.throws(() => releaseAssets(dir, version), /Private plugin/);
   writeFileSync(build, "{}");
-  for (const item of ["plugin-runtime/bun", "host/node_modules/@jitl/guest.wasm", "host/plugin-registry/index.json"]) {
+  for (const item of [
+    "plugin-runtime/bun",
+    "host/plugin-runtime/node.exe",
+    "host/node_modules/@jitl/guest.wasm",
+    "host/plugin-registry/index.json",
+  ]) {
     const path = join(folder, item);
     mkdirSync(join(path, ".."), { recursive: true });
     writeFileSync(path, "fixture");

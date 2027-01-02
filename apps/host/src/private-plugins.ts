@@ -1,17 +1,21 @@
-// Explicit private Host entry. The diagnostic path does not load main.ts,
+// Script-enabled standalone Host entry. The diagnostic path does not load main.ts,
 // open a Host database or vault, bind the Host server or read workspace files.
 import { provideScriptRuntime } from "./plugins/launch.ts";
-import { prepareSourcePlugins, sourceOptions } from "./plugins/source-runtime.ts";
+import { bundledPluginRuntime } from "./plugins/plugin-node.ts";
+import { nightlyConnectors, prepareSourcePlugins, sourceOptions } from "./plugins/source-runtime.ts";
 
 const options = sourceOptions(process.argv.slice(2));
 if (!options) {
   console.error(JSON.stringify({ error: "invalid_plugin_options" }));
   process.exitCode = 2;
 } else {
+  // An explicit list replaces the Nightly defaults. Source and private
+  // builds retain their operator-selected connectors.
+  const connectors = bundledPluginRuntime() && !options.connectors.size ? nightlyConnectors : options.connectors;
   const inspect = async (signal?: AbortSignal) => {
     const { report, adapters } = await prepareSourcePlugins(
       options.command,
-      options.connectors,
+      connectors,
       options.directory,
       options.operations,
       signal,

@@ -13684,10 +13684,20 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.experimental": "Экспериментально",
   "plugins.scriptsPaused": "Скрипты плагинов временно недоступны. Повторите попытку чуть позже.",
   "plugins.builtinOnly": "Здесь доступны только встроенные плагины.",
+  "plugins.deviceShare": "Поделиться с устройствами",
+  "plugins.deviceScope":
+    "На сопряжённых устройствах можно открыть эту панель для {workspace} в режиме чтения. Она работает на Host. После обновления откройте доступ заново.",
+  "plugins.deviceConfirm": "Открыть устройству «{device}» доступ к панели «{title}»?",
+  "plugins.deviceShareAction": "Открыть доступ",
+  "plugins.sharedPanelExpired": "Срок действия этой общей панели истёк.",
+  "plugins.backToList": "К списку плагинов",
+  "plugins.sharedPanel": "Общий доступ · Только чтение · {workspace}",
+  "plugins.noSharedPanels":
+    "Для {workspace} пока нет общих панелей. Откройте доступ в разделе «Плагины» на компьютере.",
   "plugins.workspace": "Плагины на этом Host",
   "plugins.fromTemplate": "Использовать шаблон",
   "plugins.withAgent": "Создать плагин вместе с агентом",
-  "plugins.idea": "Например, собрать изменения за неделю в отчёт",
+  "plugins.idea": "Составь отчёт за неделю",
   "plugins.toAgent": "Продолжить в новом чате",
   "plugins.creationInvalid": "Вернитесь в исходную рабочую область или удалите запрос на создание плагина.",
   "plugins.detachCreation": "Удалить запрос на создание плагина",
@@ -14030,7 +14040,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.sectionsFallback": "Интерактивный просмотр недоступен. Разделы показаны ниже.",
   "plugins.bunMissing": "Bun недоступен. Системные действия приостановлены.",
   "plugins.bunRepair": "Как исправить",
-  "plugins.bunRepairDesktop": "Переустановите подписанное настольное приложение с Bun и перезапустите Ramulus.",
+  "plugins.bunRepairDesktop":
+    "Переустановите приложение Ramulus или отдельный пакет Host со встроенным Bun и перезапустите Host.",
   "plugins.bunRepairSelf":
     "Проверьте Bun из каталога исходного кода или автономного Host. Для восстановления добавьте к соответствующей команде --download или --import=/абсолютный/путь и перезапустите Host.",
   "plugins.showTable": "Показать таблицу",

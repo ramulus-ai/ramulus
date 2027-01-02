@@ -3,6 +3,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { buildVersion } from "../../../scripts/release-version.mjs";
 import { inspectMacArchives, inspectMacArchivesAsync } from "./mac-archives.mjs";
+import { verifyNightlyPluginRuntime } from "./verify-packaged-host.mjs";
 
 function run(command, args, env = {}) {
   return execFileSync(command, args, { encoding: "utf8", env: { ...process.env, ...env } });
@@ -37,7 +38,13 @@ export function verifyDmgSignature(dmg, teamId, execute = run) {
   execute("/usr/bin/codesign", ["--verify", "--strict", `-R=${developerIdRequirement(teamId)}`, dmg]);
 }
 
-function verifyMac(zip, dmg, teamId, execute, mountRoot, appName, appId) {
+function pluginChecks(app, appId, arch) {
+  return appId === "dev.ramulus.desktop.nightly"
+    ? verifyNightlyPluginRuntime(join(app, "Contents", "Resources", "host"), "darwin", arch)
+    : [];
+}
+
+function verifyMac(zip, dmg, teamId, execute, mountRoot, appName, appId, arch) {
   verifyDmgSignature(dmg, teamId, execute);
   execute("/usr/bin/xcrun", ["stapler", "validate", dmg]);
   execute("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", dmg]);
@@ -45,6 +52,7 @@ function verifyMac(zip, dmg, teamId, execute, mountRoot, appName, appId) {
   function verifyApp(app) {
     execute("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
     execute("/usr/bin/codesign", ["--verify", `-R=${requirement}`, app]);
+    for (const args of pluginChecks(app, appId, arch)) execute("/usr/bin/codesign", args);
     execute("/usr/bin/xcrun", ["stapler", "validate", app]);
     execute("/usr/bin/syspolicy_check", ["distribution", app]);
   }
@@ -52,7 +60,7 @@ function verifyMac(zip, dmg, teamId, execute, mountRoot, appName, appId) {
   inspectMacArchives(zip, dmg, verifyApp, execute, mountRoot, appName);
 }
 
-async function verifyMacAsync(zip, dmg, teamId, execute, mountRoot, appName, appId) {
+async function verifyMacAsync(zip, dmg, teamId, execute, mountRoot, appName, appId, arch) {
   await Promise.all([
     execute("/usr/bin/codesign", ["--verify", "--strict", `-R=${developerIdRequirement(teamId)}`, dmg]),
     execute("/usr/bin/xcrun", ["stapler", "validate", dmg]),
@@ -62,6 +70,7 @@ async function verifyMacAsync(zip, dmg, teamId, execute, mountRoot, appName, app
   async function verifyApp(app) {
     await execute("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
     await execute("/usr/bin/codesign", ["--verify", `-R=${requirement}`, app]);
+    for (const args of pluginChecks(app, appId, arch)) await execute("/usr/bin/codesign", args);
     await execute("/usr/bin/xcrun", ["stapler", "validate", app]);
     await execute("/usr/bin/syspolicy_check", ["distribution", app]);
   }
@@ -129,13 +138,14 @@ export function verifyReleaseSignatures(
   const appId = nightly ? "dev.ramulus.desktop.nightly" : "dev.ramulus.desktop";
   const artifact = (extension) => releaseArtifact(dir, version, arch, appName, nightly, extension);
   if (platform === "mac" && (arch === "arm64" || arch === "x64")) {
-    verifyMac(artifact(".zip"), artifact(".dmg"), teamId, execute, mountRoot, appName, appId);
+    verifyMac(artifact(".zip"), artifact(".dmg"), teamId, execute, mountRoot, appName, appId, arch);
   } else if (platform === "win" && arch === "x64") {
     if (!/^[0-9A-F]{64}$/i.test(winSignerSha256 ?? "")) throw new Error("Invalid WIN_SIGNER_SHA256");
     const installer = windowsSigner(artifact(".exe"), execute);
     const app = windowsSigner(join(dir, "win-unpacked", `${appName}.exe`), execute);
     if (installer !== app) throw new Error("Windows installer and application use different signing certificates");
     if (installer !== winSignerSha256.toUpperCase()) throw new Error("Unexpected Windows signing certificate");
+    if (nightly) verifyNightlyPluginRuntime(join(dir, "win-unpacked", "resources", "host"), "win32", arch);
   } else {
     throw new Error(`Unexpected signing target ${platform}-${arch}`);
   }
@@ -151,7 +161,7 @@ export async function verifyReleaseSignaturesAsync(
   const appId = nightly ? "dev.ramulus.desktop.nightly" : "dev.ramulus.desktop";
   const artifact = (extension) => releaseArtifact(dir, version, arch, appName, nightly, extension);
   if (platform === "mac" && (arch === "arm64" || arch === "x64")) {
-    await verifyMacAsync(artifact(".zip"), artifact(".dmg"), teamId, execute, mountRoot, appName, appId);
+    await verifyMacAsync(artifact(".zip"), artifact(".dmg"), teamId, execute, mountRoot, appName, appId, arch);
   } else if (platform === "win" && arch === "x64") {
     if (!/^[0-9A-F]{64}$/i.test(winSignerSha256 ?? "")) throw new Error("Invalid WIN_SIGNER_SHA256");
     const [installer, app] = await Promise.all([
@@ -160,6 +170,7 @@ export async function verifyReleaseSignaturesAsync(
     ]);
     if (installer !== app) throw new Error("Windows installer and application use different signing certificates");
     if (installer !== winSignerSha256.toUpperCase()) throw new Error("Unexpected Windows signing certificate");
+    if (nightly) verifyNightlyPluginRuntime(join(dir, "win-unpacked", "resources", "host"), "win32", arch);
   } else {
     throw new Error(`Unexpected signing target ${platform}-${arch}`);
   }

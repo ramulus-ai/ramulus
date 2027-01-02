@@ -50,6 +50,7 @@ function setup(
   actionAccess?: PluginDetails["actionAccess"],
   stateTarget?: Pick<PluginTarget, "workspaceId" | "workspaceName"> & {
     diagnosticWorkspaces?: { id: string; name: string }[];
+    deviceAccess?: PluginDetails["deviceAccess"];
   },
 ) {
   const installation = stateTarget ? { ...item, workspaceId: stateTarget.workspaceId } : item;
@@ -58,6 +59,7 @@ function setup(
     authoring,
     retainedCredit,
     actionAccess,
+    deviceAccess: stateTarget?.deviceAccess,
     source: stateTarget ? "state" : "sample",
     history,
     agents: [],
@@ -70,7 +72,7 @@ function setup(
   const command = vi.fn(async (_type, _input, commandId) => ({
     commandId,
     status: "accepted",
-    result: { draftId: "new", revision: "1", sourceDigest: installed.sourceDigest },
+    result: { draftId: "new", revision: "1", sourceDigest: installed.sourceDigest } as Record<string, string>,
   }));
   const registry = vi.fn();
   const draft = vi.fn();
@@ -113,6 +115,91 @@ function setup(
   );
   return { view, command, open, details, initial, target, registry, draft };
 }
+
+const deviceAccess = {
+  binding: "c".repeat(64),
+  devices: [{ id: "pixel", name: "Garden phone", enabled: false }],
+};
+
+it("confirms the exact version and device, refreshes the grant and withdraws it without another prompt", async () => {
+  const { view, command, details, initial } = setup(undefined, true, undefined, [], undefined, {
+    workspaceId: "ws",
+    workspaceName: "Garden",
+    deviceAccess,
+  });
+  const binding = "d".repeat(64);
+  const toggle = () => view.getByRole("switch", { name: "Garden phone" });
+  command.mockImplementation(async (_type, { enabled }, commandId) => {
+    details.mockResolvedValue({
+      ...initial,
+      deviceAccess: { binding, devices: [{ ...deviceAccess.devices[0], enabled }] },
+    });
+    return { commandId, status: "accepted", result: { installationId: "personal", generation: "7" } };
+  });
+  fireEvent.click(await view.findByText("Share with devices"));
+  fireEvent.click(toggle());
+  expect(await view.findByText("Share List with Garden phone?")).toBeTruthy();
+  expect(view.getAllByText(/read-only panel for Garden/).length).toBeGreaterThan(0);
+  fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(toggle().hasAttribute("disabled")).toBe(false));
+  expect(command).not.toHaveBeenCalled();
+  fireEvent.click(toggle());
+  fireEvent.click(await view.findByRole("button", { name: "Share" }));
+  const scope = {
+    workspaceId: "ws",
+    installationId: "personal",
+    expectedGeneration: 7,
+    digest: item.digest,
+    deviceId: "pixel",
+  };
+  await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("true"));
+  expect(command).toHaveBeenCalledExactlyOnceWith(
+    "plugin.device.access",
+    { ...scope, binding: deviceAccess.binding, enabled: true },
+    expect.any(String),
+  );
+  fireEvent.click(toggle());
+  await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("false"));
+  expect(command).toHaveBeenLastCalledWith(
+    "plugin.device.access",
+    { ...scope, binding, enabled: false },
+    expect.any(String),
+  );
+  expect(command).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a failed change visible and reloads the Host decision without resubmitting", async () => {
+  const { view, command, details } = setup(undefined, true, undefined, [], undefined, {
+    workspaceId: "ws",
+    deviceAccess: { ...deviceAccess, devices: [{ id: "pixel", name: "Phone", enabled: true }] },
+  });
+  command.mockImplementationOnce(async (_type, _input, commandId) => ({
+    commandId,
+    status: "rejected",
+    error: { code: "consent_expired" },
+    result: {},
+  }));
+  fireEvent.click(await view.findByText("Share with devices"));
+  fireEvent.click(view.getByRole("switch", { name: "Phone" }));
+  await waitFor(() => {
+    expect(details).toHaveBeenCalledTimes(2);
+    expect(view.getByRole("switch", { name: "Phone" }).hasAttribute("disabled")).toBe(false);
+  });
+  expect(view.getByText(/Approval expired/)).toBeTruthy();
+  expect(view.getByRole("switch", { name: "Phone" }).getAttribute("aria-checked")).toBe("true");
+  expect(command).toHaveBeenCalledOnce();
+});
+
+it.each([{ workspaceId: PLUGIN_HOME, deviceAccess }, { workspaceId: "ws" }])(
+  "hides sharing without both a workspace and Host eligibility (%j)",
+  async (state) => {
+    const { view, details, command } = setup(undefined, true, undefined, [], undefined, state);
+    await view.findByText(item.digest.slice(0, 12));
+    expect(view.queryByText("Share with devices")).toBeNull();
+    expect(details).toHaveBeenCalledOnce();
+    expect(command).not.toHaveBeenCalled();
+  },
+);
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

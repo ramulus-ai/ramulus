@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acceptsPluginValue } from "@ramulus/core";
 import {
@@ -13,7 +12,7 @@ import {
   type TrustedSwap,
   type TrustedUpdate,
 } from "../application/plugins/trusted-runtime.ts";
-import { localBun, release, resolveBun, verify } from "./bun-install.ts";
+import { bundledBun, bunPrincipal, localBun, release, resolveBun, verify } from "./bun-install.ts";
 import { BunProcess } from "./bun-process.ts";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -44,14 +43,17 @@ type Options = {
   workspace: (workspace: string) => string;
   idleMs?: number;
 };
-export async function prepareBun(mode?: "start" | "doctor" | "desktop") {
-  // A private Desktop always uses the sibling of its signed Node. A damaged
-  // bundle must never silently pick up a different runtime from the account.
-  const binary =
-    mode === "desktop" ? join(dirname(process.execPath), "bun") : mode ? await resolveBun(mode) : localBun();
-  if (!mode || mode === "desktop") await verify(binary);
+export async function prepareBun(mode?: "start" | "doctor" | "desktop" | "nightly") {
+  let binary: string;
+  if (mode === "start" || mode === "doctor") {
+    binary = await resolveBun(mode);
+  } else {
+    // Nightly ships a dedicated plugin Node on both Desktop and standalone.
+    binary = mode === "nightly" ? bundledBun() : mode === "desktop" ? bundledBun(process.execPath) : localBun();
+    await verify(binary);
+  }
   const bytes = release.bytes;
-  const principal = String(userInfo().uid);
+  const principal = String(await bunPrincipal());
   const identity = { version: release.version, digest: release.digest, bytes, principal };
   return (options: Options): TrustedRuntime => new SharedBun(options, binary, identity);
 }

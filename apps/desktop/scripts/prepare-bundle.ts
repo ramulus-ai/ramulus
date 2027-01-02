@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { buildMacPermissionGuide } from "./build-permission-guide.ts";
 import {
   bundleHostRuntime,
+  nightlyDesktopPlugins,
   runPnpm,
   type StageManagedRuntimesOptions,
   stageBrandIcons,
@@ -35,7 +36,7 @@ export interface PrepareBundleResult {
   brandIcons: string[];
 }
 
-export function prepareDesktopBundle(options: PrepareBundleOptions = {}): PrepareBundleResult {
+export async function prepareDesktopBundle(options: PrepareBundleOptions = {}): Promise<PrepareBundleResult> {
   const resourcesDir = options.resourcesDir ? resolve(options.resourcesDir) : resolve(desktopRoot, "resources");
 
   if (!options.skipBuild) {
@@ -64,24 +65,28 @@ export function prepareDesktopBundle(options: PrepareBundleOptions = {}): Prepar
     computerUiaBinary = staged.uia;
   }
 
+  const platform = options.managedRuntimes?.platform ?? options.platform ?? process.platform;
+  const arch = options.managedRuntimes?.arch ?? process.arch;
+  const experimentalPlugins = nightlyDesktopPlugins(process.env.RAMULUS_RELEASE_VERSION ?? "", platform, arch);
   const hostEntry = bundleHostRuntime(resourcesDir, {
+    distribution: "desktop",
     managedRuntimes: {
       ...(options.platform ? { platform: options.platform } : {}),
       ...(options.env ? { env: options.env } : {}),
       ...options.managedRuntimes,
     },
   });
+  if (experimentalPlugins) {
+    const { stageNightlyPluginFiles } = await import("../../../scripts/npm/host/plugin-files.mjs");
+    await stageNightlyPluginFiles(repoRoot, resourcesDir, (options.env ?? process.env).RAMULUS_STAGE_PLUGIN_BUN);
+  }
   const brandIcons = stageBrandIcons(resourcesDir);
-  if ((options.platform ?? process.platform) === "darwin") {
-    buildMacPermissionGuide({
-      resourcesDir,
-      arch: options.managedRuntimes?.arch ?? process.arch,
-      platform: options.platform ?? process.platform,
-    });
+  if (platform === "darwin") {
+    buildMacPermissionGuide({ resourcesDir, arch, platform });
   }
   verifyPackagedResources(resourcesDir, {
-    platform: options.platform ?? process.platform,
-    arch: options.managedRuntimes?.arch ?? process.arch,
+    platform,
+    arch,
     requireComputer: !options.skipComputer,
     requireRuntimes: Boolean(
       options.managedRuntimes?.requireBundled ?? (options.env ?? process.env).RAMULUS_REQUIRE_BUNDLED_RUNTIMES === "1",
@@ -124,5 +129,5 @@ function parseCliArgs(argv: readonly string[]): PrepareBundleOptions {
 }
 
 if (import.meta.main) {
-  prepareDesktopBundle(parseCliArgs(process.argv.slice(2)));
+  await prepareDesktopBundle(parseCliArgs(process.argv.slice(2)));
 }

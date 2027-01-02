@@ -183,7 +183,7 @@ jobs:
           set -euo pipefail
           apk_path="${RUNNER_TEMP}/nightly-android/Ramulus-Nightly-${INPUT_VERSION}-android.apk"
           test -s "$apk_path"
-          node apps/mobile/scripts/verify-package.mjs "$apk_path"
+          node apps/mobile/scripts/verify-package.mjs --nightly-version "$INPUT_VERSION" "$apk_path"
           apkanalyzer_path="$(find "${ANDROID_HOME}" -type f -name apkanalyzer | sort | tail -n 1)"
           test -n "$apkanalyzer_path"
           package_id="$("$apkanalyzer_path" manifest application-id "$apk_path")"

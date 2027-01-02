@@ -100,6 +100,7 @@ export type PluginRecordKind =
   | "safety"
   | "sync"
   | "toolAccess"
+  | "deviceAccess"
   | "hostTrust"
   | "hostBudget"
   | "health"

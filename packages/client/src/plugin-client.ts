@@ -63,6 +63,8 @@ import {
   presentPluginFrame,
   Receipt,
   Routes,
+  remotePluginBuild,
+  remotePluginInstallation,
   restrictedPluginBuild,
   storePluginSupport,
   storeRanking,
@@ -157,7 +159,13 @@ export function createPluginClient(
   // Only this client's event stream can signal an active generation change.
   // A transport AbortError or a caller cancellation must not trigger another read.
   const generationChanged = new DOMException("Aborted", "AbortError");
-  type Read = { workspace: string | null; promise: Promise<unknown>; controller: AbortController; readers: number };
+  type Read = {
+    workspace: string | null;
+    promise: Promise<unknown>;
+    controller: AbortController;
+    invalidate: AbortController;
+    readers: number;
+  };
   const reads = new Map<string, Read>();
   // Do not keep the result after settlement. Only the underlying request is shared.
   // Defer dispatch one microtask so a view detached during mount performs no I/O.
@@ -168,9 +176,15 @@ export function createPluginClient(
     if (!entry) {
       const controller = new AbortController();
       const active = signalOf(controller.signal);
+      // Android WebView can exit when successive access events cancel catalog
+      // fetches. Reject all readers immediately, but let the obsolete GET finish
+      // under the normal session and request deadline. No consumer receives it.
+      const invalidate =
+        remotePluginBuild && path.startsWith(`${Routes.pluginInstallations}?`) ? new AbortController() : controller;
       const pending: Read = {
         workspace: new URLSearchParams(path.split("?")[1]).get("workspaceId"),
         controller,
+        invalidate,
         readers: 0,
         promise: Promise.resolve()
           .then(() => {
@@ -186,7 +200,7 @@ export function createPluginClient(
       entry = pending;
     }
     const request = entry;
-    const readerSignal = AbortSignal.any([signal, request.controller.signal]);
+    const readerSignal = AbortSignal.any([signal, request.invalidate.signal]);
     request.readers++;
     let released = false;
     const release = () => {
@@ -288,9 +302,12 @@ export function createPluginClient(
     restrictedPluginBuild
       ? Catalog.transform<Catalog>(({ retained: _retained, ...page }) => ({
           ...page,
-          items: page.items.filter((item) => storeRanking(item, workspaceId)),
+          items: page.items.filter(
+            (item) =>
+              storeRanking(item, workspaceId) || (remotePluginBuild && remotePluginInstallation(item, workspaceId)),
+          ),
           canManage: false,
-          cursor: null,
+          cursor: remotePluginBuild ? page.cursor : null,
         }))
       : Catalog;
   return {
@@ -569,9 +586,11 @@ export function createPluginClient(
     list(workspaceId: string, cursor?: string, signal?: AbortSignal) {
       const path = query(Routes.pluginInstallations, workspaceId, {
         ...(cursor ? { cursor } : {}),
+        ...(remotePluginBuild ? { remoteViews: "1" } : {}),
         ...availability,
       });
-      return read(catalog(workspaceId), path, { signal: signalOf(signal) });
+      const remember = remotePluginBuild ? store?.catalogReader(workspaceId, cursor) : undefined;
+      return read(catalog(workspaceId), path, { signal: signalOf(signal) }).then(remember);
     },
     details: restrictedPluginBuild
       ? unavailable
@@ -580,6 +599,7 @@ export function createPluginClient(
             PluginDetails,
             query(Routes.pluginDetails(id), workspaceId, {
               ...availability,
+              remoteViews: "1",
             }),
             signal,
           );
@@ -828,7 +848,7 @@ export function createPluginClient(
             reads.delete(key);
             const path = key.split("?")[0] ?? key;
             const refresh = !store && activated && !withdrawn && !expiredRuns?.has(path);
-            entry.controller.abort(refresh ? generationChanged : undefined);
+            entry.invalidate.abort(refresh ? generationChanged : undefined);
           }
         }
         yield changes;

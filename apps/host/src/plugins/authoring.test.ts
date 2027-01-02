@@ -1,27 +1,12 @@
 import { readFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { pluginSampleChanges, rankChanges } from "@ramulus/core";
-import { beforeAll, expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { digestOf } from "../application/plugins/build.ts";
 import { bindScriptFrame, ScriptBudgetError } from "../application/plugins/scripts.ts";
 import { observePluginChildren } from "../testing/plugin-children.ts";
-import * as sandbox from "./darwin-sandbox.ts";
 import { compilePlugin, type ScriptArtifact } from "./portable-builder.ts";
 import { quickJsProgram } from "./quickjs-program.ts";
 import { evaluatePluginSample } from "./quickjs-runner.ts";
-
-// Exercise the SDK against fixed fixtures on CI platforms without a qualified
-// OS launcher. This substitution is confined to this unit test module.
-beforeAll(() => {
-  if (process.platform === "darwin") return;
-  const launcher = vi.spyOn(sandbox, "darwinPluginProcess").mockImplementation((args, files) => ({
-    executable: process.execPath,
-    args,
-    cwd: dirname(files[0]!),
-    env: {},
-  }));
-  return () => launcher.mockRestore();
-});
 
 const signal = new AbortController().signal;
 const meta = 'export const meta={title:"Review",uses:["workspace.changes.read"]};';

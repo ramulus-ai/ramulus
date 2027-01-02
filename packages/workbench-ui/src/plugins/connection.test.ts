@@ -1,7 +1,8 @@
-import { HostRequestError } from "@ramulus/client";
+import { HostRequestError, observePlugins } from "@ramulus/client";
 import type { PluginCatalog, PluginChanges, PluginInstallation } from "@ramulus/core";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as channel from "./channel.ts";
 import * as connection from "./connection.ts";
 import { type PluginTarget, usePluginProjection } from "./connection.ts";
 import { textActions } from "./text-actions.ts";
@@ -205,6 +206,120 @@ it("reads past 500 installations and continues in bounded batches from the last 
     expect(result.current.data?.items.at(-1)?.generation).toBe(2);
   } finally {
     scope.mockRestore();
+  }
+});
+
+it.each([true, false])("only continues restricted catalogs on opted-in Nightly (remote %s)", async (remote) => {
+  const { first, second, catalog, list, scope } = pendingCatalog();
+  const store = vi.spyOn(channel, "storeBuild", "get").mockReturnValue(true);
+  const optedIn = vi.spyOn(channel, "remotePluginBuild", "get").mockReturnValue(remote);
+  list
+    .mockReset()
+    .mockResolvedValueOnce({ ...catalog, canManage: false, items: [first], cursor: "first" })
+    .mockResolvedValueOnce({ ...catalog, canManage: false, items: [second] });
+  try {
+    const { result } = renderHook(() => usePluginList("w"));
+    await act(async () => {});
+    expect(list.mock.calls.map((call) => call[1])).toEqual(remote ? [undefined, "first"] : [undefined]);
+    expect(result.current.data?.items).toEqual(remote ? [first, second] : [first]);
+  } finally {
+    optedIn.mockRestore();
+    store.mockRestore();
+    scope.mockRestore();
+  }
+});
+
+it.each(["reset", "revoked"])("rechecks an opening panel behind the hub cursor, then retires on %s", async (kind) => {
+  const { target, notify, catalog, list, deliver, scope } = pendingCatalog();
+  const retire = vi.fn();
+  // The hub received a newer event while the dialog was loading its catalog.
+  const release = observePlugins(target.api, "w", 2, vi.fn());
+  try {
+    const { result } = renderHook(() => usePluginList("w", undefined, retire));
+    await act(async () => {});
+    expect(retire).not.toHaveBeenCalled();
+    expect(result.current.data).toBeNull();
+    expect(list).toHaveBeenCalledTimes(2);
+    await act(async () => deliver({ ...catalog, seq: 2 }));
+    expect(result.current.data?.seq).toBe(2);
+    await act(async () =>
+      notify({
+        seq: 3,
+        reset: kind === "reset",
+        events:
+          kind === "reset"
+            ? []
+            : [
+                {
+                  seq: 3,
+                  type: "plugin.access.changed",
+                  workspaceId: "w",
+                  resourceId: "workspace",
+                  revision: 1,
+                  status: "revoked",
+                },
+              ],
+      }),
+    );
+    expect(retire).toHaveBeenCalledOnce();
+    expect(result.current.data).toBeNull();
+  } finally {
+    release();
+    scope.mockRestore();
+  }
+});
+
+it("drops shared panels immediately but reloads the Android catalog once after a burst", async () => {
+  vi.useFakeTimers();
+  const { notify, catalog, list, deliver, scope } = pendingCatalog();
+  const remote = vi.spyOn(channel, "remotePluginBuild", "get").mockReturnValue(true);
+  const revoke = (seq: number) =>
+    notify({
+      seq,
+      reset: false,
+      events: [
+        {
+          type: "plugin.access.changed",
+          workspaceId: "w",
+          resourceId: "workspace",
+          revision: 1,
+          seq,
+          status: "revoked",
+        },
+      ],
+    });
+  try {
+    const { result, unmount } = renderHook(() => usePluginList("w"));
+    await act(async () => {});
+    expect(result.current.data?.items).toHaveLength(2);
+    act(() => {
+      result.current.refresh();
+    });
+    list.mockResolvedValue({ ...catalog, seq: 6, items: [] });
+    await act(async () => revoke(2));
+    expect(result.current.data).toBeNull();
+    await act(async () => deliver(catalog));
+    for (const seq of [3, 4, 5, 6]) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60);
+        revoke(seq);
+      });
+      expect(result.current.data).toBeNull();
+      expect(list).toHaveBeenCalledTimes(2);
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(result.current.data?.items).toEqual([]);
+    await act(async () => revoke(7));
+    unmount();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(list).toHaveBeenCalledTimes(3);
+  } finally {
+    remote.mockRestore();
+    scope.mockRestore();
+    vi.useRealTimers();
   }
 });
 

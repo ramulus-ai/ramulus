@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { parseNightlyVersionCode } from "../src/build-metadata.ts";
 import {
   checkAppleCode,
   checkMobilePluginAssets,
@@ -17,9 +18,11 @@ import {
 const mobile = resolve(import.meta.dirname, "..");
 const { values, positionals: targets } = parseArgs({
   allowPositionals: true,
-  options: { "store-apk": { type: "boolean" }, "web-dir": { type: "string" } },
+  options: { "store-apk": { type: "boolean" }, "web-dir": { type: "string" }, "nightly-version": { type: "string" } },
 });
 const storeApk = values["store-apk"];
+const nightlyVersion = values["nightly-version"];
+if (nightlyVersion !== undefined) parseNightlyVersionCode(nightlyVersion);
 const dist = resolve(values["web-dir"] ?? join(mobile, "dist"));
 assert(targets.length, "Expected one or more .app, .apk or .aab paths");
 
@@ -36,6 +39,7 @@ for (const path of targets) {
   const bundle = app.endsWith(".aab");
   assert(apple || app.endsWith(".apk") || bundle, `Unexpected package ${path}`);
   const direct = !apple && !bundle && !storeApk;
+  assert(!nightlyVersion || direct, "Nightly remote views require a direct Android APK");
   const nativeId = apple ? "app-store" : direct ? "apk" : "play";
   const prefix = apple ? "" : bundle ? "base/assets/" : "assets/";
   const readZip = (name) => {
@@ -64,13 +68,21 @@ for (const path of targets) {
     for (const file of native) nativeCode.scan(readZip(file), file);
     nativeCode.finish();
     const channel = JSON.parse(readZip(`${prefix}plugin-channel.json`).toString("utf8"));
-    assert.deepEqual(channel, { distributionId: nativeId, policyVersion: 1 }, "Wrong native Android distribution");
+    assert.deepEqual(
+      channel,
+      { distributionId: nativeId, policyVersion: 1, ...(nightlyVersion ? { channel: "nightly" } : {}) },
+      "Wrong native Android distribution",
+    );
   } else {
     const info = plist(join(app, "Info.plist"));
     assert.equal(info.RamulusPluginDistribution, nativeId, "Wrong native Apple distribution");
   }
   const receipt = readPublic(pluginPolicyFile);
-  assert.deepEqual(JSON.parse(receipt.toString("utf8")), mobilePluginPolicy(direct), "Wrong Web distribution");
+  assert.deepEqual(
+    JSON.parse(receipt.toString("utf8")),
+    mobilePluginPolicy(direct, nightlyVersion),
+    "Wrong Web distribution",
+  );
   assert(
     receipt.equals(readFileSync(join(dist, pluginPolicyFile))),
     "Web distribution differs from the supplied build",
@@ -80,7 +92,7 @@ for (const path of targets) {
     .map((name) => name.slice(prefix.length + "public/".length));
   const expected = new Set(readdirSync(dist, { recursive: true }).filter((name) => mobileWebCode.test(name)));
   assert(expected.has("index.html") && [...expected].some((n) => n.endsWith(".js")), "Missing web build scripts");
-  const webCode = createMobileCodeCheck(direct, "web");
+  const webCode = createMobileCodeCheck(direct, "web", nightlyVersion);
   for (const file of packaged.filter((name) => mobileWebCode.test(name))) {
     const bytes = readPublic(file);
     if ((file === "cordova.js" || file === "cordova_plugins.js") && bytes.length === 0) continue;

@@ -97,6 +97,7 @@ export class DeviceAccess {
   private readonly host: HostIdentity;
   private readonly name: string;
   private readonly routes: () => readonly HostRoute[];
+  onGrantListChanged?: () => void;
 
   constructor(db: Db, host: HostIdentity, name: string, routes: () => readonly HostRoute[]) {
     this.db = db;
@@ -307,7 +308,8 @@ export class DeviceAccess {
     } catch {
       return null;
     }
-    return this.db
+    let created = false;
+    const result = this.db
       .transaction(() => {
         const invite = this.invite(input);
         if (!invite || (relay && !invite.preview.paths.includes("relay"))) return null;
@@ -349,9 +351,12 @@ export class DeviceAccess {
           .run(grant.id, tokenHash, grant.expiresAt, JSON.stringify({ ...grant, createdAt: now }));
         this.db.stmt<[string, string]>("UPDATE device_invites SET grant_id = ? WHERE id = ?").run(grant.id, input.id);
         this.deleteShortCodeForInvite(input.id);
+        created = true;
         return grant;
       })
       .immediate();
+    if (created) this.onGrantListChanged?.();
+    return result;
   }
 
   /**
@@ -380,7 +385,8 @@ export class DeviceAccess {
     }
     const paths: DeviceGrant["paths"] = ["lan", "tailscale", "relay"];
     if (relay && !paths.includes("relay")) return null;
-    return this.db
+    let created = false;
+    const result = this.db
       .transaction(() => {
         const tokenHash = digest(input.deviceToken);
         const existing = this.db
@@ -422,9 +428,12 @@ export class DeviceAccess {
             "INSERT INTO device_grants (id, token_hash, expires_at, data) VALUES (?, ?, ?, ?)",
           )
           .run(grant.id, tokenHash, grant.expiresAt, JSON.stringify({ ...grant, createdAt: now }));
+        created = true;
         return grant;
       })
       .immediate();
+    if (created) this.onGrantListChanged?.();
+    return result;
   }
 
   liveGrant(id: string, now = Date.now()): DeviceGrant | null {
@@ -479,6 +488,7 @@ export class DeviceAccess {
   }
 
   revoke(id: string, now = Date.now()): boolean {
+    const wasActive = this.onGrantListChanged && this.liveGrant(id, now);
     this.evictGrantFromCache(id);
     this.maintenanceRevisions.delete(id);
     const result = this.db
@@ -491,6 +501,7 @@ export class DeviceAccess {
         // Isolate failing disconnect listener so all remaining streams for this grant still close.
       }
     }
+    if (wasActive && result.changes > 0) this.onGrantListChanged?.();
     return result.changes > 0;
   }
 

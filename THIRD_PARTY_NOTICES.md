@@ -43,7 +43,9 @@ The [wayland-protocols-plasma 0.3.12](https://crates.io/crates/wayland-protocols
 
 ## Desktop tools
 
-The release installer includes [uv and uvx](https://github.com/astral-sh/uv/tree/0.8.3), [ripgrep](https://github.com/BurntSushi/ripgrep/tree/14.1.1) and [jq](https://github.com/jqlang/jq/tree/jq-1.8.2). The accompanying distribution notices include the license texts for these tools and the Oniguruma and decNumber components of jq. Bun and Git for Windows are separate installations. Their respective [Bun](https://github.com/oven-sh/bun/blob/main/LICENSE.md) and [Git](https://github.com/git-for-windows/git/blob/main/COPYING) terms apply to those downloads.
+The release installer includes [uv and uvx](https://github.com/astral-sh/uv/tree/0.8.3), [ripgrep](https://github.com/BurntSushi/ripgrep/tree/14.1.1) and [jq](https://github.com/jqlang/jq/tree/jq-1.8.2). The accompanying distribution notices include the license texts for these tools and the Oniguruma and decNumber components of jq. The managed [Bun](https://github.com/oven-sh/bun/blob/main/LICENSE.md) and [Git for Windows](https://github.com/git-for-windows/git/blob/main/COPYING) tools are separate downloads under their upstream terms.
+
+Nightly Desktop and standalone Nightly Host packages additionally bundle [Node.js 24.22.2](https://github.com/nodejs/node/tree/v24.22.2) for isolated plugin compilation and execution and [Bun 1.4.2](https://github.com/oven-sh/bun/tree/744846f844374847c902b5e7fd59b4342a51ef99) for locally approved system tools. These unmodified executables run as separate processes on macOS ARM64 and x64, Windows x64 and glibc Linux x64. The standalone Host also supports glibc Linux ARM64. The packages include `NODE-LICENSE` and [`BUN-LICENSE`](scripts/licenses/bun-1.4.2.txt) alongside them in `host/plugin-runtime/` under the Desktop resources or standalone package root. The latter includes the JavaScriptCore library license, source revisions and instructions for rebuilding Bun with changes to JavaScriptCore.
 
 ## iOS dependencies
 

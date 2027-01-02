@@ -1,24 +1,43 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PluginCommands, pluginRuntimePolicy, Routes } from "@ramulus/core";
+import { parseNightlyVersionCode } from "../src/build-metadata.ts";
 
 // One Capacitor Web build is used for both stores. The native build selects
 // its own channel and updater. This receipt is for packaging checks only.
 export const pluginPolicyFile = "plugin-distribution.json";
-export function mobilePluginPolicy(direct: boolean) {
+export function remotePluginVersion(env: NodeJS.ProcessEnv) {
+  if (env.RAMULUS_DIRECT_APK !== "1") return;
+  // An inherited Host channel alone does not select the Nightly Web build.
+  if (!env.VITE_RAMULUS_DISTRIBUTION && !env.RAMULUS_RELEASE_VERSION) return;
+  if (env.RAMULUS_DISTRIBUTION !== "nightly" && env.VITE_RAMULUS_DISTRIBUTION !== "nightly") return;
+  const version = env.RAMULUS_RELEASE_VERSION;
+  if (
+    env.RAMULUS_DISTRIBUTION !== "nightly" ||
+    env.VITE_RAMULUS_DISTRIBUTION !== "nightly" ||
+    !version ||
+    version !== env.VITE_RAMULUS_RELEASE_VERSION
+  )
+    throw new Error("Nightly APK assets require matching native and Web channels and versions.");
+  parseNightlyVersionCode(version);
+  return version;
+}
+
+export function mobilePluginPolicy(direct: boolean, nightlyVersion?: string) {
   const ids = direct ? (["apk"] as const) : (["play", "app-store", "testflight"] as const);
   return {
     format: 1,
     updates: direct ? "direct" : "store",
+    ...(direct && nightlyVersion ? { remoteViews: { channel: "nightly", version: nightlyVersion } } : {}),
     profiles: ids.map((id) => pluginRuntimePolicy(id)),
   };
 }
-export function mobilePluginBuild(direct: boolean) {
+export function mobilePluginBuild(direct: boolean, nightlyVersion?: string) {
   return {
     __RAMULUS_DIRECT_APK__: JSON.stringify(direct),
-    // APK delivery changes the updater only. All current mobile profiles
-    // ship exactly the same built-in plugin surface.
+    // A remote view adds no local script or management capabilities.
     __RAMULUS_STORE_BUILD__: "true",
+    __RAMULUS_REMOTE_PLUGINS__: JSON.stringify(direct && !!nightlyVersion),
   };
 }
 
@@ -124,21 +143,28 @@ export function checkMobilePluginAssets(entries: readonly string[]) {
   for (const file of entries) if (privateAsset.test(file)) throw new Error(`Disallowed mobile plugin asset ${file}`);
 }
 
-export function checkMobileCode(bytes: Buffer, file: string, direct: boolean) {
-  for (const marker of direct ? blockedPluginMarkers : [...blockedPluginMarkers, ...directOnly]) {
+const remoteMarker = "remoteViews";
+export function checkMobileCode(bytes: Buffer, file: string, direct: boolean, remote = false) {
+  const markers = direct ? blockedPluginMarkers : [...blockedPluginMarkers, ...directOnly];
+  // Android dependencies already use remoteViews as a DEX variable name.
+  // Match its query form there and keep the bare JS property check elsewhere.
+  const query = file.endsWith(".dex") ? `${remoteMarker}=` : remoteMarker;
+  for (const marker of direct && remote ? markers : [...markers, query]) {
     if (bytes.includes(marker) || bytes.includes(Buffer.from(marker, "utf16le")))
       throw new Error(`Disallowed mobile marker ${marker} in ${file}`);
   }
 }
 
-// Check each layer independently. Multiple DEX or JS chunks can supply the
-// two references, but a manifest or a channel receipt cannot supply either.
-export function createMobileCodeCheck(direct: boolean, layer: "web" | "native") {
+// Multiple DEX or JS chunks may supply the required references. Manifests
+// and channel receipts cannot supply code markers for either layer.
+export function createMobileCodeCheck(direct: boolean, layer: "web" | "native", nightlyVersion?: string) {
   const missing = new Set(direct ? updateBridges : []);
+  const remote = direct && layer === "web" && !!nightlyVersion;
+  if (remote) missing.add(remoteMarker);
   const executable = layer === "web" ? /\.[cm]?js$/i : /\.dex$/;
   return {
     scan(bytes: Buffer, file: string) {
-      checkMobileCode(bytes, file, direct);
+      checkMobileCode(bytes, file, direct, remote);
       if (executable.test(file)) {
         for (const marker of missing) if (bytes.includes(marker)) missing.delete(marker);
       }

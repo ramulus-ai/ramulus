@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +16,69 @@ import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import * as sandbox from "./darwin-sandbox.ts";
 import { darwinPluginProcess } from "./darwin-sandbox.ts";
-import { qualifyDarwinScriptRuntime, supportsDarwinRuntime } from "./quickjs-runner.ts";
+import { pluginNode } from "./plugin-node.ts";
+import { qualifyScriptRuntime, supportsScriptRuntime } from "./quickjs-runner.ts";
+import * as launcher from "./script-launcher.ts";
+
+it.runIf(process.platform === "darwin")("only permits the exact Rosetta library for translated children", () => {
+  const library = "/Library/Apple/usr/libexec/oah/libRosettaRuntime";
+  const original = process;
+  try {
+    for (const arch of ["arm64", "x64"]) {
+      vi.stubGlobal("process", Object.create(original, { arch: { value: arch } }));
+      const launches = [
+        darwinPluginProcess(["--version"], []),
+        sandbox.darwinPiReviewProcess({ root: "/tmp/fixture", profile: "/tmp/profile", port: 8080, args: [] }),
+      ];
+      for (const { args } of launches) {
+        const policy = args[args.indexOf("-p") + 1];
+        if (arch === "x64" && existsSync(library)) {
+          expect(policy).toContain(`(allow file-read* file-map-executable (literal "${library}"))`);
+          expect(policy).not.toContain('(subpath "/Library/Apple');
+        } else {
+          expect(policy).not.toContain("/Library/Apple/");
+        }
+      }
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.runIf(process.platform === "darwin")(
+  "uses only the Node inside the running Electron app for sandbox children",
+  () => {
+    const contents = realpathSync(mkdtempSync(join(tmpdir(), "Nightly App ")));
+    const execPath = join(contents, "MacOS", "Ramulus Nightly");
+    const dir = join(contents, "Resources/host/plugin-runtime");
+    const node = join(dir, "node");
+    try {
+      mkdirSync(join(contents, "MacOS"));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(execPath, "");
+      vi.stubGlobal(
+        "process",
+        Object.create(process, {
+          versions: { value: { ...process.versions, electron: "45.7.0" } },
+          execPath: { value: execPath },
+        }),
+      );
+      expect(() => pluginNode()).toThrow();
+      symlinkSync(execPath, node);
+      expect(() => pluginNode()).toThrow("isolation_unavailable");
+      rmSync(node);
+      writeFileSync(node, "");
+      expect(pluginNode()).toBe(node);
+      const launch = darwinPluginProcess(["--version"], []);
+      expect(launch.executable).toBe("/usr/bin/sandbox-exec");
+      expect(launch.args.slice(-3)).toEqual([node, "--openssl-config=/dev/null", "--version"]);
+      expect(launch.env).toEqual({});
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(contents, { recursive: true, force: true });
+    }
+  },
+);
 
 it.runIf(process.platform === "darwin")(
   "denies ambient authority at the OS boundary even without Node permissions",
@@ -148,26 +219,64 @@ it.runIf(process.platform === "darwin")(
   },
 );
 
-it("does not supply a private runtime on cancellation or unsupported systems", async () => {
-  await expect(qualifyDarwinScriptRuntime(AbortSignal.abort())).resolves.toBeUndefined();
-  if (!supportsDarwinRuntime())
-    await expect(qualifyDarwinScriptRuntime(AbortSignal.timeout(10000))).resolves.toBeUndefined();
+it.each(["linux", "win32"])("anchors the %s launcher to the running Electron installation", async (platform) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "Nightly App ")));
+  const dir = join(root, "resources", "host", "plugin-runtime");
+  const node = join(dir, platform === "win32" ? "node.exe" : "node");
+  const execPath = join(root, "Ramulus Nightly");
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(execPath, "");
+    vi.stubGlobal(
+      "process",
+      Object.create(process, {
+        versions: { value: { ...process.versions, electron: "45.7.0" } },
+        execPath: { value: execPath },
+        platform: { value: platform },
+      }),
+    );
+    expect(() => pluginNode()).toThrow();
+    writeFileSync(node, "incorrect Node");
+    const launch = launcher.scriptProcess(["--version"], []);
+    expect(launch.executable).toBe(node);
+    expect(launch.args).toContain("--permission");
+    expect(launch.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    await expect(qualifyScriptRuntime(AbortSignal.timeout(5000))).resolves.toBeUndefined();
+  } finally {
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
-it.runIf(supportsDarwinRuntime())(
-  "requires a working OS policy and an isolated SDK before advertising private scripts",
+it("checks portable process restrictions with the pinned Node even on a Darwin developer machine", async () => {
+  if (process.platform === "darwin") vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
+  try {
+    await expect(launcher.checkScriptSandbox(AbortSignal.timeout(6000))).resolves.toBeUndefined();
+    expect(() => launcher.scriptProcess([], ["unexpected/*"])).toThrow("isolation_unavailable");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}, 10000);
+
+it("does not supply a private runtime on cancellation or unsupported systems", async () => {
+  await expect(qualifyScriptRuntime(AbortSignal.abort())).resolves.toBeUndefined();
+  if (!supportsScriptRuntime()) await expect(qualifyScriptRuntime(AbortSignal.timeout(10000))).resolves.toBeUndefined();
+});
+
+it.runIf(supportsScriptRuntime())(
+  "requires a working sandbox and an isolated SDK before advertising private scripts",
   async () => {
-    const policy = vi.spyOn(sandbox, "checkDarwinSandbox").mockRejectedValueOnce(new Error("fixture"));
+    const policy = vi.spyOn(launcher, "checkScriptSandbox").mockRejectedValueOnce(new Error("fixture"));
     try {
-      await expect(qualifyDarwinScriptRuntime(AbortSignal.timeout(10000))).resolves.toBeUndefined();
+      await expect(qualifyScriptRuntime(AbortSignal.timeout(10000))).resolves.toBeUndefined();
       expect(policy).toHaveBeenCalledOnce();
     } finally {
       policy.mockRestore();
     }
-    await expect(qualifyDarwinScriptRuntime(AbortSignal.timeout(10000))).resolves.toMatchObject({
+    await expect(qualifyScriptRuntime(AbortSignal.timeout(30000))).resolves.toMatchObject({
       runtime: "quickjs-wasm-v1",
       stagedModules: true,
     });
   },
-  20000,
+  40000,
 );

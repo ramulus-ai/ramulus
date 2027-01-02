@@ -6,11 +6,35 @@
 
 ## Nightly experiment
 
-The initial rollout targets Nightly. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. The bundled Desktop Host and other ordinary Nightly Hosts offer the built-in change ranking. The Nightly Android APK stays limited to built-ins even when paired with a script-capable Host.
+Nightly enables experimental TypeScript plugins on the following direct builds. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. Nightly Hosts keep the built-in change ranking available. The direct Android Nightly APK can also display read-only panels explicitly shared by the local Host operator. The table lists packaging targets. Native acceptance and release evidence are tracked separately for each target.
 
-To try the full local draft workflow, use the **Nightly standalone Host for Apple silicon** with signed standalone Node 24.22.2 on Darwin 27.3.0. Start `node start.mjs` in the package directory. The Host enables TypeScript authoring by default after its first isolation check succeeds. Use `node start.mjs doctor --plugin-scripts` for an optional diagnostic. In a second terminal run `node start.mjs pair` and open Plugins in that Host’s same-origin Web client. Start with a template or Agent, preview the sample and review permissions before installation. The package carries a pinned catalog index. Selecting source requires a download. Personal GitHub sync starts off.
+| Host platform | Nightly Desktop | Standalone Nightly Host |
+| --- | --- | --- |
+| macOS, Apple silicon or Intel | Yes | Yes |
+| Windows x64 | Yes | Yes |
+| Linux x64, glibc | Yes | Yes, including portable |
+| Linux ARM64, glibc | No Desktop package | Yes, including portable |
 
-For system tools only, follow the [launcher instructions](../../../scripts/npm/host/README.md#local-plugin-build-on-apple-silicon) to prepare the pinned Bun and start with `serve --plugin-scripts --plugin-connectors=bun`. Each revision still requires local operator consent. Failed checks leave built-ins available. Use `serve --no-plugin-scripts` for a built-ins-only launch. Restart normally with the same profile to reopen existing drafts. Client labels and runtime environment variables cannot add a script loader to an ordinary package.
+**Desktop.** Open **Plugins**, create a draft from a template or with an Agent, preview the sample and review permissions before installing. Electron manages the Host. The bundled Host and compatible Host patches managed by Desktop use the app’s plugin executables. For a read-only organization directory, save the fields below in `plugin-directory.json` in the Nightly profile (default `~/.ramulus-nightly`) and restart.
+
+**Standalone.** Run `node start.mjs` in the unpacked Host directory. In a second terminal run `node start.mjs pair` and open **Plugins** in the paired same-origin browser. On portable Linux use `./ramulus-host-nightly` in place of `node start.mjs`. Foreground and supervised starts enable authoring after the first successful check. The [launcher guide](../../../scripts/npm/host/README.md#nightly-experiment) covers diagnostics and connector options.
+
+Both packages include TypeScript, QuickJS/Wasm and dedicated Node 24.22.2 and Bun 1.4.2 executables in `host/plugin-runtime/` (`node.exe` and `bun.exe` on Windows). The Host starts without downloading a plugin runtime or searching for a system or cached Bun. Community browsing starts from the pinned index. Fetching a selected community source still needs a network connection.
+
+Both request `github`, `providers` and `bun` by default. Accounts, personal GitHub sync and external actions still need separate setup or approval. A `host.full` tool can act as the Host’s OS user. Only the local operator can trust a version in an execution workspace and grant each Agent access to named tools. Tools in a trust group share a Bun process.
+
+**Direct Android Nightly.** Pair a device with read access to a workspace. On the Host, open the installed plugin’s details, select **Share with devices** and confirm the device and workspace. In that workspace on the phone, choose **More → Plugins**. Opening a shared panel runs its approved `open` action once on the Host. The phone receives a read-only result. Only the built-in ranking has interactive controls. The phone cannot install plugins, edit source or use Bun.
+
+Turn off the device switch to withdraw the share. A new installation generation, a safe mode cycle or a new pairing requires a fresh decision. Older plugin-capable Hosts and ranking-only clients keep the built-in ranking. A Host without plugin support offers no plugin actions. See [paired panels](../architecture/plugins.md#paired-read-only-panels) for the access checks.
+
+### Runtime checks and recovery
+
+The build checks native architecture, executable digests, versions and licenses. The first script request verifies the launcher, probes restrictions and compiles and runs a fixed sample. Ordinary plugin code runs in QuickJS/Wasm. The trusted compiler and guest launcher use restricted Node processes.
+
+- **macOS** verifies upstream signatures and uses `sandbox-exec`. A separate probe checks that the OS denies file metadata reads outside the allowed paths, process creation and loopback listening.
+- **Windows and Linux** verify the pinned Node digest, clear the worker environment, restrict modules and use Node permissions. The probe checks filesystem and process restrictions and blocks network module imports. Node permissions alone do not isolate sockets. The untrusted code boundary is QuickJS/Wasm.
+
+Run `node start.mjs doctor --plugin-scripts` to inspect the standalone checks and `node start.mjs plugin-bun` to inspect the bundled Bun. A script check failure preserves drafts and built-ins. A Bun-only failure leaves ordinary scripts usable. For damaged or missing runtime files, reinstall the matching Nightly package, preserve the profile and restart the Host. Nightly rejects Bun import and download commands. To launch a standalone Host temporarily with only built-ins, use `node start.mjs serve --no-plugin-scripts`. Restart normally on the same profile to resume.
 
 ## Local use and GitHub distribution
 
@@ -22,7 +46,7 @@ The default path is a local draft. A user can create, try, keep, edit, export an
 | Recommended plugins | Browse the snapshot from the separate `ramulus-ai/community-plugins` repository. Try a copy as a draft. | The Host refreshes metadata independently from downloading a selected bundle. Installation and upgrades need a separate decision. |
 | Independent author | Paste a public GitHub file or folder link with a full 40-character commit. Inspect the target before fetching. | The Host reads the specified tree anonymously, verifies blobs and rejects redirects, changed ownership and partial results. This action does not list the plugin. |
 | Personal sync | Open sync explicitly, use the local `gh` account and select an owned private repository. Confirm creation of `ramulus-plugins` if needed. Choose which drafts participate. | Review file changes before pushing, pulling or restoring history. A moved branch or an uncertain write requires reconciliation. Disconnect locally even when offline. |
-| Organization | Start a qualified source Host with `--plugin-directory=/absolute/config.json` after any connector option. Provide `sourceId`, `name` and an absolute read-only `root`. | The Host checks the selected files again before import. A changed directory requires another review. This path carries no personal GitHub credentials. |
+| Organization | Provide `sourceId`, `name` and an absolute read-only `root`. On a source or standalone Host, place `--plugin-directory=/absolute/config.json` after any connector option. On standalone, begin with `node start.mjs serve --plugin-scripts`. | The Host checks the selected files again before import. A changed directory requires another review. This path carries no personal GitHub credentials. |
 
 Each source uses the [same limits](../../../packages/core/src/plugins/source-files.ts). Count helpers, examples, vendored dependencies and locks toward the 32 files, 256 KiB per file and 2 MiB of UTF-8 source. A transferable bundle is limited to 5 MiB. Keep secrets, symlinks, generated output and install scripts out. A directory entry never grants [system access](../architecture/plugins.md#trusted-host-tools).
 
@@ -50,7 +74,7 @@ Restoring a plugin creates a local draft with sync off. When restoring the curre
 
 ## Local standalone Host
 
-To run a private Host away from the checkout, build an unpacked directory on macOS ARM64. The current qualification target is Darwin 27.3.0 with signed standalone Node 24.22.2. Use the repository toolchain, built workspace dependencies and the same pinned uv and ripgrep as the standalone Host build. The bundler reads them from the build machine or `RAMULUS_STAGE_RUNTIMES_DIR`. Use a fresh output directory and match the Web and Host versions.
+Build the private unpacked Host on macOS ARM64 with signed standalone Node 24.22.2. Use the repository toolchain, built workspace dependencies and the standalone Host’s pinned uv, ripgrep and jq. The bundler reads them from the build machine or `RAMULUS_STAGE_RUNTIMES_DIR`. Use a fresh output directory and match the Web and Host versions.
 
 ```sh
 VITE_RAMULUS_PRIVATE_PLUGINS=1 VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
@@ -60,7 +84,7 @@ pnpm plugins:host --out /absolute/path/to/private-host
 
 Skip the snapshot command for an index-only build on a clean checkout. An existing pinned snapshot is verified and included. Invalid snapshots fail the build. Move the entire output directory together. Keep the Host profile separate. Follow the [launcher instructions](../../../scripts/npm/host/README.md#local-plugin-build-on-apple-silicon) for diagnostics, startup and optional offline Bun installation. The compiler, type declarations and QuickJS/Wasm are staged from pinned local packages. Bun binaries, accounts, installed plugins and grants are never copied.
 
-The local build and the eligible Nightly archive handle `serve` and supervised starts the same way. For a managed Host, verify the Node executable used by the running service. A package manager can select a different version from your terminal. The Host accepts connections before the first request that needs script isolation checks. Use `doctor --plugin-scripts` for immediate diagnostics. Failed checks leave built-ins available. The old `serve --plugin-scripts` command still works. Bun, model access and GitHub write actions require explicit connectors. Personal sync requires a separate user choice. Each trusted version needs local consent, even with Bun ready. A private build carries a marker in both manifests. Release packaging rejects it, including attempts to reuse a prepared private runtime. This directory has no distribution signature or store approval.
+The private build uses the Node running the Host. Check the service executable as well as your terminal. Run `node start.mjs doctor --plugin-scripts` for diagnostics. The private build requires explicit connectors for Bun, model access and GitHub writes. It carries a private marker in both manifests. Release packaging rejects these files, including a prepared private runtime. This directory has no distribution signature or store approval.
 
 ## Local Mac app
 
@@ -117,7 +141,7 @@ These are proposed launch choices. The current [release tracks](releases.md) and
 | iOS and iPadOS App Store | Built-in rendering, scoped project actions on the user's Host, sample previews. Offer only reviewed entries after the requirements below are met. | No downloaded community script in the main client, no privileged native bridge. Separately assess any software directory, private executable drafts and remote functionality. |
 | TestFlight | Exercise the intended App Store scope with reviewer-accessible fixtures | Apply the same review rules. Do not use beta distribution to unlock a hidden runtime. |
 | Google Play | Portable components and Host actions. Evaluate interpreted views separately before expanding the catalog. | Exclude self-update, external executable downloads, untrusted native WebView bridges and autonomous device control. |
-| Direct Android APK | Built-in change ranking only. The direct updater has a separate build flag. | Keep public sources and executable plugins out of the package. Plugins cannot install packages or use the updater. |
+| Direct Android APK | Nightly offers the built-in ranking and explicitly shared read-only panels. Stable and Beta hide Plugins. | Keep plugin code, source and installers out of the client. The direct updater grants no access to plugins. |
 | Mac App Store, if targeted | Start with built-in workflows and scoped display of authorized data | Keep the community software storefront, installer and local code downloads out of this build. Resolve the actual Host dependency and remote features with Apple. |
 | Microsoft Store, if targeted | Consent-based extensions within the advertised product purpose. Start with portable entries. | Disclose required external software. Exclude unsupported drivers, services, secondary installers and fundamental changes of purpose. |
 | Direct macOS, Windows and Linux distributions | Portable entries, isolated Host logic and optional rich views. An operator may connect trusted programs separately. | Preserve OS packaging, signing, consent and sandbox requirements. Never deliver an extension as a privileged application update. |
@@ -142,7 +166,11 @@ These are proposed launch choices. The current [release tracks](releases.md) and
 
 Keep the default store experience to built-in functionality until the actual feature set has been reviewed. Exclude the private source launcher, Bun installer, third-party authoring and synchronization routes from restricted artifacts. Never infer trust from a query parameter or a paired Host. Inspect the actual binary, web resources, permissions, update paths and network activity before expanding a channel.
 
-For all current mobile artifacts the [shared build check](../../../apps/mobile/scripts/plugin-distribution.ts) permits only selection, invocation, input, view release and cancellation for the built-in ranking. The Client SDK checks the target and serialized payload. Vite scans the compiled resources. The [package verifier](../../../apps/mobile/scripts/verify-package.mjs) compares Web code with the chosen build and scans Android manifests and DEX files. On Apple builds it checks the app and Share Extension executables and their adjacent dynamic libraries, including Xcode debug libraries. These checks detect known markers. Test store and direct APK update paths separately on devices.
+Every mobile build uses the restricted schema. The [shared build check](../../../apps/mobile/scripts/plugin-distribution.ts) permits the command names for selection, invocation, input, view release and cancellation. Only the direct Nightly APK can also use `plugin.invoke` to open a shared panel. The [Client SDK](../../../packages/client/src/store-plugin-views.ts) verifies the target and serialized payload and restricts inputs to the current ranking toggle. Play, App Store and TestFlight builds exclude the shared-panel request and hide Plugins.
+
+For full builds and frontend patches, the shared-panel request requires `RAMULUS_DIRECT_APK=1`, both `RAMULUS_DISTRIBUTION` and `VITE_RAMULUS_DISTRIBUTION` set to `nightly`, and matching `RAMULUS_RELEASE_VERSION` and `VITE_RAMULUS_RELEASE_VERSION` values of the form `X.Y.Z-nightly.N`. These fields select the compiled client. The Host independently checks each device grant.
+
+Vite scans compiled resources. The [package verifier](../../../apps/mobile/scripts/verify-package.mjs) compares Web code with the chosen build and scans Android manifests and DEX files. Pass `--nightly-version X.Y.Z-nightly.N` for a direct Nightly APK and `--store-apk` for a Play APK. On Apple builds it checks the app and Share Extension executables and their adjacent dynamic libraries, including Xcode debug libraries. These checks detect known markers. Test store and direct APK update paths separately on devices.
 
 ## Required changes and release evidence
 

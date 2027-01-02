@@ -94,7 +94,7 @@ it("offers only the desktop repair path for a locally unavailable Host plugin", 
   expect(trigger.closest("details")?.open).toBe(false);
   fireEvent.click(trigger.closest("summary")!);
   expect(trigger.closest("details")?.open).toBe(true);
-  expect(view.getByText(/signed desktop app/)).toBeTruthy();
+  expect(view.getByText(/app or Host package/)).toBeTruthy();
   expect(view.container.textContent).not.toContain("plugin-bun");
   expect(command).not.toHaveBeenCalled();
 });
@@ -115,14 +115,14 @@ it("offers one read-only repair hint for affected actions and leaves portable ac
   fireEvent.click(view.getByText("Show repair steps").closest("summary")!);
   expect(view.getByText("pnpm --filter @ramulus/host plugins:bun")).toBeTruthy();
   expect(view.getByText("node start.mjs plugin-bun")).toBeTruthy();
-  expect(view.queryByText(/signed desktop app/)).toBeNull();
+  expect(view.queryByText(/app or Host package/)).toBeNull();
   expect(command).not.toHaveBeenCalled();
   expect(invoke).not.toHaveBeenCalled();
   fireEvent.click(view.getByRole("button", { name: "Run" }));
   expect(invoke).toHaveBeenCalledExactlyOnceWith("inspect", {});
 });
 
-it.each([{ offline: true }, { operator: false }, { remoteName: "Peer" }, { store: true }])(
+it.each([{ offline: true }, { operator: false }, { remoteName: "Peer" }])(
   "keeps the existing fallback outside local operator scope %o",
   (options) => {
     const { view } = setup(desktop, options);
@@ -131,6 +131,14 @@ it.each([{ offline: true }, { operator: false }, { remoteName: "Peer" }, { store
     expect(view.getByText(/Private scripts are paused/)).toBeTruthy();
   },
 );
+
+it("omits private plugins and repair instructions from a store catalog", () => {
+  const { view, command } = setup(desktop, { store: true });
+  expect(view.getByText(/Only built-in plugins are available/)).toBeTruthy();
+  expect(view.queryByText(desktop.title)).toBeNull();
+  expect(view.queryByText(/Bun is unavailable|Show repair steps|Private scripts are paused/)).toBeNull();
+  expect(command).not.toHaveBeenCalled();
+});
 
 it("never infers a Bun problem from generic isolation failure", () => {
   const { view } = setup({ ...item, unavailable: "isolation_unavailable" });
