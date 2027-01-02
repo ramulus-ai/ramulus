@@ -6,7 +6,7 @@
 
 ## Nightly experiment
 
-Nightly enables experimental TypeScript plugins on the following direct builds. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. Nightly Hosts keep the built-in change ranking available. The Nightly Android APK remains limited to built-ins even with a script-capable Host.
+Nightly enables experimental TypeScript plugins on the following direct builds. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. Nightly Hosts keep the built-in change ranking available. The direct Android Nightly APK can also display read-only panels explicitly shared by the local Host operator. The table lists packaging targets. Native acceptance and release evidence are tracked separately for each target.
 
 | Host platform | Nightly Desktop | Standalone Nightly Host |
 | --- | --- | --- |
@@ -22,6 +22,10 @@ Nightly enables experimental TypeScript plugins on the following direct builds. 
 Both packages include TypeScript, QuickJS/Wasm and dedicated Node 24.22.2 and Bun 1.4.2 executables in `host/plugin-runtime/` (`node.exe` and `bun.exe` on Windows). The Host starts without downloading a plugin runtime or searching for a system or cached Bun. Community browsing starts from the pinned index. Fetching a selected community source still needs a network connection.
 
 Both request `github`, `providers` and `bun` by default. Accounts, personal GitHub sync and external actions still need separate setup or approval. A `host.full` tool can act as the Host’s OS user. Only the local operator can trust a version in an execution workspace and grant each Agent access to named tools. Tools in a trust group share a Bun process.
+
+**Direct Android Nightly.** Pair a device with read access to a workspace. On the Host, open the installed plugin’s details, select **Share with devices** and confirm the device and workspace. In that workspace on the phone, choose **More → Plugins**. Opening a shared panel runs its approved `open` action once on the Host. The phone receives a read-only result. Only the built-in ranking has interactive controls. The phone cannot install plugins, edit source or use Bun.
+
+Turn off the device switch to withdraw the share. A new installation generation, a safe mode cycle or a new pairing requires a fresh decision. Older plugin-capable Hosts and ranking-only clients keep the built-in ranking. A Host without plugin support offers no plugin actions. See [paired panels](../architecture/plugins.md#paired-read-only-panels) for the access checks.
 
 ### Runtime checks and recovery
 
@@ -137,7 +141,7 @@ These are proposed launch choices. The current [release tracks](releases.md) and
 | iOS and iPadOS App Store | Built-in rendering, scoped project actions on the user's Host, sample previews. Offer only reviewed entries after the requirements below are met. | No downloaded community script in the main client, no privileged native bridge. Separately assess any software directory, private executable drafts and remote functionality. |
 | TestFlight | Exercise the intended App Store scope with reviewer-accessible fixtures | Apply the same review rules. Do not use beta distribution to unlock a hidden runtime. |
 | Google Play | Portable components and Host actions. Evaluate interpreted views separately before expanding the catalog. | Exclude self-update, external executable downloads, untrusted native WebView bridges and autonomous device control. |
-| Direct Android APK | Built-in change ranking only. The direct updater has a separate build flag. | Keep public sources and executable plugins out of the package. Plugins cannot install packages or use the updater. |
+| Direct Android APK | Nightly offers the built-in ranking and explicitly shared read-only panels. Stable and Beta hide Plugins. | Keep plugin code, source and installers out of the client. The direct updater grants no access to plugins. |
 | Mac App Store, if targeted | Start with built-in workflows and scoped display of authorized data | Keep the community software storefront, installer and local code downloads out of this build. Resolve the actual Host dependency and remote features with Apple. |
 | Microsoft Store, if targeted | Consent-based extensions within the advertised product purpose. Start with portable entries. | Disclose required external software. Exclude unsupported drivers, services, secondary installers and fundamental changes of purpose. |
 | Direct macOS, Windows and Linux distributions | Portable entries, isolated Host logic and optional rich views. An operator may connect trusted programs separately. | Preserve OS packaging, signing, consent and sandbox requirements. Never deliver an extension as a privileged application update. |
@@ -162,7 +166,11 @@ These are proposed launch choices. The current [release tracks](releases.md) and
 
 Keep the default store experience to built-in functionality until the actual feature set has been reviewed. Exclude the private source launcher, Bun installer, third-party authoring and synchronization routes from restricted artifacts. Never infer trust from a query parameter or a paired Host. Inspect the actual binary, web resources, permissions, update paths and network activity before expanding a channel.
 
-For all current mobile artifacts the [shared build check](../../../apps/mobile/scripts/plugin-distribution.ts) permits only selection, invocation, input, view release and cancellation for the built-in ranking. The Client SDK checks the target and serialized payload. Vite scans the compiled resources. The [package verifier](../../../apps/mobile/scripts/verify-package.mjs) compares Web code with the chosen build and scans Android manifests and DEX files. On Apple builds it checks the app and Share Extension executables and their adjacent dynamic libraries, including Xcode debug libraries. These checks detect known markers. Test store and direct APK update paths separately on devices.
+Every mobile build uses the restricted schema. The [shared build check](../../../apps/mobile/scripts/plugin-distribution.ts) permits the command names for selection, invocation, input, view release and cancellation. Only the direct Nightly APK can also use `plugin.invoke` to open a shared panel. The [Client SDK](../../../packages/client/src/store-plugin-views.ts) verifies the target and serialized payload and restricts inputs to the current ranking toggle. Play, App Store and TestFlight builds exclude the shared-panel request and hide Plugins.
+
+For full builds and frontend patches, the shared-panel request requires `RAMULUS_DIRECT_APK=1`, both `RAMULUS_DISTRIBUTION` and `VITE_RAMULUS_DISTRIBUTION` set to `nightly`, and matching `RAMULUS_RELEASE_VERSION` and `VITE_RAMULUS_RELEASE_VERSION` values of the form `X.Y.Z-nightly.N`. These fields select the compiled client. The Host independently checks each device grant.
+
+Vite scans compiled resources. The [package verifier](../../../apps/mobile/scripts/verify-package.mjs) compares Web code with the chosen build and scans Android manifests and DEX files. Pass `--nightly-version X.Y.Z-nightly.N` for a direct Nightly APK and `--store-apk` for a Play APK. On Apple builds it checks the app and Share Extension executables and their adjacent dynamic libraries, including Xcode debug libraries. These checks detect known markers. Test store and direct APK update paths separately on devices.
 
 ## Required changes and release evidence
 

@@ -6,7 +6,7 @@ Use `readSkillMarketPage` to read from the active primary Host. It prefers `libr
 
 The inspector reuses the session slash command catalog and invalidates the Agent context when Skill evidence arrives. The optional `agentSkill` read routes to the Agent’s own Host and fetches the adopted guide on demand.
 
-The direct Android Nightly client requests `remoteViews=1` on the catalog. It remembers only the approved panel IDs and generations from the filtered response for up to 32 workspaces per session. An access event, reset or client change invalidates them. The SDK checks both command paths and the received [inert panel](../core/src/plugins/remote-views.ts). Older Hosts return the built-in ranking. An unrestricted client requests device sharing options on installation details only.
+Only the direct Android Nightly client asks for `remoteViews=1` on `plugins.list`. The [restricted projection](src/store-plugin-views.ts) retains approved panel IDs and generations for up to 32 workspaces in the authenticated session. Access or installation changes, a reset and a client change invalidate the corresponding entries. With an older plugin-capable Host, the device keeps the built-in ranking. Older clients that omit this query receive no shared panels.
 
 The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
 
@@ -62,7 +62,7 @@ Use `previewRevision` and `previewDigest` for the last successful build. The cur
 
 For `web-program`, call `plugins.pageProgram(workspaceId, frame, signal)` only when the operator opens an eligible sample. The SDK sends the frame’s `instance` as `runId` with its exact `generation` and `revision` to `GET /api/plugins/sources/page`. Keep the returned code in memory for that view only, outside projections and persistent storage. Restricted builds reject the call locally.
 
-Restricted clients validate built-in ranking frames before displaying them. An unexpected interactive page invalidates the previous control identity. Private source, sync and contribution operations remain unavailable. See [store projection tests](src/store-plugin-views.test.ts).
+Restricted clients validate built-in ranking frames before displaying them. An unexpected interactive page invalidates the previous control identity. Private source, sync and contribution operations remain unavailable. The direct Nightly APK also checks [shared panel frames](../core/src/plugins/remote-views.ts) and rejects callbacks, input and page content. See [projection tests](src/store-plugin-views.test.ts).
 
 When the operator dismisses an import preview, call `plugins.releaseSource(workspaceId, ticket, signal)` while the original session is active. The request contains only the handle and source digest. Keep a submitted ticket for receipt recovery. Unreleased tickets expire after 60 seconds. Restricted clients reject the operation locally.
 
@@ -72,13 +72,15 @@ Call `plugins.reviewWorkspaceBatch(workspaceId, { runId, rootPath }, signal)` to
 
 `activity` returns the current conversation view and build history. Use `conversationDrafts` to pick another draft, then read its activity under the same Agent scope.
 
-A paired device can use the built-in ranking even when the Host has more capabilities. The restricted build accepts one selection, the `open` action, a boolean toggle from the most recent validated frame, cancellation and view release. It discards private events and command identifiers while advancing the cursor. Refresh the view after an access change or cursor reset.
+Only the built-in ranking supports selection and a boolean toggle from the latest verified frame. For a shared panel, both command paths require a catalog match and the current generation. Use `plugin.invoke` with `actionId: "open"`, `input: {}` and `resourceRefs: []`. Match the result to the workspace, run, installation and generation before displaying it. The restricted client drops private events and command IDs while advancing the cursor. On access changes or reset, release the current view, refresh the catalog and leave reopening to the user.
 
 The Host sends catalog, draft and safe mode changes to eligible subscriptions across workspaces. Each subscription sees only the changes its caller may read. Run results and grants stay scoped to the execution workspace.
 
 [Workspace subscriptions](src/plugin-projection.ts) share one cursor per authorization and workspace. Validate the workspace, event order and upper cursor on every batch. Policy changes, installation changes and resets invalidate outstanding reads for that workspace, even if the transport ignores cancellation. Reconnect from the last accepted cursor and request a fresh snapshot on recovery. A rejected subscription or six consecutive short connections without events ends the subscription. Discard the old projection and start again only after an authorized read.
 
 Use the optional `sourceCredit` in catalog and draft rows to distinguish copies without fetching source. Read `actionAccess` from the current installation details. Its entries describe declarations, including optional capabilities. Only the Host can authorize a run. When details are missing, leave permissions unknown instead of inferring them from the sample input.
+
+On an unrestricted client, `plugins.details` requests `remoteViews=1` for the optional `deviceAccess` field. Only the local operator can use it. If absent, omit sharing controls. To change one device, send `plugin.device.access` with the workspace and installation IDs, `expectedGeneration`, `digest`, `binding`, `deviceId` and `enabled`. After a decision, read details again for the current grants and binding. If the response was lost, recover the original receipt before offering another change. A new generation or safe mode revision requires a new decision.
 
 Use the `PluginDetails.seq` cursor to follow changes while installation details are open. Refresh details when the source revision changes or access is revoked. After a fork, check the receipt for a new draft ID, revision one and the requested source digest. Restricted mobile clients reject serialized conversation commands that attach a private plugin draft before sending a request.
 

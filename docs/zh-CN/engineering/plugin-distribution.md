@@ -6,7 +6,7 @@
 
 ## Nightly 实验功能
 
-以下直接分发的 Nightly 构建提供实验性 TypeScript 插件。正式版、Beta 和商店客户端隐藏入口，正式版和 Beta Host 关闭插件接口、命令、事件和 Agent 指南。Nightly Host 保留内置改动排行。Nightly Android 直装包即使配对了支持脚本的 Host，也仅能使用内置能力。
+以下直接分发的 Nightly 构建提供实验性 TypeScript 插件。正式版、Beta 和商店客户端隐藏入口，正式版和 Beta Host 关闭插件接口、命令、事件和 Agent 指南。Nightly Host 保留内置改动排行。Android Nightly 直装包还可展示 Host 本机操作者明确共享的只读面板。下表列出构建目标，各目标的原生验收和发行证据分开记录。
 
 | Host 平台 | 桌面 Nightly | 独立 Nightly Host |
 | --- | --- | --- |
@@ -22,6 +22,10 @@
 两种发行包均包含 TypeScript、QuickJS/Wasm 和 `host/plugin-runtime/` 下的插件专用 Node 24.22.2 与 Bun 1.4.2（Windows 下为 `node.exe` 和 `bun.exe`）。启动时无需下载插件运行时，也不会改用系统或缓存里的 Bun。社区列表使用随包固定索引，获取选中的社区源码仍需联网。
 
 两种发行包默认请求 `github`、`providers` 和 `bun`。账号、个人 GitHub 同步和外部操作仍需单独配置或批准。`host.full` 工具拥有运行 Host 的系统账号权限。只有本机操作者能在执行工作区确认信任某个版本，并逐项授权给每个 Agent。同一信任组内的工具共用一个 Bun 进程。
+
+**Android Nightly 直装包。** 配对设备并授予工作区读取权限。在 Host 上展开已安装插件的详情，选择「共享给设备」，核对设备和工作区后确认。手机在该工作区打开「更多 → 插件」。每次打开共享面板，Host 执行一次获准的 `open` 动作，手机接收只读结果。只有内置排行保留交互控件。手机无法安装插件、编辑源码或使用 Bun。
+
+关闭设备开关即可撤回共享。安装代次变化、进出安全模式或重新配对后都需重新确认。支持插件的旧 Host 和只支持排行的客户端仍可使用内置排行。未提供插件能力的 Host 没有可用的插件动作。权限检查见[配对设备上的只读面板](../architecture/plugins.md#配对设备上的只读面板)。
 
 ### 运行时检查与恢复
 
@@ -137,7 +141,7 @@ pnpm plugins:host --out /absolute/path/to/private-host
 | iOS 和 iPadOS App Store | 内置渲染、用户 Host 上范围明确的项目操作和样例预览。满足下述要求后只提供经过审核的入口。 | 主客户端不下载执行社区脚本，不提供特权原生桥。单独评估软件目录、私有可执行草稿和远程功能。 |
 | TestFlight | 使用审核人员可访问的样例测试计划上架的范围 | 应用同样的审核规则。不能借测试分发开启隐藏运行时。 |
 | Google Play | 跨端组件与 Host 动作。扩大目录前单独评估解释执行的视图。 | 排除自行更新、外部可执行代码下载、不可信原生 WebView 桥和自主设备控制。 |
-| Android 直装 APK | 仅支持内置改动排行，直装更新器有单独的构建开关。 | 产物排除公共来源和可执行插件。插件不能安装应用包或使用更新器。 |
+| Android 直装 APK | Nightly 提供内置排行和明确共享的只读面板。正式版和 Beta 隐藏「插件」。 | 客户端不包含插件代码、源码或安装器。直装更新器不授予插件权限。 |
 | Mac App Store，若计划上架 | 先提供内置工作流和限定范围的已授权数据显示 | 此构建排除社区软件商店、安装器和本地代码下载。向 Apple 确认实际 Host 依赖和远程功能。 |
 | Microsoft Store，若计划上架 | 在已声明的产品用途内提供用户同意的扩展。先开放跨端入口。 | 披露必需的外部软件。排除不支持的驱动、服务、二次安装器和根本性的用途变化。 |
 | macOS、Windows 和 Linux 直装 | 跨端入口、隔离的 Host 逻辑和可选的复杂视图。操作者可以单独接入受信任程序。 | 保留操作系统的打包、签名、同意和沙箱要求。禁止通过有特权的应用更新下发扩展。 |
@@ -162,7 +166,11 @@ pnpm plugins:host --out /absolute/path/to/private-host
 
 在实际功能范围通过审核前，商店体验默认限于内置功能。受限产物排除私人源码启动器、Bun 安装器、第三方创作与同步入口。不得根据查询参数或已配对的 Host 推断信任。扩大渠道范围前检查实际二进制、网页资源、权限、更新路径和网络活动。
 
-当前移动产物的[共用构建检查](../../../apps/mobile/scripts/plugin-distribution.ts)仅允许内置排行的选择、调用、输入、释放视图和取消。Client SDK 核验目标和序列化后的载荷。Vite 检查编译后的资源。[产物验证](../../../apps/mobile/scripts/verify-package.mjs) 将包内前端代码与指定构建逐字节比对，并扫描 Android 清单和 DEX 文件。Apple 构建检查主应用、分享扩展的可执行文件和各自同目录下的动态库，包括 Xcode 调试库。这些检查能识别已知标记。商店与直装 APK 仍须在设备上分别验证更新路径。
+所有移动构建均使用受限协议。[共用构建检查](../../../apps/mobile/scripts/plugin-distribution.ts)仅允许选择、调用、输入、释放视图和取消这五种命令。只有 Nightly 直装 APK 可额外复用 `plugin.invoke` 打开共享面板。[Client SDK](../../../packages/client/src/store-plugin-views.ts) 核验目标和序列化后的载荷，只允许当前排行的开关发送输入。Play、App Store 和 TestFlight 构建排除共享面板请求并隐藏「插件」。
+
+整包和前端补丁要编入共享面板请求，必须设置 `RAMULUS_DIRECT_APK=1`，将 `RAMULUS_DISTRIBUTION` 和 `VITE_RAMULUS_DISTRIBUTION` 均设为 `nightly`，并为 `RAMULUS_RELEASE_VERSION` 和 `VITE_RAMULUS_RELEASE_VERSION` 指定相同的 `X.Y.Z-nightly.N` 版本号。这些字段决定客户端的构建内容。Host 独立核验设备授权。
+
+Vite 检查编译后的资源。[产物验证](../../../apps/mobile/scripts/verify-package.mjs)将包内前端代码与指定构建逐字节比对，并扫描 Android 清单和 DEX 文件。Nightly 直装 APK 传入 `--nightly-version X.Y.Z-nightly.N`，Play APK 传入 `--store-apk`。Apple 构建检查主应用、分享扩展的可执行文件和各自同目录下的动态库，包括 Xcode 调试库。这些检查能识别已知标记。商店与直装 APK 仍须在设备上分别验证更新路径。
 
 ## 必要改造与发布证据
 
