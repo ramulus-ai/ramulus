@@ -15,7 +15,7 @@ import {
 } from "./release-channels.mjs";
 import { mergePublication } from "./release-cloudflare.mjs";
 import { compatibilityFiles } from "./release-desktop-compat.mjs";
-import { probeRelease, verifyFeed } from "./release-probe.mjs";
+import { probeRelease, verifyFeed, verifyReleasePolicy } from "./release-probe.mjs";
 import { checkRegistryPackage, isAlreadyPublishedConflict, waitForPublishedPackages } from "./release-publish-npm.mjs";
 
 function populateReleaseDir(dir, version, includeDesktop = true) {
@@ -470,4 +470,23 @@ test("published update metadata must contain all platforms and match what the De
   assert.throws(() => validateChannelsManifest(manifest), /identity/);
   delete desktop.updates["win32-x64"];
   assert.throws(() => validateChannelsManifest(manifest), /Desktop update/);
+});
+
+test("release policy probe rejects expired and nearly expired policies", async () => {
+  const now = Date.parse("2027-01-02T00:00:00.000Z");
+  const envelope = (issuedAt, ttlHours) =>
+    Response.json({
+      payload: JSON.stringify({ schema: 1, revision: 3, issuedAt, ttlHours, rules: [], disabled: [] }),
+      signature: Buffer.alloc(64, 1).toString("base64"),
+    });
+  await assert.rejects(
+    () => verifyReleasePolicy(async () => envelope(now - 8 * 24 * 60 * 60 * 1000, 168), now),
+    /expired/,
+  );
+  await assert.rejects(
+    () => verifyReleasePolicy(async () => envelope(now - 6 * 24 * 60 * 60 * 1000, 168), now),
+    /expires within/,
+  );
+  const valid = await verifyReleasePolicy(async () => envelope(now, 168), now);
+  assert.equal(valid.policy.revision, 3);
 });

@@ -11,6 +11,54 @@ import { compatibilityFiles } from "./release-desktop-compat.mjs";
 import { releaseVersion } from "./release-version.mjs";
 
 const origin = "https://releases.ramulus.dev";
+const POLICY_URL = `${origin}/policy-v1.json`;
+const POLICY_WARNING_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+/** Verify that the live signed release policy will remain usable for the next check window. */
+export async function verifyReleasePolicy(
+  request = fetch,
+  now = Date.now(),
+  warningWindowMs = POLICY_WARNING_WINDOW_MS,
+) {
+  const response = await request(`${POLICY_URL}?verify=${now}`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(20_000),
+    headers: { accept: "application/json" },
+  });
+  if (!response.ok) throw new Error(`Release policy probe failed (${response.status}) for ${POLICY_URL}`);
+  const envelope = await response.json();
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope))
+    throw new Error("Release policy probe returned a malformed envelope");
+  if (typeof envelope.payload !== "string" || !envelope.payload.trim())
+    throw new Error("Release policy probe returned no signed payload");
+  if (
+    typeof envelope.signature !== "string" ||
+    !/^[A-Za-z0-9+/]{86}==$/.test(envelope.signature) ||
+    Buffer.from(envelope.signature, "base64").length !== 64
+  )
+    throw new Error("Release policy probe returned an invalid signature");
+  let policy;
+  try {
+    policy = JSON.parse(envelope.payload);
+  } catch {
+    throw new Error("Release policy probe returned invalid JSON payload");
+  }
+  if (
+    !policy ||
+    typeof policy !== "object" ||
+    !Number.isSafeInteger(policy.issuedAt) ||
+    !Number.isSafeInteger(policy.ttlHours) ||
+    policy.ttlHours <= 0
+  )
+    throw new Error("Release policy probe returned invalid issuedAt or ttlHours");
+  const expiresAt = policy.issuedAt + policy.ttlHours * 60 * 60 * 1000;
+  if (!Number.isFinite(expiresAt) || expiresAt <= now)
+    throw new Error(`Release policy is expired (expires ${new Date(expiresAt).toISOString()})`);
+  if (expiresAt - now <= warningWindowMs)
+    throw new Error(`Release policy expires within ${Math.ceil((expiresAt - now) / 3_600_000)} hours`);
+  console.log(`Verified release policy revision ${policy.revision ?? "unknown"}, expires ${new Date(expiresAt).toISOString()}`);
+  return { policy, expiresAt };
+}
 export function verifyFeed(desktop, suffix, feed) {
   const prefix = suffix === "-mac" ? "darwin-" : suffix === "-linux" ? "linux-" : "win32-";
   const required = Object.entries(UPDATE_SUFFIXES).filter(([target]) => target.startsWith(prefix));
@@ -113,6 +161,10 @@ export async function probeRelease(channel, expected, request = fetch) {
   console.log(`Verified ${entry.tag} with ${assets.size} assets and three Desktop feeds`);
 }
 if (import.meta.main) {
+  if (process.argv[2] === "--policy") {
+    await verifyReleasePolicy();
+    process.exit(0);
+  }
   const tag = process.argv[2];
   await probeRelease(releaseVersion(tag).includes("-beta.") ? "beta" : "stable", tag);
 }
