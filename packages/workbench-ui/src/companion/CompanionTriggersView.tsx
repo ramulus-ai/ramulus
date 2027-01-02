@@ -12,6 +12,7 @@ import { copyClientText } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
 import { reminderRunLabel, reminderSourceLabel, reminderState } from "./reminder-status.ts";
@@ -78,7 +79,11 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
   const {
     triggers,
     runs,
+    loading,
+    refreshing,
     readError,
+    runsLoading,
+    runsError,
     refresh,
     refreshRuns,
     enableTrigger,
@@ -92,7 +97,7 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
     triggers.some((rule) => rule.source.type === "schedule"),
     "activity",
   );
-  const { turns, refresh: refreshTurns } = useCompanionTurns(runs.length ? companionId : null);
+  const { turns, error: turnsError, refresh: refreshTurns } = useCompanionTurns(runs.length ? companionId : null);
   const notifications = useCompanionNotifications(companionId);
   const { own, inherits, muted, effective } = companionNotificationPolicy(companionId, notifications.rules);
   const [savingNotifications, setSavingNotifications] = useState(false);
@@ -247,10 +252,12 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
             <button
               type="button"
               className="btn sm"
+              disabled={refreshing || notifications.refreshing}
+              aria-busy={refreshing || notifications.refreshing || undefined}
               onClick={() => {
                 void refresh();
                 void notifications.refresh();
-                void refreshTurns().catch((err) => setErrorMsg(formatUserError(err)));
+                void refreshTurns();
               }}
             >
               <Icon name="reload" cls="xs" />
@@ -283,24 +290,16 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
           </div>
         ) : null}
 
-        {!triggers.length && readError ? null : triggers.length === 0 ? (
+        {loading ? (
+          <section className="companion-card">
+            <SurfacePending variant="lines" />
+          </section>
+        ) : !triggers.length && readError ? null : triggers.length === 0 ? (
           <EmptyState
-            surface="stage"
+            surface="section"
             scene="companion"
             title={t("companion.trigger.empty")}
             body={t("companion.triggers.emptyLead")}
-            actions={
-              <button
-                type="button"
-                className="btn sm primary"
-                onClick={() =>
-                  openCompanionTriggerWizard(api, { companionId: companion.companionId, onSaved: () => void refresh() })
-                }
-              >
-                <Icon name="plus" cls="xs" />
-                <span>{t("companion.trigger.new")}</span>
-              </button>
-            }
           />
         ) : (
           <div className="companion-trigger-groups">
@@ -540,16 +539,24 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
             <button
               type="button"
               className="btn xs ghost"
+              disabled={refreshing}
               onClick={() => {
                 void refreshRuns();
-                void refreshTurns().catch((err) => setErrorMsg(formatUserError(err)));
+                void refreshTurns();
               }}
             >
               <Icon name="reload" cls="xs" />
               <span>{t("companion.action.refresh")}</span>
             </button>
           </div>
-          {runs.length === 0 ? (
+          {runsError || turnsError ? (
+            <div className="notice err" role="alert">
+              {runsError ?? turnsError}
+            </div>
+          ) : null}
+          {runsLoading ? (
+            <SurfacePending variant="inline" />
+          ) : runsError && !runs.length ? null : runs.length === 0 ? (
             <div className="empty-note">{t("plans.noRuns")}</div>
           ) : (
             <div className="companion-audit-list">
@@ -595,7 +602,7 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
               </button>
             </div>
           ) : notifications.loading ? (
-            <p role="status">{t("common.loading")}</p>
+            <SurfacePending variant="inline" />
           ) : (
             <div className="companion-audit-list">
               <div className="companion-audit-row">
@@ -613,7 +620,7 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
                   className="switch"
                   aria-checked={!muted}
                   aria-label={t("companion.notify.title")}
-                  disabled={savingNotifications || (inherits && muted)}
+                  disabled={savingNotifications || notifications.refreshing || (inherits && muted)}
                   onClick={() => void handleNotify()}
                 />
               </div>
@@ -627,7 +634,7 @@ function ReminderList({ companion }: { companion: CompanionSummary }) {
                     <button
                       type="button"
                       className="btn xs"
-                      disabled={savingNotifications}
+                      disabled={savingNotifications || notifications.refreshing}
                       onClick={() => void handleNotify(effective.ruleId)}
                     >
                       {t("companion.notify.testWebhook")}

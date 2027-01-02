@@ -2197,6 +2197,13 @@ div.companion-worker-card .companion-worker-name {
   margin: 0 0 8px;
 }
 
+/* Reserve the permission row while the first configuration arrives. */
+.companion-composer-notices:has(> .surface-pending) {
+  justify-content: center;
+  height: var(--ctl-h-sm, 28px);
+  margin-block-end: 6px;
+}
+
 .companion-composer-notices .companion-offline-banner,
 .companion-notice {
   border-radius: var(--radius-control);

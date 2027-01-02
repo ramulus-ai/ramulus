@@ -9,6 +9,7 @@ import { Icon } from "../icons.tsx";
 import { openExternalUrl } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { ServiceBrandIcon, ServiceBrandSvg } from "../ui/ServiceBrandIcon.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionSkillList } from "./CompanionSkillList.tsx";
 import { sameCompanionRef } from "./companion-ref.ts";
@@ -85,6 +86,8 @@ export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitie
             disabled={!online}
             onOpenLibrary={() => openCompanionSkillMarket(api, companion.companionId)}
           />
+        ) : !config && !configError ? (
+          <SurfacePending variant="lines" />
         ) : null}
       </div>
     </div>
@@ -253,10 +256,16 @@ function CompanionCapabilitiesSection({
           <div className="companion-composio-copy">
             <strong>
               {t("library.connectors.composioTitle")}
-              {reason ? <span>{t(reason)}</span> : null}
+              {reason && reason !== "common.loading" ? <span>{t(reason)}</span> : null}
             </strong>
             <span>
-              {composio?.connected ? t("library.connectors.connected") : t("companion.cfg.composioDisconnected")}
+              {reason === "common.loading" ? (
+                <SurfacePending variant="value" />
+              ) : composio?.connected ? (
+                t("library.connectors.connected")
+              ) : (
+                t("companion.cfg.composioDisconnected")
+              )}
             </span>
             {composio?.connected && linkedApps.length > 0 ? (
               <div className="companion-cap-app-chips">
