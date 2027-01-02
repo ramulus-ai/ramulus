@@ -9,7 +9,7 @@ ramulus worktree diff "$TARGET_WS" "$SOURCE_WS" --stat --json
 ramulus worktree check-conflicts "$SOURCE_WS" --into "$TARGET_WS" --json
 ```
 
-Git’s merge-tree probe leaves the working files, index and branch refs unchanged. A clean probe still requires the relevant build and tests. Recheck if either branch advances. Expand a sparse checkout before resolving conflicts that require additional directories.
+Git’s merge-tree probe leaves the working files, index and branch refs unchanged. A clean probe still requires the relevant build and tests. Recheck if either branch advances. Respect the selected scope. Preserve local changes.
 
 ## Change branches only when authorized
 
@@ -19,6 +19,12 @@ Git’s merge-tree probe leaves the working files, index and branch refs unchang
 - Keep removal separate unless expressly requested. With `--delete-source`, a merge can succeed while cleanup fails. Inspect `data.cleanupWarning` and the Worktree list before any follow-up.
 
 ## Open a GitHub pull request
+
+Run the relevant tests in the target checkout. Check `git status --short --branch --untracked-files=all` for local work and `git diff --stat "$BASE_REF"...HEAD` for the committed PR scope. Use a verified, current base such as `origin/main` for that comparison. Review staged and unstaged edits separately. A clean conflict probe covers committed revisions only. Treat a failed check as unknown.
+
+Use the GitHub branch name (`main` for `origin/main`). Keep the intended parent for a stacked change. For a pinned revision supply `--base <branch>` from the task or repository policy. Resolve a genuinely ambiguous target before pushing. Before merging, verify the current PR head, base, required CI and review state.
+
+For PR status use `"$RAMULUS_CLI_BIN" git pr status --refresh --json`. Verify the current branch and base on GitHub before opening or updating a PR.
 
 Check `gh auth status` on the Workspace Host. If GitHub CLI is missing, use **Settings → Native CLI tools** for the official download. Keep credentials private. Only when authorized, use `ramulus git push` or `ramulus git pr create --title <title> --json` (pushes by default). Use the Compare link when available.
 

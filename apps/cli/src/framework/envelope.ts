@@ -199,7 +199,9 @@ export function formatSuccessEnvelope(options: {
 export function formatErrorEnvelope(command: string, err: unknown): { exitCode: number; envelope: ErrorEnvelope } {
   // A pre-feature Host falls through its /api/* handler. A missing live target has a different diagnostic.
   const unavailable =
-    /^(?:settings |agent (?:config|resolve|workspace-defaults)|library |executors )/.test(command) &&
+    /^(?:settings |agent (?:config|resolve|workspace-defaults)|library |executors |worktree readiness$)/.test(
+      command,
+    ) &&
     err instanceof HostRequestError &&
     err.status === 404 &&
     err.code === "not_found" &&

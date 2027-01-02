@@ -429,9 +429,15 @@ Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-1
 
 ## Worktree contracts
 
-`defaultWorktreeBaseRef` and `shouldRefreshWorktreeBase` share the repository default and origin refresh rules between Workbench and CLI. The optional `WorktreeDependencyCheck.paths` contains the committed target and dependency directories so callers can compare the current scope without rescanning manifests.
+`defaultWorktreeBaseRef` prefers the available remote-tracking default. Ordinary creation uses that ref locally. Without a package or directory selector, creation means a full checkout and omits `sparseCheckout`. Recovery also accepts older operations with an explicit full scope. The optional `WorktreeOperation.baseRef` preserves the original base across recovery.
 
-`worktree.create` accepts `refreshBase: true` for new branches from `origin/<branch>`. The Host fetches that branch before checking `expectedSparseCommit`. Omit the flag for a local revision, an existing branch or a pinned commit.
+### Experimental Worktree contracts
+
+The CLI uses `shouldRefreshWorktreeBase` only for an explicit `--from-default` request. `worktree.create` accepts `refreshBase: true` for new branches from `origin/<branch>`. The Host fetches that branch before checking `expectedSparseCommit`. Omit the flag for a local revision, an existing branch or a pinned commit.
+
+`WorktreeReadiness` describes a single checkout at one commit. Index and change summaries, the selected file or package inputs and the saved base comparison can each be unavailable. Counts reflect Git status entries, including collapsed untracked directories. The optional `headRefOid`, `baseRefOid` and `isCrossRepository` fields on `GitPullRequestSummary` let callers distinguish a matching PR from a different revision or fork.
+
+The optional `WorktreeDependencyCheck.paths` contains the committed target and dependency directories so callers can compare the current scope without rescanning manifests.
 
 Optional `sparsePackages` and `sparsePaths` apply to direct and inline Worktree creation. `WorktreeSparsePlan` describes the commit, target packages, local dependencies and combined directories. `WorktreeSparseCheckout` describes the effective scope. Operations may carry the requested revision or previous scope for recovery. The directory write limit does not truncate externally configured scopes on read. A confirmed remote checkout records `Assignment.remoteWorktreeSourceWorkspaceId` so dispatch can recheck the source grant on retry.
 

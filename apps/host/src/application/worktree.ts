@@ -30,12 +30,14 @@ import {
   type WorktreeEntry,
   type WorktreeInlineCreateSpec,
   type WorktreeOperation,
+  type WorktreeReadinessOptions,
   type WorktreeSparseCheckout,
   type WorktreeSparseChoices,
   type WorktreeSparseFile,
   type WorktreeSparsePlan,
   workspaceNameFromPath,
 } from "@ramulus/core";
+import { hostText } from "../i18n.ts";
 import { CachedFetcher } from "../util/cached-fetcher.ts";
 import { newId } from "../util/ids.ts";
 import { expandHomePath, isWindowsDeviceName, relativePathInside } from "../util/paths.ts";
@@ -64,6 +66,7 @@ import {
   hasWorktreeIndex,
   inspectSparseCheckout,
   inspectSparseFile,
+  inspectWorktreeReadiness,
   listGitBranches,
   listGitHubReposViaGh,
   listRepoPrsViaGh,
@@ -80,7 +83,6 @@ import {
   scanRootDirectory,
   setSparseCheckout,
   sha256Hex,
-  sparseCheckoutForList,
   sparseCommit,
   sparseFileOnDisk,
   sparseLocalChanges,
@@ -89,6 +91,7 @@ import {
   verifySparseDirectories,
   withGitAbortSignal,
   withGitEnv,
+  worktreePrBaseBranch,
 } from "../workspace/worktree.ts";
 import { CommandError } from "./command-error.ts";
 import type { CommandStore, WorkspaceDirectory } from "./ports.ts";
@@ -225,7 +228,6 @@ interface CachedWorktreeGitRow {
   upstream: string | null;
   upstreamAhead: number | null;
   upstreamBehind: number | null;
-  sparseCheckout: WorktreeSparseCheckout | null;
 }
 
 function sameSparseScope(left: WorktreeSparseCheckout, right: WorktreeSparseCheckout): boolean {
@@ -642,6 +644,19 @@ export class WorktreeService {
     if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
     const project = this.repo.project(ws.projectId);
     return discoverWorktreeBootstrap(ws.path, ws, project);
+  }
+
+  async readiness(workspaceId: string, options: WorktreeReadinessOptions) {
+    const ws = this.sparseWorkspace(workspaceId);
+    const dir = this.resolveWorkspaceDirectory(ws.path);
+    if (dir.status !== "available" || dir.path !== ws.path)
+      throw new CommandError("workspace_unavailable", "Workspace path changed");
+    try {
+      return await this.runWithEnv(() => inspectWorktreeReadiness(ws.path, ws.baseRef, options));
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
   }
 
   /** Reads the effective Git sparse checkout scope for a Workspace. */
@@ -1501,7 +1516,6 @@ export class WorktreeService {
                 const reg = byPath.get(wt.path) ?? null;
                 const isAccessible = !wt.prunable && existsSync(wt.path);
                 const dirtyFiles = isAccessible ? await dirtyFilesOf(wt.path, fetchSignal) : [];
-                const sparseCheckout = isAccessible ? await sparseCheckoutForList(wt.path) : null;
                 const isPrimary = wt.path === wsGit.primaryPath;
                 const originWs = reg?.originWorkspaceId ? byId.get(reg.originWorkspaceId) : undefined;
                 const compareBase = !isPrimary
@@ -1530,7 +1544,6 @@ export class WorktreeService {
                   upstream: upstreamStat.upstream,
                   upstreamAhead: upstreamStat.ahead,
                   upstreamBehind: upstreamStat.behind,
-                  sparseCheckout,
                 };
               }
             };
@@ -1580,7 +1593,6 @@ export class WorktreeService {
           baseRef: reg?.baseRef ?? null,
           activeAgents,
           attentionCount: wsAgents.filter((a) => !!a.attention).length,
-          ...(row.sparseCheckout ? { sparseCheckout: row.sparseCheckout } : {}),
         };
       });
     });
@@ -1605,9 +1617,14 @@ export class WorktreeService {
     }
   }
 
-  private async fetchRepoPrCache(repoKey: string, repoPath: string, forceRefresh: boolean): Promise<RepoPrCacheEntry> {
+  private async fetchRepoPrCache(
+    repoKey: string,
+    repoPath: string,
+    forceRefresh: boolean,
+    branch: string | null,
+  ): Promise<RepoPrCacheEntry> {
     const now = this.now();
-    if (!forceRefresh) {
+    if (!forceRefresh && !branch) {
       const cached = this.prCache.get(repoKey);
       if (cached && cached.expiresAt > now) return cached;
       const inflight = this.prInFlight.get(repoKey);
@@ -1616,9 +1633,13 @@ export class WorktreeService {
     const load = (async (): Promise<RepoPrCacheEntry> => {
       const probe = await probeGhCli(repoPath, { force: forceRefresh });
       const prsByHead = new Map<string, GitPullRequestSummary>();
+      let ghMessage = probe.message;
       if (probe.status === "ready") {
-        const list = await listRepoPrsViaGh(repoPath);
-        for (const pr of list) {
+        const list = branch ? await listRepoPrsViaGh(repoPath, branch) : await listRepoPrsViaGh(repoPath);
+        if (!list) ghMessage = hostText("Could not read pull requests for this repository.", "无法读取此仓库的 PR。");
+        else if (!list.complete)
+          ghMessage = hostText("The pull request list may be incomplete.", "PR 列表可能不完整。");
+        for (const pr of list?.prs ?? []) {
           const existing = prsByHead.get(pr.headRefName);
           // Prefer OPEN over MERGED/CLOSED for the same branch name.
           if (!existing || (existing.state !== "OPEN" && pr.state === "OPEN")) {
@@ -1630,10 +1651,12 @@ export class WorktreeService {
       const entry: RepoPrCacheEntry = {
         prsByHead,
         ghStatus: probe.status,
-        ghMessage: probe.message,
+        ghMessage,
         fetchedAt,
         expiresAt: fetchedAt + PR_CACHE_TTL_MS,
       };
+      // Readiness requests look up one branch with commit IDs. Never publish a partial list to ordinary readers.
+      if (branch) return entry;
       if (this.prCache.has(repoKey)) {
         this.prCache.delete(repoKey);
       } else if (this.prCache.size >= 128) {
@@ -1643,6 +1666,7 @@ export class WorktreeService {
       this.prCache.set(repoKey, entry);
       return entry;
     })();
+    if (branch) return load;
     this.prInFlight.set(repoKey, load);
     try {
       return await load;
@@ -1651,29 +1675,53 @@ export class WorktreeService {
     }
   }
 
+  private async prBaseBranch(ws: Workspace, requested?: string | null): Promise<string | null> {
+    const branch = requested?.trim();
+    // A client can echo the saved checkout ref while PR status is loading.
+    // Keep explicit branch overrides independent of locally available refs.
+    if (branch && branch !== ws.baseRef) return branch;
+    if (ws.baseRef) return worktreePrBaseBranch(ws.path, ws.baseRef);
+    const origin = ws.originWorkspaceId ? this.repo.workspace(ws.originWorkspaceId) : undefined;
+    if (
+      origin &&
+      origin.hostId === ws.hostId &&
+      origin.git?.repoKey === ws.git?.repoKey &&
+      !origin.archived &&
+      origin.branch
+    )
+      return origin.branch;
+    const primary = this.repo
+      .workspaces()
+      .find((w) => w.hostId === this.hostId && !w.archived && w.git?.repoKey === ws.git?.repoKey && w.primary);
+    return primary?.branch ?? "main";
+  }
+
   /** Returns live PR status (3-minute coalesced per-repo cache) + upstream counts + universal GitHub Compare URL. */
-  async getPrStatus(workspaceId: string, options?: { forceRefresh?: boolean }): Promise<GitPrStatusResult> {
+  async getPrStatus(
+    workspaceId: string,
+    options?: { forceRefresh?: boolean; readiness?: boolean },
+  ): Promise<GitPrStatusResult> {
     return this.runWithEnv(async () => {
       const ws = this.repo.workspace(workspaceId);
       if (!ws) throw new CommandError("not_found", "Workspace not found");
       if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
       if (!ws.git) throw new CommandError("not_git_repo", "Workspace is not a Git repository");
       const repoSlug = ws.git.github ? `${ws.git.github.owner}/${ws.git.github.repo}` : null;
-      const originWs = ws.originWorkspaceId ? this.repo.workspace(ws.originWorkspaceId) : undefined;
-      const primaryWs = this.repo
-        .workspaces()
-        .find((w) => w.hostId === this.hostId && !w.archived && w.git?.repoKey === ws.git?.repoKey && w.primary);
-      const defaultBaseBranch =
-        ws.baseRef ?? (originWs && !originWs.archived ? originWs.branch : null) ?? primaryWs?.branch ?? "main";
-      const [cacheEntry, upstreamStat] = await Promise.all([
-        this.fetchRepoPrCache(ws.git.repoKey, ws.path, Boolean(options?.forceRefresh)),
+      const [cacheEntry, upstreamStat, defaultBaseBranch] = await Promise.all([
+        this.fetchRepoPrCache(
+          ws.git.repoKey,
+          ws.path,
+          Boolean(options?.forceRefresh),
+          options?.readiness && options.forceRefresh ? ws.branch : null,
+        ),
         getUpstreamStatus(ws.path, ws.branch),
+        this.prBaseBranch(ws),
       ]);
       const pr = ws.branch ? (cacheEntry.prsByHead.get(ws.branch) ?? null) : null;
-      const compareUrl = buildGitHubCompareUrl(repoSlug, defaultBaseBranch, ws.branch);
+      const compareUrl = defaultBaseBranch ? buildGitHubCompareUrl(repoSlug, defaultBaseBranch, ws.branch) : null;
       return {
         ghStatus: cacheEntry.ghStatus,
-        ghMessage: cacheEntry.ghMessage,
+        ghMessage: pr?.state === "OPEN" ? null : cacheEntry.ghMessage,
         repoSlug,
         branch: ws.branch,
         defaultBaseBranch,
@@ -1784,16 +1832,6 @@ export class WorktreeService {
     const branch = ws.branch;
     if (!branch) throw new CommandError("detached_head", "Cannot open a Pull Request from a detached HEAD");
 
-    const originWs = ws.originWorkspaceId ? this.repo.workspace(ws.originWorkspaceId) : undefined;
-    const primaryWs = this.repo
-      .workspaces()
-      .find((w) => w.hostId === this.hostId && !w.archived && w.git?.repoKey === ws.git?.repoKey && w.primary);
-    const baseBranch =
-      cmd.baseBranch?.trim() ||
-      ws.baseRef ||
-      (originWs && !originWs.archived ? originWs.branch : null) ||
-      primaryWs?.branch ||
-      "main";
     const repoSlug = ws.git.github ? `${ws.git.github.owner}/${ws.git.github.repo}` : null;
 
     const now = this.now();
@@ -1820,6 +1858,16 @@ export class WorktreeService {
     return () =>
       this.runWithEnv(async () => {
         try {
+          const baseBranch = await this.prBaseBranch(ws, cmd.baseBranch);
+          if (!baseBranch) {
+            throw new GitWorktreeError(
+              "git_pr_base_required",
+              hostText(
+                "The checkout revision does not identify a PR base branch. Specify the target branch before pushing.",
+                "无法从检出版本确定 PR 的目标分支。请先指定目标分支再推送。",
+              ),
+            );
+          }
           if (cmd.pushFirst !== false) {
             await pushGitBranch(ws.path, { remote: "origin", branch, setUpstream: true, forceWithLease: false });
           }
@@ -1940,16 +1988,21 @@ export class WorktreeService {
       const sourceRef = source.branch ?? source.git.headCommit;
       const targetRef = target.branch ?? target.git.headCommit;
       if (!sourceRef || !targetRef) throw new CommandError("invalid", "Unable to resolve Git ref for worktree");
-      return checkConflictsMergeTree({
-        repoKey: target.git.repoKey,
-        repoPath: target.path,
-        sourcePath: source.path,
-        targetPath: target.path,
-        sourceWorkspaceId: source.id,
-        targetWorkspaceId: target.id,
-        sourceRef,
-        targetRef,
-      });
+      try {
+        return await checkConflictsMergeTree({
+          repoKey: target.git.repoKey,
+          repoPath: target.path,
+          sourcePath: source.path,
+          targetPath: target.path,
+          sourceWorkspaceId: source.id,
+          targetWorkspaceId: target.id,
+          sourceRef,
+          targetRef,
+        });
+      } catch (err) {
+        if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+        throw err;
+      }
     });
   }
 
@@ -2089,18 +2142,21 @@ export class WorktreeService {
     const runBootstrap = cmd.runBootstrap !== false;
     if (cmd.refreshBase && !cmd.createBranch)
       throw new CommandError("invalid", "An existing branch cannot be refreshed");
-    if (cmd.expectedSparseCommit && !cmd.sparsePaths?.length && !cmd.sparsePackages?.length) {
+    const selective = !!(cmd.sparsePaths?.length || cmd.sparsePackages?.length);
+    if (cmd.expectedSparseCommit && !selective) {
       throw new CommandError("empty_sparse_paths", "Select at least one package or directory");
     }
-    if ((cmd.sparsePaths?.length || cmd.sparsePackages?.length) && base.git.repoSubpath) {
-      throw new CommandError("not_git_repo", "Sparse checkout requires a repository root Workspace");
-    }
-    let sparsePaths: string[];
-    try {
-      sparsePaths = normalizeSparseCheckoutPaths(cmd.sparsePaths ?? []);
-    } catch (err) {
-      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
-      throw err;
+    let sparsePaths: string[] = [];
+    if (selective) {
+      if (base.git.repoSubpath) {
+        throw new CommandError("not_git_repo", "Sparse checkout requires a repository root Workspace");
+      }
+      try {
+        sparsePaths = normalizeSparseCheckoutPaths(cmd.sparsePaths ?? []);
+      } catch (err) {
+        if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+        throw err;
+      }
     }
 
     const now = this.now();
@@ -2114,19 +2170,13 @@ export class WorktreeService {
       sourceWorkspaceId: base.id,
       targetPath,
       branch: cmd.branch,
+      baseRef: cmd.baseRef ?? base.branch,
       status: "pending",
       workspaceId: null,
       projectId: cmd.projectId ?? base.projectId,
       error: null,
-      ...(sparsePaths.length > 0 || cmd.sparsePackages?.length
-        ? {
-            sparseCheckout: {
-              mode: "sparse" as const,
-              paths: sparsePaths,
-              coneMode: true,
-              sparseIndex: true,
-            },
-          }
+      ...(selective
+        ? { sparseCheckout: { mode: "sparse" as const, paths: sparsePaths, coneMode: true, sparseIndex: true } }
         : {}),
       createdAt: now,
       updatedAt: now,
@@ -2135,11 +2185,13 @@ export class WorktreeService {
     this.upsertWorktreeOpItem(callerAgentId, op, {
       carryChanges: carryMode,
       bootstrapStatus: runBootstrap ? "pending" : "skipped",
-      sparsePaths,
+      ...(selective ? { sparsePaths } : {}),
     });
 
     return () =>
       this.runWithEnv(async () => {
+        const gitMarker = join(targetPath, ".git");
+        const hadCheckout = existsSync(gitMarker);
         try {
           const baseRef = cmd.refreshBase ? await refreshWorktreeBase(base.path, cmd.baseRef) : cmd.baseRef;
           if (cmd.refreshBase && cmd.expectedSparseCommit && cmd.expectedSparseCommit !== baseRef) {
@@ -2156,34 +2208,38 @@ export class WorktreeService {
             branch: cmd.branch,
             createBranch: cmd.createBranch,
             baseRef,
-            sparsePaths,
-            sparsePackages: cmd.sparsePackages ?? [],
-            onPlan: (plan) => {
-              if (cmd.expectedSparseCommit && plan.commit !== cmd.expectedSparseCommit) {
-                throw new GitWorktreeError(
-                  "sparse_ref_changed",
-                  "The selected branch changed. Review the checkout again.",
-                );
-              }
-              if (snapshot) {
-                const outside = [...snapshot.trackedFiles, ...snapshot.untrackedFiles].filter(
-                  (file) => !sparseScopeContainsPath(plan.paths, file),
-                );
-                if (outside.length) {
-                  throw new GitWorktreeError(
-                    "sparse_carry_outside_scope",
-                    `Include all changed directories before carrying edits: ${outside.slice(0, 8).join(", ")}`,
-                  );
+            ...(selective
+              ? {
+                  sparsePaths,
+                  sparsePackages: cmd.sparsePackages ?? [],
+                  onPlan: (plan: WorktreeSparsePlan) => {
+                    if (cmd.expectedSparseCommit && plan.commit !== cmd.expectedSparseCommit) {
+                      throw new GitWorktreeError(
+                        "sparse_ref_changed",
+                        "The selected branch changed. Review the checkout again.",
+                      );
+                    }
+                    if (snapshot) {
+                      const outside = [...snapshot.trackedFiles, ...snapshot.untrackedFiles].filter(
+                        (file) => !sparseScopeContainsPath(plan.paths, file),
+                      );
+                      if (outside.length) {
+                        throw new GitWorktreeError(
+                          "sparse_carry_outside_scope",
+                          `Include all changed directories before carrying edits: ${outside.slice(0, 8).join(", ")}`,
+                        );
+                      }
+                    }
+                    op = {
+                      ...op,
+                      sparseCommit: plan.commit,
+                      sparseCheckout: { mode: "sparse", paths: plan.paths, coneMode: true, sparseIndex: true },
+                      updatedAt: this.now(),
+                    };
+                    this.repo.write(() => this.repo.saveWorktreeOp(op));
+                  },
                 }
-              }
-              op = {
-                ...op,
-                sparseCommit: plan.commit,
-                sparseCheckout: { mode: "sparse", paths: plan.paths, coneMode: true, sparseIndex: true },
-                updatedAt: this.now(),
-              };
-              this.repo.write(() => this.repo.saveWorktreeOp(op));
-            },
+              : {}),
           });
 
           let sourceCleanupWarning: string | null = null;
@@ -2240,7 +2296,7 @@ export class WorktreeService {
                 archived: false,
                 originWorkspaceId: base.id,
                 createdByAgentId: callerAgentId ?? existing.createdByAgentId ?? null,
-                baseRef: cmd.baseRef ?? base.branch ?? null,
+                baseRef: op.baseRef ?? null,
                 ...(cmd.avatar !== undefined ? { avatar: cmd.avatar } : {}),
               });
             } else {
@@ -2256,7 +2312,7 @@ export class WorktreeService {
                 worktree: true,
                 originWorkspaceId: base.id,
                 createdByAgentId: callerAgentId ?? null,
-                baseRef: cmd.baseRef ?? base.branch ?? null,
+                baseRef: op.baseRef ?? null,
                 role: null,
                 unavailable: null,
                 avatar: cmd.avatar ?? null,
@@ -2279,7 +2335,7 @@ export class WorktreeService {
               copiedFiles,
               bootstrapCommand: discovery?.setupCommand ?? null,
               bootstrapChecksum: discovery?.setupChecksum ?? null,
-              sparsePaths: created.sparsePaths,
+              ...(selective ? { sparsePaths: created.sparsePaths } : {}),
               ...(sourceCleanupWarning ? { message: sourceCleanupWarning } : {}),
             });
           });
@@ -2304,7 +2360,7 @@ export class WorktreeService {
                   bootstrapTerminalId,
                   bootstrapCommand: discovery.setupCommand,
                   bootstrapChecksum: discovery.setupChecksum,
-                  sparsePaths: created.sparsePaths,
+                  ...(selective ? { sparsePaths: created.sparsePaths } : {}),
                   ...(sourceCleanupWarning ? { message: sourceCleanupWarning } : {}),
                 });
               }
@@ -2329,11 +2385,24 @@ export class WorktreeService {
             ...(sourceCleanupWarning ? { sourceCleanupWarning } : {}),
           };
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          // Git can fail or be interrupted in post-checkout after writing a
+          // linked tree. Never release its fence or replay a carry operation.
+          const leftCheckout = !hadCheckout && existsSync(gitMarker);
+          const code = err instanceof GitWorktreeError ? err.code : "worktree_create_failed";
+          const uncertain = leftCheckout || code === "outcome_unknown";
+          const msg =
+            leftCheckout && code !== "outcome_unknown"
+              ? hostText(
+                  "Git left a checkout at the destination. Inspect it before reconciling the operation.",
+                  "Git 已在目标目录留下工作树。请先检查该目录，再核实并恢复此次操作。",
+                )
+              : err instanceof Error
+                ? err.message
+                : String(err);
           this.repo.write(() => {
             const failedOp: WorktreeOperation = {
               ...op,
-              status: err instanceof GitWorktreeError && err.code === "outcome_unknown" ? "unknown" : "failed",
+              status: uncertain ? "unknown" : "failed",
               error: msg,
               updatedAt: this.now(),
             };
@@ -2344,7 +2413,7 @@ export class WorktreeService {
               bootstrapStatus: "failed",
             });
           });
-          throw new CommandError(err instanceof GitWorktreeError ? err.code : "worktree_create_failed", msg, {
+          throw new CommandError(uncertain ? "outcome_unknown" : code, msg, {
             operationId: opId,
           });
         }
@@ -2822,12 +2891,12 @@ export class WorktreeService {
     if (op.status === "pending") {
       throw new CommandError("worktree_operation_pending", "A running Worktree operation cannot be reconciled");
     }
-    if (op.status === "failed" && (op.kind === "sparse" || op.sparseCheckout)) {
+    if (op.status === "failed" && (op.kind === "sparse" || op.kind === "create")) {
       // Preflight rejected the operation or rollback was confirmed. The path
       // may now belong to another attempt, so never adopt it for this record.
       return { operationId: op.id, status: op.status };
     }
-    if (op.kind === "sparse" || (op.kind === "create" && op.sparseCheckout && existsSync(op.targetPath))) {
+    if (op.kind === "sparse" || (op.kind === "create" && existsSync(op.targetPath))) {
       return () =>
         this.runWithEnv(async () => {
           const details = readWorkspaceDetails(op.targetPath);
@@ -2868,28 +2937,38 @@ export class WorktreeService {
             details.git.repoKey !== op.repoKey ||
             details.git.repoSubpath ||
             details.branch !== op.branch ||
+            (!!op.sparseCommit && details.git.headCommit !== op.sparseCommit) ||
             (op.kind === "create"
-              ? !details.worktree || !op.sparseCommit || details.git.headCommit !== op.sparseCommit
-              : !ws || ws.path !== op.targetPath || (!!op.sparseCommit && details.git.headCommit !== op.sparseCommit))
+              ? !details.worktree || (op.sparseCheckout?.mode === "sparse" && !op.sparseCommit)
+              : !ws || ws.path !== op.targetPath)
           ) {
             throw new CommandError(
               "worktree_identity_mismatch",
               "Cannot verify the original repository, checkout and branch",
             );
           }
-          let actual: WorktreeSparseCheckout;
+          // Missing scope is the original full checkout contract, including legacy records.
+          const full = op.kind === "create" && op.sparseCheckout?.mode !== "sparse";
+          let actual: WorktreeSparseCheckout | undefined;
           try {
-            if (!(await hasWorktreeIndex(op.targetPath, op.kind === "create"))) {
-              throw new CommandError("sparse_checkout_incomplete", "Git has not initialized the checkout index");
+            if (!full) actual = await inspectSparseCheckout(op.targetPath);
+            if (!(await hasWorktreeIndex(op.targetPath, op.kind === "create" ? (actual?.mode ?? "full") : null))) {
+              throw new CommandError(
+                full ? "worktree_checkout_incomplete" : "sparse_checkout_incomplete",
+                hostText(
+                  "Cannot verify the checkout index and tracked files. Inspect the destination before recovering.",
+                  "无法核实检出索引和受跟踪的文件。请先检查目标目录，再恢复操作。",
+                ),
+              );
             }
-            actual = await inspectSparseCheckout(op.targetPath);
           } catch (err) {
             if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
             throw err;
           }
-          const applied = !!op.sparseCheckout && sameSparseScope(op.sparseCheckout, actual);
+          const applied = !!actual && !!op.sparseCheckout && sameSparseScope(op.sparseCheckout, actual);
           // No desired state means the command stopped during preflight, before a Git write.
           if (
+            actual &&
             !applied &&
             op.sparseCheckout &&
             !(op.previousSparseCheckout && sameSparseScope(op.previousSparseCheckout, actual))
@@ -2909,11 +2988,10 @@ export class WorktreeService {
             }
             this.assertNotFenced(op.targetPath, op.id);
             this.invalidateTelemetry(op.repoKey);
-            return {
-              ...this.finishReconcile(op),
-              sparseOutcome: applied ? "applied" : "unchanged",
-              sparseMode: actual.mode,
-            };
+            const result = this.finishReconcile(op);
+            return actual
+              ? { ...result, sparseOutcome: applied ? "applied" : "unchanged", sparseMode: actual.mode }
+              : result;
           });
         });
     }
@@ -2928,7 +3006,10 @@ export class WorktreeService {
       const existing = this.repo.workspaceByPath(this.hostId, canonical);
       if (existing) {
         workspaceId = existing.id;
-        if (existing.archived) this.repo.saveWorkspace({ ...existing, archived: false });
+        const baseRef = existing.baseRef ?? op.baseRef;
+        if (existing.archived || baseRef !== existing.baseRef) {
+          this.repo.saveWorkspace({ ...existing, archived: false, baseRef: baseRef ?? null });
+        }
       } else {
         const base = op.sourceWorkspaceId ? this.repo.workspace(op.sourceWorkspaceId) : null;
         const projectId = op.projectId ?? base?.projectId ?? this.ensureProject(null, workspaceNameFromPath(canonical));
@@ -2943,6 +3024,7 @@ export class WorktreeService {
           primary: false,
           worktree: op.kind === "create",
           originWorkspaceId: base?.id ?? null,
+          baseRef: op.baseRef ?? null,
           role: null,
           unavailable: null,
           archived: false,

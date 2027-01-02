@@ -466,6 +466,12 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 ## 工作树请求与回执恢复
 
+普通 `worktree.create` 通过 `POST /api/commands` 提交原有参数，包括 `baseRef: "origin/main"` 的情况。选择分支本身不请求刷新、范围规划或依赖准备。
+
+### 实验性工作树请求
+
+可选方法 `worktreeReadiness(workspaceId, options)` 直接读取工作区所属的 Host，不使用缓存。通过 `file` 或 `packages` 指定目标，用 `checkConflicts` 检查本地合并冲突，用 `signal` 取消。旧版 Host 可能无法核实准备情况。只有明确请求刷新评估时，才调用 `gitPrStatus(workspaceId, { refresh: true, readiness: true })` 查询提交及派生仓库信息。常规刷新继续使用仓库列表。
+
 使用 `workspaceSparseChoices` 列出指定 Git 引用中已提交的包路径和顶层目录。预览时使用返回的提交，按范围创建时将其传给 `expectedSparseCommit`。使用 `workspaceSparsePlan` 预览已跟踪的目录或已提交包的依赖关系，使用 `workspaceSparseCheckout` 检查实际检出范围。Host 目录根据工作区路由这些读取请求。无需刷新基线的显式稀疏创建使用 `/api/commands/worktree-sparse`，沿用原有命令 ID 和回执。旧版 Host 返回 404 时会得到 `sparse_checkout_unavailable`，SDK 不会改用完整检出重试。普通命令仍走原路径。
 
 只预览目录时传入 `{ packages: [], paths: ["src/api"] }`。尚未识别 `sparse` 操作类型的旧版容错解码器可能会跳过这些操作记录，记录诊断信息并继续推进事件游标。请使用更新后的客户端检查或核对稀疏检出操作。

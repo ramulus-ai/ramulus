@@ -1,5 +1,32 @@
 import { expect, it } from "vitest";
-import { additionalSparsePaths, GitBranchListResult, shouldRefreshWorktreeBase } from "./worktree.ts";
+import {
+  additionalSparsePaths,
+  GitBranchListResult,
+  shouldRefreshWorktreeBase,
+  WorktreeOperation,
+} from "./worktree.ts";
+
+it("round-trips the checkout base and accepts interrupted creation records from older Hosts", () => {
+  const legacy = {
+    id: "wtop-old",
+    commandId: "c-create",
+    kind: "create",
+    repoKey: "repo",
+    gitCommonDir: null,
+    sourceWorkspaceId: "w-source",
+    targetPath: "feature",
+    branch: "feature",
+    status: "unknown",
+    workspaceId: null,
+    projectId: null,
+    error: null,
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  expect(WorktreeOperation.parse(legacy)).toEqual(legacy);
+  const current = { ...legacy, baseRef: "origin/main", sparseCheckout: { mode: "full", paths: [] } };
+  expect(WorktreeOperation.parse(current)).toEqual(current);
+});
 
 it("refreshes only a literal origin branch, preserving local names and restored selections", () => {
   const branches = GitBranchListResult.parse({

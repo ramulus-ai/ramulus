@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { estimateTokens, LibraryResource } from "@ramulus/core";
+import { builtinSkillRoutingSteps, estimateTokens, LibraryResource } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveBuiltinsDir } from "./builtins-dir.ts";
 import { parseFrontmatter, renderFrontmatter } from "./frontmatter.ts";
@@ -780,12 +780,10 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     const prompt = resolveAgentAdoption(base).adoption.l0Bootstrap;
     expect(prompt).toContain("worktree create");
     expect(prompt).toContain("worktree transfer");
-    expect(prompt).toContain("worktree ensure");
+    expect(prompt).not.toMatch(/--from-default|worktree (ensure|readiness|deps|sparse)/);
     const readOnly = resolveAgentAdoption({ ...base, readOnly: true }).adoption.l0Bootstrap;
     expect(readOnly).toContain("check-conflicts");
-    expect(readOnly).toContain("sparse inspect");
-    expect(readOnly).toContain("deps check");
-    expect(readOnly).not.toMatch(/worktree (create|transfer|ensure)/);
+    expect(readOnly).not.toMatch(/worktree (create|transfer|ensure|readiness)|sparse inspect|deps check/);
     const disabled = resolveAgentAdoption({
       ...base,
       builtinSkillsPolicy: { enabled: true, disabled: ["ramulus-worktree"] },
@@ -796,7 +794,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     );
   });
 
-  it("gives writers a single preparation command and readiness check within the session budget", () => {
+  it("keeps experimental checkout tools out of default launch guidance and the fallback router", () => {
     const envContext = {
       isGit: true,
       isWorktree: true,
@@ -816,30 +814,26 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
       catalog: new ProfileCatalog(resolveBuiltinsDir({ env: {} })),
     });
     const guide = adoption.skills.find((skill) => skill.name === "ramulus-worktree")?.text ?? "";
-    expect(guide).toContain("worktree ensure --package apps/web --prepare --json");
-    expect(guide).toContain("data.ready");
-    expect(guide).not.toContain("worktree deps prepare");
-    for (const scenario of ["default", "orchestration"] as const) {
-      const prompt = buildL0Bootstrap({ scenario, envContext, skills: adoption.skills });
-      expect(estimateTokens(prompt)).toBeLessThanOrEqual(350);
-      expect(prompt).toContain("ramulus-worktree");
-      expect(prompt).toContain("worktree ensure --package IMPORTER --prepare --json");
-      expect(prompt).toContain("Ready: browser, computer, computer-live");
-      if (scenario === "default") {
-        expect(prompt).toContain('"$RAMULUS_CLI_BIN" worktree ensure');
-        expect(prompt).toContain("ENOENT");
+    expect(guide).toContain("worktree create feat/web --json");
+    expect(guide).toContain("only when explicitly requested");
+    expect(guide).toContain("references/large-repositories.md");
+    const experimental =
+      /--from-default|--sparse-|worktree (ensure|readiness|deps|sparse)|--prepare|sparse inspect|deps check/;
+    expect(guide).not.toMatch(experimental);
+    expect(builtinSkillRoutingSteps(adoption.skills).join("\n")).not.toMatch(experimental);
+    for (const scenario of ["default", "orchestration", "spec", "browser", "computer"] as const) {
+      for (const isReadOnly of [false, true]) {
+        const prompt = buildL0Bootstrap({ scenario, envContext, skills: adoption.skills, isReadOnly });
+        expect(estimateTokens(prompt)).toBeLessThanOrEqual(350);
+        expect(prompt).not.toMatch(experimental);
+        if (!isReadOnly && (scenario === "default" || scenario === "orchestration")) {
+          expect(prompt).toContain("ramulus-worktree");
+          expect(prompt).toContain("desktop_bridge");
+          expect(prompt).toContain("Go Live");
+          expect(prompt).toContain("receipt get");
+        }
       }
-      expect(prompt).toContain("--file PATH");
-      expect(prompt).toContain("data.ready");
-      expect(prompt).not.toContain("worktree deps prepare");
-      expect(buildL0Bootstrap({ scenario, envContext: { isGit: true } })).not.toContain("--prepare");
-      expect(prompt).toContain("Browser & Computer");
-      expect(prompt).toContain("Go Live");
-      expect(prompt).toContain("receipt get");
-      expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("worktree ensure");
-      expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("--prepare");
     }
-    expect(buildL0Bootstrap({ scenario: "spec", envContext })).not.toContain("worktree ensure");
   });
 
   it("scopes visual delivery cues and digests to the active policy without mutating cached guides", () => {

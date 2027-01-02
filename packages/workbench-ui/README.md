@@ -768,11 +768,15 @@ History list and search pages share a request lifetime with their current query.
 
 ## Worktree creation, expansion and dependencies
 
-The New Worktree wizard accepts a branch directly. Advanced options start collapsed and preserve the source, base ref, scope and custom settings when closed. Only enabling selective checkout loads package and folder suggestions. The Host store caches suggestions for each source and ref for 15 seconds and plans by commit and selection for one minute. A changed revision requires review.
+The New Worktree wizard and New Agent drafts default to a full checkout. **Advanced options** starts collapsed. Opening it alone does not request a scope preview, readiness assessment or dependency check.
 
-Both creation surfaces wait for branch discovery before using an automatic base. They prefer the default branch tracked on `origin`, then the local default. Without default branch metadata, they use the current branch or HEAD. The Host refreshes a selected `origin` branch at creation. A failed refresh keeps the draft for retry or selection of a local branch. An existing local branch needs no refresh.
+Both entry points wait for branch discovery before choosing a base. They prefer the existing remote-tracking default on `origin`, then the local default, then the current branch or HEAD. Selecting `origin/main` uses the local ref without fetching.
 
-New Agent drafts share the Worktree scope picker on desktop and mobile. Advanced options apply to the current draft on Save. The branch and reviewed scope survive reloads. Copy and Move require a fresh choice after a reload. At first send, the Host verifies the reviewed commit before creating a scoped checkout. The client keeps the pending command and its authorization scope with the draft for receipt recovery. If confirmation is lost, use **Check state** in the same draft to look up the original receipt before retrying. An unknown result never triggers another checkout automatically. Recovery selects the confirmed workspace and keeps a read-only draft restricted. The user sends the message explicitly.
+### Experimental checkout and dependency options
+
+Enabling **Selective checkout** loads suggestions for the selected source and ref. The Host store caches suggestions for 15 seconds and plans by commit and selection for one minute. A changed revision needs review. On desktop and mobile, saving applies only to this draft. Switching back to the current workspace clears the scope, installation and carry choices. Reloading keeps the branch and proposed folders. Review and save them again before selective checkout. Choose Copy or Move again if needed.
+
+For an already submitted request, the client retains the original command and authorization context. Use **Check state** to recover the receipt before retrying. An unknown result never triggers another checkout automatically. Recovery selects the confirmed workspace and keeps a read-only draft restricted. The user sends the message explicitly.
 
 In a linked Worktree menu, **Git & Worktree → Expand checkout** reads the current cone on demand. The preview lists new roots only. A stale review keeps the picks and reloads the scope. The command preserves the current tab, Agent and checkout. Supported packages get a fresh link check. **Check dependencies** works without a Git write when the selected roots already exist.
 

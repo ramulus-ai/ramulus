@@ -53,7 +53,7 @@ import { registerAgentConfig } from "./agent-config.ts";
 import { registerAgentDefaults } from "./agent-defaults.ts";
 import { checkCarriedCreate, explainCarriedCreateReview, readCarriedCreate } from "./carried-create.ts";
 import { formatSearchQualifier } from "./history.ts";
-import { sparseCreationFlags, sparseCreationOptions } from "./worktree-sparse.ts";
+import { sparseCreationFlags, sparseCreationHelpZh, sparseCreationOptions } from "./worktree-sparse.ts";
 
 interface RefParseContext {
   workspaceId?: string | undefined;
@@ -1914,6 +1914,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
     ],
     view: "summary",
     summary: "Delegate one task in this workspace, a worktree or an authorized Host",
+    helpZh: { summary: "在当前工作区、工作树或已授权的 Host 上委派一项任务", flags: sparseCreationHelpZh },
     usage:
       "ramulus agent delegate <objective> [--workspace <targetWs>] [--new-worktree <branch>] [--base-ref <ref>] [--sparse-path <dir>] [--sparse-package <name-or-dir>] [--no-bootstrap] [--title <t>] [--wait] [--executor <exec>] [--profile <role>] [--suite <name>] [--coordination <id>] [--model <id>] [--effort <lvl>] [--permission <read-only|ask|auto|full>] [--target-host <peer>] [--gate auto|human|coordinator]",
     flags: [
@@ -2553,10 +2554,8 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
   registry.register({
     family: "agent",
     subcommand: "handoff",
-    summary: cliText(
-      "Start a new session with a handoff summary, or use --target for an existing Agent",
-      "用交接摘要启动新会话，或用 --target 指定已有 Agent",
-    ),
+    summary: "Start a new session with a handoff summary, or use --target for an existing Agent",
+    helpZh: { summary: "用交接摘要启动新会话，或用 --target 指定已有 Agent", flags: sparseCreationHelpZh },
     usage:
       "ramulus agent handoff --workspace <wsId> --summary <text> [--new-worktree <branch>] [--base-ref <ref>] [--sparse-path <dir>] [--sparse-package <name-or-dir>] [--no-bootstrap] [--files a,b] [--target <agentId>] [--executor <exec>] [--model <id>] [--effort <lvl>] [--profile <role>]",
     flags: [

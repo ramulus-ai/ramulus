@@ -10,6 +10,7 @@ import { allowsCommand } from "./connections/scope.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+import * as gitWorktrees from "./workspace/worktree.ts";
 import {
   applyDirtyChangesSnapshot,
   canAddDependencyLinks,
@@ -94,6 +95,215 @@ async function setupSparseHost() {
 }
 
 describe("sparse Worktree Host workflow", () => {
+  it("assesses the checked-out revision and saved remote base without a sibling checkout", async () => {
+    const { client, workspaceId, repoDir, root } = await setupSparseHost();
+    const base = git(repoDir, ["rev-parse", "HEAD"]).trim();
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", base]);
+    git(repoDir, ["branch", "-m", "unrelated"]);
+    writeFileSync(join(repoDir, "sibling-only"), "other branch");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-qm", "unrelated extra file"]);
+    const path = join(root, "target");
+    const created = await client.command("worktree.create", {
+      sourceWorkspaceId: workspaceId,
+      branch: "topic",
+      baseRef: "origin/main",
+      path,
+      createBranch: true,
+      projectId: null,
+      grantToCaller: false,
+      name: null,
+      runBootstrap: false,
+    });
+    expect(created.status, created.error?.message).toBe("accepted");
+    const id = created.result!.workspaceId!;
+    const read = (checkConflicts = false) => client.worktreeReadiness!(id, { checkConflicts });
+    const index = git(path, ["rev-parse", "--git-path", "index"]).trim();
+    const before = readFileSync(index);
+    expect(await read()).toMatchObject({
+      commit: base,
+      branch: "topic",
+      checkoutMode: "full",
+      base: { ref: "origin/main", branch: "main", commit: base, hasDiff: false, cleanMerge: null },
+      index: { populated: true, skipped: false, assumedUnchanged: false, submodules: false },
+      changes: { staged: 0, unstaged: 0, untracked: 0, deleted: false, unmerged: false },
+    });
+    expect(readFileSync(index)).toEqual(before);
+    expect(existsSync(join(path, "sibling-only"))).toBe(false);
+    const file = "packages/ui/index.ts";
+    writeFileSync(join(path, file), "feature\n");
+    git(path, ["commit", "-qam", "topic"]);
+    expect((await read()).base).toMatchObject({ hasDiff: true, cleanMerge: null });
+    expect((await read(true)).base).toMatchObject({ hasDiff: true, cleanMerge: true });
+
+    writeFileSync(join(repoDir, file), "upstream\n");
+    git(repoDir, ["commit", "-qam", "upstream"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    expect((await read(true)).base).toMatchObject({ hasDiff: true, cleanMerge: false });
+    expect(git(path, ["status", "--porcelain"])).toBe("");
+    expect(() => git(path, ["merge", "--no-commit", "origin/main"])).toThrow();
+    expect((await read()).changes?.unmerged).toBe(true);
+    git(path, ["merge", "--abort"]);
+    git(repoDir, ["update-ref", "-d", "refs/remotes/origin/main"]);
+    git(path, ["switch", "--detach", "-q"]);
+    expect(await read()).toMatchObject({ base: null, branch: null, checkoutMode: "full" });
+  }, 60_000);
+
+  it("distinguishes excluded files, deletions, hidden index changes and invalid selections", async () => {
+    const { client, workspaceId, repoDir } = await setupSparseHost();
+    const file = "services/api/index.ts";
+    const read = () => client.worktreeReadiness!(workspaceId, { file });
+    await expect(client.worktreeReadiness!(workspaceId, { file, packages: ["web"] })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(client.worktreeReadiness!(workspaceId, { file: "../other" })).rejects.toMatchObject({ status: 400 });
+    git(repoDir, ["sparse-checkout", "set", "--cone", "--sparse-index", "packages/ui"]);
+    const index = join(repoDir, ".git/index");
+    const before = readFileSync(index);
+    expect(await read()).toMatchObject({
+      checkoutMode: "sparse",
+      coneMode: true,
+      index: { skipped: true },
+      file: { file, status: "excluded" },
+      dependencies: null,
+    });
+    expect(readFileSync(index)).toEqual(before);
+    expect(existsSync(join(repoDir, file))).toBe(false);
+    git(repoDir, ["sparse-checkout", "disable"]);
+    git(repoDir, ["update-index", "--skip-worktree", file]);
+    expect(await read()).toMatchObject({ checkoutMode: "full", index: { skipped: true } });
+    git(repoDir, ["update-index", "--no-skip-worktree", file]);
+    git(repoDir, ["update-index", "--assume-unchanged", file]);
+    expect((await read()).index?.assumedUnchanged).toBe(true);
+    git(repoDir, ["update-index", "--no-assume-unchanged", file]);
+    git(repoDir, ["config", "status.showUntrackedFiles", "no"]);
+    rmSync(join(repoDir, file));
+    writeFileSync(join(repoDir, "scripts/check.mjs"), "first\n");
+    git(repoDir, ["add", "scripts/check.mjs"]);
+    writeFileSync(join(repoDir, "scripts/check.mjs"), "second\n");
+    writeFileSync(join(repoDir, "new file"), "untracked");
+    expect(await read()).toMatchObject({
+      file: { status: "local_change" },
+      changes: { staged: 1, unstaged: 2, untracked: 1, deleted: true, unmerged: false },
+    });
+    expect(existsSync(join(repoDir, file))).toBe(false);
+  }, 60_000);
+
+  it("does not count intent-to-add or a gitlink as materialized source", async () => {
+    const { client, workspaceId, repoDir } = await setupSparseHost();
+    git(repoDir, ["update-index", "--skip-worktree", "--", ...git(repoDir, ["ls-files"]).trim().split("\n")]);
+    git(repoDir, ["update-index", "--add", "--cacheinfo", "160000", git(repoDir, ["rev-parse", "HEAD"]).trim(), "sub"]);
+    writeFileSync(join(repoDir, "planned"), "new");
+    git(repoDir, ["add", "-N", "planned"]);
+    expect((await client.worktreeReadiness!(workspaceId)).index).toMatchObject({
+      populated: false,
+      skipped: true,
+      submodules: true,
+    });
+  }, 30_000);
+
+  it("keeps standard creation and listing independent of experimental probes", async () => {
+    const { client, host, workspaceId, repoDir } = await setupSparseHost();
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    const probes = [
+      vi.spyOn(gitWorktrees, "refreshWorktreeBase"),
+      vi.spyOn(gitWorktrees, "inspectWorktreeReadiness"),
+      vi.spyOn(gitWorktrees, "inspectSparseCheckout"),
+      vi.spyOn(gitWorktrees, "checkWorktreeDependencies"),
+      vi.spyOn(gitWorktrees, "normalizeSparseCheckoutPaths"),
+    ];
+    try {
+      const result = await client.command("worktree.create", {
+        sourceWorkspaceId: workspaceId,
+        branch: "ordinary",
+        createBranch: true,
+        baseRef: "origin/main",
+        path: null,
+        name: null,
+        projectId: null,
+        grantToCaller: false,
+      });
+      expect(result.status, result.error?.message).toBe("accepted");
+      expect(result.result).not.toHaveProperty("sparsePaths");
+      expect(host.repo.worktreeOp(result.result!.operationId!)).not.toHaveProperty("sparseCheckout");
+      expect((await client.workspaceWorktrees!(workspaceId)).every((row) => !("sparseCheckout" in row))).toBe(true);
+      for (const probe of probes) expect(probe).not.toHaveBeenCalled();
+      await client.worktreeReadiness!(result.result!.workspaceId!, {});
+      expect(gitWorktrees.inspectWorktreeReadiness).toHaveBeenCalledTimes(1);
+      expect(gitWorktrees.checkWorktreeDependencies).not.toHaveBeenCalled();
+    } finally {
+      for (const probe of probes) probe.mockRestore();
+    }
+  }, 60_000);
+
+  it("defaults to a full checkout from a sparse Worktree and honors a new explicit scope", async () => {
+    const { client, workspaceId, repoDir, root } = await setupSparseHost();
+    const request = {
+      sourceWorkspaceId: workspaceId,
+      branch: "feat/parent",
+      createBranch: true,
+      baseRef: "main",
+      path: join(root, "parent"),
+      name: null,
+      projectId: null,
+      grantToCaller: false,
+      runBootstrap: false,
+    };
+    const parent = await client.command("worktree.create", { ...request, sparsePaths: ["packages/ui"] });
+    expect(parent.status, parent.error?.message).toBe("accepted");
+    const sourceWorkspaceId = parent.result!.workspaceId!;
+    const sourceFile = join(request.path, "packages/ui/index.ts");
+    writeFileSync(sourceFile, "work in progress\n");
+    const index = ["-c", "advice.sparseIndexExpanded=false", "ls-files", "-t"];
+    const before = git(request.path, index);
+    expect(before).toContain("S services/api/index.ts");
+
+    // A late expansion would leave setup hooks without their inputs.
+    const hooks = join(root, "hooks");
+    mkdirSync(hooks);
+    git(repoDir, ["config", "core.hooksPath", hooks]);
+    writeFileSync(
+      join(hooks, "post-checkout"),
+      "#!/bin/sh\ntest -f services/api/index.ts && echo ready > .env.local\n",
+      {
+        mode: 0o755,
+      },
+    );
+    git(repoDir, ["branch", "existing"]);
+    for (const branch of ["fresh", "existing"]) {
+      const path = join(root, branch);
+      const child = await client.command("worktree.create", {
+        ...request,
+        sourceWorkspaceId,
+        branch,
+        path,
+        createBranch: branch === "fresh",
+        baseRef: null,
+      });
+      expect(child.status, child.error?.message).toBe("accepted");
+      expect(await client.workspaceSparseCheckout!(child.result!.workspaceId!)).toEqual({ mode: "full", paths: [] });
+      expect(git(path, index)).toBe(git(repoDir, index));
+      expect(readFileSync(join(path, "services/api/index.ts"), "utf8")).toContain("api = true");
+      expect(readFileSync(join(path, ".env.local"), "utf8").trim()).toBe("ready");
+      expect(git(path, ["status", "--porcelain"])).toBe("");
+    }
+
+    const scoped = await client.command("worktree.create", {
+      ...request,
+      sourceWorkspaceId,
+      branch: "scoped",
+      path: join(root, "scoped"),
+      sparsePaths: ["scripts"],
+    });
+    expect(scoped.status, scoped.error?.message).toBe("accepted");
+    expect((await client.workspaceSparseCheckout!(scoped.result!.workspaceId!)).paths).toEqual(["scripts"]);
+    expect(existsSync(join(root, "scoped", "packages/ui/index.ts"))).toBe(false);
+    expect((await client.workspaceSparseCheckout!(sourceWorkspaceId)).paths).toEqual(["packages/ui"]);
+    expect(git(request.path, index)).toBe(before);
+    expect(readFileSync(sourceFile, "utf8")).toBe("work in progress\n");
+    expect(existsSync(join(request.path, "services/api/index.ts"))).toBe(false);
+  }, 60_000);
+
   it("refreshes only the requested origin branch before creation and refuses stale or unreachable bases", async () => {
     const { client, workspaceId, repoDir, root, host } = await setupSparseHost();
     const remote = join(root, "upstream");
@@ -212,6 +422,17 @@ describe("sparse Worktree Host workflow", () => {
     directoryLink(foreign, link);
     const wrong = await check();
     expect(wrong).toMatchObject({ status: "blocked", issues: [{ kind: "wrong_link" }] });
+    const assess = (name: string) => client.worktreeReadiness!(workspaceId, { packages: [name] });
+    expect((await assess("@test/ui")).dependencies).toMatchObject({
+      targets: ["packages/ui"],
+      targetsPresent: true,
+      status: "blocked",
+      issues: [{ kind: "wrong_link" }],
+    });
+    git(repoDir, ["update-index", "--assume-unchanged", "packages/ui/index.ts"]);
+    expect((await assess("@test/ui")).dependencies?.targetsPresent).toBeNull();
+    git(repoDir, ["update-index", "--no-assume-unchanged", "packages/ui/index.ts"]);
+    expect((await assess("missing-package")).dependencies).toBeNull();
     expect(wrong.install).toBeUndefined();
     expect(JSON.stringify(wrong)).not.toContain(foreign);
     const input = { workspaceId, packages: ["@test/ui"], commit: plan.commit, offline: true, ignoreScripts: true };
@@ -243,6 +464,12 @@ describe("sparse Worktree Host workflow", () => {
     git(repoDir, ["restore", "pnpm-lock.yaml"]);
     git(repoDir, ["sparse-checkout", "set", "--cone", "--sparse-index", "packages/ui"]);
     expect(await check()).toMatchObject({ status: "blocked", issues: [{ kind: "missing_input" }] });
+    expect((await assess("@test/api")).dependencies).toMatchObject({ targetsPresent: false, status: "blocked" });
+    expect((await assess("@test/ui")).dependencies?.targetsPresent).toBe(true);
+    git(repoDir, ["update-index", "--skip-worktree", "packages/ui/index.ts"]);
+    rmSync(join(repoDir, "packages/ui/index.ts"));
+    expect((await assess("@test/ui")).dependencies?.targetsPresent).toBeNull();
+    expect(existsSync(join(repoDir, "services/api"))).toBe(false);
   }, 120_000);
 
   it("protects tracked, staged, deleted and non-ignored dependency paths even in a nested package", async () => {
@@ -560,6 +787,98 @@ describe("sparse Worktree Host workflow", () => {
     expect(readFileSync(join(target, "note"), "utf8")).toBe("first version");
   }, 120_000);
 
+  it("keeps a checkout left by a failed hook fenced without claiming an existing destination", async () => {
+    const { client, host, repoDir, root, workspaceId } = await setupSparseHost();
+    const hooks = join(root, "hooks");
+    mkdirSync(hooks);
+    git(repoDir, ["config", "core.hooksPath", hooks]);
+    writeFileSync(join(hooks, "post-checkout"), "#!/bin/sh\necho local > keep-me.txt\nexit 1\n", { mode: 0o755 });
+    const path = join(root, "after-hook");
+    const request = {
+      sourceWorkspaceId: workspaceId,
+      branch: "after-hook",
+      baseRef: "main",
+      path,
+      createBranch: true,
+      projectId: null,
+      grantToCaller: false,
+      name: null,
+      runBootstrap: false,
+    };
+    const interrupted = await client.command("worktree.create", request);
+    expect(interrupted.error?.code).toBe("outcome_unknown");
+    const operationId = interrupted.result!.operationId!;
+    expect(host.repo.worktreeOp(operationId)?.status).toBe("unknown");
+    expect((await client.command("worktree.create", request)).error?.code).toBe("worktree_destination_fenced");
+    const missing = join(path, "scripts/check.mjs");
+    rmSync(missing);
+    const reconcile = () => client.command("worktree.reconcile", { operationId });
+    expect((await reconcile()).error?.code).toBe("worktree_checkout_incomplete");
+    expect(existsSync(missing)).toBe(false);
+    writeFileSync(missing, readFileSync(join(repoDir, "scripts/check.mjs")));
+    git(path, ["update-index", "--skip-worktree", "scripts/check.mjs"]);
+    expect((await reconcile()).error?.code).toBe("worktree_checkout_incomplete");
+    git(path, ["update-index", "--no-skip-worktree", "scripts/check.mjs"]);
+    expect((await reconcile()).result).toMatchObject({ status: "reconciled" });
+    expect(readFileSync(join(path, "keep-me.txt"), "utf8").trim()).toBe("local");
+    const collision = await client.command("worktree.create", { ...request, branch: "collision" });
+    expect(collision.error?.code).toBe("git_worktree_add_failed");
+    expect(host.repo.worktreeOp(collision.result!.operationId!)?.status).toBe("failed");
+  }, 60_000);
+
+  it.each(["ordinary", "explicit full", "legacy"] as const)(
+    "keeps an interrupted full checkout fenced until the inherited scope is cleared (%s)",
+    async (record) => {
+      const { client, host, repoDir, root, workspaceId } = await setupSparseHost();
+      const path = join(root, "interrupted");
+      const branch = "feat/interrupted";
+      git(repoDir, ["update-ref", "refs/remotes/origin/release/v2", "HEAD"]);
+      const request = {
+        sourceWorkspaceId: workspaceId,
+        branch,
+        createBranch: true,
+        baseRef: "origin/release/v2",
+        path,
+        name: null,
+        projectId: null,
+        grantToCaller: true,
+        runBootstrap: false,
+      };
+      git(repoDir, ["sparse-checkout", "set", "--cone", "scripts"]);
+      host.repo.write(() => {
+        host.worktrees.prepareWorktreeCreate({ ...request, type: "worktree.create", commandId: "c-full" });
+      });
+      const op = host.repo.worktreeOps().find((entry) => entry.commandId === "c-full")!;
+      expect(op.baseRef).toBe(request.baseRef);
+      expect(op).not.toHaveProperty("sparseCheckout");
+      if (record === "legacy") {
+        const { baseRef: _base, ...legacy } = op;
+        host.repo.write(() => host.repo.saveWorktreeOp(legacy));
+      } else if (record === "explicit full") {
+        host.repo.write(() => host.repo.saveWorktreeOp({ ...op, sparseCheckout: { mode: "full", paths: [] } }));
+      }
+      git(repoDir, ["worktree", "add", "-q", "-b", branch, path]);
+      // Simulate an inherited selection even on Git versions that do not copy it.
+      git(path, ["sparse-checkout", "set", "--cone", "scripts"]);
+      expect(host.worktrees.recover()).toBe(1);
+      const reconcile = () => client.command("worktree.reconcile", { operationId: op.id });
+      expect((await reconcile()).error?.code).toBe("worktree_checkout_incomplete");
+      expect((await client.command("worktree.create", request)).error?.code).toBe("worktree_destination_fenced");
+      expect(host.repo.workspaces().some((ws) => ws.path === path)).toBe(false);
+      git(path, ["sparse-checkout", "disable"]);
+      const recovered = await reconcile();
+      expect(recovered.result?.status, recovered.error?.message).toBe("reconciled");
+      expect(recovered.result).not.toHaveProperty("sparseMode");
+      expect(recovered.result).not.toHaveProperty("sparseOutcome");
+      expect(host.repo.workspace(recovered.result!.workspaceId!)).toMatchObject({
+        path,
+        baseRef: record === "legacy" ? null : request.baseRef,
+      });
+      expect(git(repoDir, ["sparse-checkout", "list"]).trim()).toBe("scripts");
+    },
+    60_000,
+  );
+
   it("keeps a half-created checkout fenced until its index is populated", async () => {
     const { client, host, repoDir, root, workspaceId } = await setupSparseHost();
     const path = join(root, "partial");
@@ -682,6 +1001,8 @@ describe("sparse Worktree Host workflow", () => {
         Promise.resolve(app.fetch(new Request(input, init), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })),
     });
     expect((await observerClient.workspaceSparseCheckout!(workspaceId)).mode).toBe("full");
+    expect((await observerClient.worktreeReadiness!(workspaceId)).checkoutMode).toBe("full");
+    await expect(observerClient.worktreeReadiness!("w-unknown")).rejects.toMatchObject({ status: 404 });
     await expect(
       observerClient.command("worktree.create", {
         sourceWorkspaceId: workspaceId,
@@ -895,6 +1216,31 @@ describe("sparse Worktree Host workflow", () => {
     expect(git(path, ["status", "--porcelain"])).toBe("");
   }, 120_000);
 
+  it("checks tracked files in a full checkout without restoring deletions or following links", async () => {
+    const { client, workspaceId, repoDir, root } = await setupSparseHost();
+    const inspect = (file: string) => client.workspaceSparseFile!(workspaceId, file);
+    const file = "services/api/index.ts";
+    const commit = git(repoDir, ["rev-parse", "HEAD"]).trim();
+    writeFileSync(join(repoDir, file), "local edits");
+    writeFileSync(join(repoDir, "notes.txt"), "untracked");
+    expect(await inspect(file)).toEqual({ file, commit, status: "present" });
+    expect((await inspect("notes.txt")).status).toBe("untracked");
+    expect((await inspect("services/api")).status).toBe("unsafe");
+    expect((await inspect("services/api/*.ts")).status).toBe("untracked");
+
+    rmSync(join(repoDir, ".gitignore"));
+    git(repoDir, ["rm", "-q", "scripts/check.mjs"]);
+    rmSync(join(repoDir, "packages/ui/index.ts"));
+    symlinkSync(join(root, "absent"), join(repoDir, "packages/ui/index.ts"));
+    const before = git(repoDir, ["status", "--porcelain"]);
+    expect((await inspect(".gitignore")).status).toBe("local_change");
+    expect((await inspect("scripts/check.mjs")).status).toBe("local_change");
+    expect((await inspect("packages/ui/index.ts")).status).toBe("unsafe");
+    expect(git(repoDir, ["status", "--porcelain"])).toBe(before);
+    expect(readFileSync(join(repoDir, file), "utf8")).toBe("local edits");
+    expect((await client.workspaceSparseCheckout!(workspaceId)).mode).toBe("full");
+  }, 60_000);
+
   it.each([true, false])(
     "adds only an excluded file's parent and preserves edits (sparse index %s)",
     async (sparse) => {
@@ -907,7 +1253,7 @@ describe("sparse Worktree Host workflow", () => {
       git(repoDir, ["commit", "-qm", "asset"]);
       const commit = git(repoDir, ["rev-parse", "HEAD"]).trim();
       const inspect = () => client.workspaceSparseFile!(workspaceId, file);
-      expect(await inspect()).toMatchObject({ status: "unsupported" });
+      expect(await inspect()).toEqual({ file, commit, status: "present" });
       git(repoDir, [
         "sparse-checkout",
         "set",
@@ -1095,11 +1441,12 @@ describe("sparse Worktree Host workflow", () => {
       paths: ["packages/ui", "scripts"],
       coneMode: true,
     });
-    expect(
-      (await client.workspaceWorktrees!(workspaceId)).find((entry) => entry.workspaceId === sparseWorkspaceId),
-    ).toMatchObject({
-      sparseCheckout: { mode: "sparse", paths: ["packages/ui", "scripts"], coneMode: true },
-    });
+    // Normal Worktree lists remain lightweight even when one sibling uses a cone.
+    const listed = (await client.workspaceWorktrees!(workspaceId)).find(
+      (entry) => entry.workspaceId === sparseWorkspaceId,
+    );
+    expect(listed).toBeDefined();
+    expect(listed).not.toHaveProperty("sparseCheckout");
     expect(existsSync(join(sparsePath, "services", "api", "index.ts"))).toBe(false);
     expect(readFileSync(join(sparsePath, "packages/ui/index.ts"), "utf8")).toContain("ui = true");
     expect(git(sparsePath, ["status", "--porcelain"])).toBe("");

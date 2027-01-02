@@ -25,7 +25,7 @@ import {
   type GitBranchListResult,
   type GitHubRepoItem,
   type GitHubRepoListResult,
-  type GitPullRequestSummary,
+  GitPullRequestSummary,
   type HostFsEntryKind,
   type HostFsScanEntry,
   type HostFsScanResult,
@@ -36,6 +36,8 @@ import {
   type WorktreeConflictReport,
   type WorktreeDependencyCheck,
   type WorktreeDiffResult,
+  type WorktreeReadiness,
+  type WorktreeReadinessOptions,
   type WorktreeSparseCheckout,
   type WorktreeSparseChoices,
   type WorktreeSparseFile,
@@ -43,6 +45,7 @@ import {
   WorktreeSparsePath,
   type WorktreeSparsePlan,
 } from "@ramulus/core";
+import { hostText } from "../i18n.ts";
 import { expandHomePath, relativePathInside } from "../util/paths.ts";
 import { readWorkspaceDetails } from "./directory.ts";
 import { buildCloneGitEnv, GitCloneError, type ParsedGitCloneProgress, runGitClone } from "./git-clone.ts";
@@ -56,6 +59,7 @@ const PREFETCH_TTL_MS = 2_000;
 interface GitRequestContext {
   signal?: AbortSignal | undefined;
   env?: NodeJS.ProcessEnv | undefined;
+  localOnly?: boolean;
 }
 
 const gitRequestContext = new AsyncLocalStorage<GitRequestContext>();
@@ -106,7 +110,10 @@ export class GitWorktreeError extends Error {
 
 /** Strips repo-hijacking GIT_* variables while preserving safe transport vars (SSH/SSL). */
 function cleanGitEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return buildCloneGitEnv(baseEnv ?? gitRequestContext.getStore()?.env ?? process.env);
+  const context = gitRequestContext.getStore();
+  const env = buildCloneGitEnv(baseEnv ?? context?.env ?? process.env);
+  if (context?.localOnly) env.GIT_NO_LAZY_FETCH = "1";
+  return env;
 }
 
 function runGit(
@@ -174,14 +181,31 @@ export interface PorcelainWorktree {
   prunable: boolean;
 }
 
-async function computeDirtyFilesOf(repoPath: string, signal?: AbortSignal): Promise<string[]> {
+async function computeDirtyFilesOf(
+  repoPath: string,
+  signal?: AbortSignal,
+  purpose: "list" | "delivery" = "list",
+): Promise<string[]> {
   const res = await runGit(
     repoPath,
-    ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignore-submodules=dirty"],
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--ignore-submodules=dirty",
+      ...(purpose === "delivery" ? ["--untracked-files=normal"] : []),
+    ],
     30_000,
     signal,
   );
-  if (!res.ok) return [];
+  if (!res.ok) {
+    if (purpose === "list") return [];
+    throw new GitWorktreeError(
+      "git_status_failed",
+      hostText("Could not check local changes in the Worktree.", "无法检查工作树的本地改动。"),
+    );
+  }
   const records = res.stdout.split("\0");
   const files: string[] = [];
   for (let i = 0; i < records.length; i++) {
@@ -532,7 +556,8 @@ export async function sparseLocalChanges(repoPath: string): Promise<string[]> {
 }
 
 async function isDirtyWorkingTree(repoPath: string, signal?: AbortSignal): Promise<boolean> {
-  return (await dirtyFilesOf(repoPath, signal)).length > 0;
+  // The list's prefetched status may predate edits or a failed read.
+  return (await computeDirtyFilesOf(repoPath, signal, "delivery")).length > 0;
 }
 
 export function sparseScopeContainsPath(scopes: string[], path: string): boolean {
@@ -578,7 +603,6 @@ export async function inspectSparseFile(
   if (!WorktreeSparseFilePath.safeParse(file).success)
     throw new GitWorktreeError("invalid_sparse_path", "Expected one repository-relative file");
   const result = { file, commit };
-  if (scope.mode !== "sparse" || !scope.coneMode) return { ...result, status: "unsupported" };
   const tree = await runGit(root, ["--literal-pathspecs", "ls-tree", "-t", "-z", commit, "--", file]);
   if (!tree.ok) throw new GitWorktreeError("sparse_directory_check_failed", "Cannot read the committed file");
   const entries = tree.stdout.split("\0").filter(Boolean);
@@ -587,6 +611,10 @@ export async function inspectSparseFile(
   if (!/^100(?:644|755) blob /.test(target)) return { ...result, status: "unsafe" };
   const disk = sparseFileOnDisk(root, file);
   if (disk !== "absent") return { ...result, status: disk };
+  // Only a cone can explain an absent file well enough to expand it.
+  // In a full checkout a missing tracked file may be an intentional deletion.
+  if (scope.mode === "full") return { ...result, status: "local_change" };
+  if (!scope.coneMode) return { ...result, status: "unsupported" };
   if (sparseScopeContainsPath(scope.paths, file)) return { ...result, status: "local_change" };
 
   // Asking Git for a leaf under a collapsed sparse-index directory expands
@@ -872,8 +900,7 @@ export async function createGitWorktree(options: {
   branchWasCreated: boolean;
 }> {
   const absTarget = resolve(options.targetPath);
-  let sparsePaths = normalizeSparseCheckoutPaths(options.sparsePaths ?? []);
-  const args = ["worktree", "add"];
+  let sparsePaths = options.sparsePaths?.length ? normalizeSparseCheckoutPaths(options.sparsePaths) : [];
   const exists = await runGit(options.baseRepoPath, [
     "show-ref",
     "--verify",
@@ -900,7 +927,8 @@ export async function createGitWorktree(options: {
     sparsePaths = plan.paths;
     options.onPlan?.(plan);
   }
-  if (sparsePaths.length > 0) args.push("--no-checkout");
+  // Override the source cone during Git's initial checkout, including post-checkout hooks.
+  const args = plan ? ["worktree", "add", "--no-checkout"] : ["-c", "core.sparseCheckout=false", "worktree", "add"];
   mkdirSync(dirname(absTarget), { recursive: true });
   if (exists.ok || options.createBranch === false) {
     args.push("--", absTarget, options.branch);
@@ -917,10 +945,13 @@ export async function createGitWorktree(options: {
     );
   }
   const canonical = realpathSync(absTarget);
-  const headRes = await runGit(canonical, ["rev-parse", "HEAD"]);
-  if (sparsePaths.length > 0) {
+  const [headRes] = await Promise.all([
+    runGit(canonical, ["rev-parse", "HEAD"]),
+    plan ? undefined : finishFullCheckout(canonical),
+  ]);
+  if (plan) {
     try {
-      if (plan && (!headRes.ok || headRes.stdout.trim() !== plan.commit)) {
+      if (!headRes.ok || headRes.stdout.trim() !== plan.commit) {
         throw new GitWorktreeError("sparse_ref_changed", "The selected revision changed during creation. Plan again.");
       }
       // With --no-checkout the index can still be empty after "set". Populate
@@ -954,6 +985,27 @@ export async function createGitWorktree(options: {
     sparsePaths,
     branchWasCreated,
   };
+}
+
+async function finishFullCheckout(path: string): Promise<void> {
+  // Git can copy config.worktree even when -c kept the initial checkout full.
+  // Persist the override in the new checkout only, before carry or bootstrap.
+  try {
+    const link = parseLinkedWorktreeDotGit(path);
+    // A plain linked checkout has no per-worktree configuration to clean up.
+    if (
+      link &&
+      !existsSync(join(link.gitDir, "config.worktree")) &&
+      !existsSync(join(link.gitDir, "info", "sparse-checkout"))
+    )
+      return;
+    if (!(await readSparseCheckoutConfig(path)).get("core.sparsecheckout")) return;
+    const scope = await setSparseCheckout({ worktreePath: path, mode: "full" });
+    if (scope.mode !== "full") throw new Error("Sparse checkout is still enabled");
+  } catch (error) {
+    // A post-checkout hook may already have written files. Keep the destination fenced for inspection.
+    throw new GitWorktreeError("outcome_unknown", `Cannot confirm a full checkout: ${String(error)}`);
+  }
 }
 
 /** Normalizes and validates user-supplied repository-relative sparse checkout directories. */
@@ -992,26 +1044,6 @@ export function normalizeSparseCheckoutPaths(paths: readonly string[]): string[]
   return normalized;
 }
 
-/** Avoid a Git process per full checkout when listing a large family. Only
- * the list may take this shortcut. Mutations and explicit inspection always
- * query Git's current configuration. */
-export async function sparseCheckoutForList(root: string): Promise<WorktreeSparseCheckout | null> {
-  try {
-    const marker = join(root, ".git");
-    const entry = lstatSync(marker);
-    let dir = marker;
-    if (entry.isFile() && entry.size <= 4096) {
-      const pointer = /^gitdir: (.+)$/m.exec(readFileSync(marker, "utf8"))?.[1];
-      if (!pointer) return null;
-      dir = resolve(root, pointer);
-    } else if (!entry.isDirectory()) return null;
-    if (!existsSync(join(dir, "info", "sparse-checkout"))) return { mode: "full", paths: [] };
-    return await inspectSparseCheckout(root);
-  } catch {
-    return null;
-  }
-}
-
 async function readSparseCheckoutConfig(worktreePath: string): Promise<Map<string, boolean>> {
   const pattern = "^(core\\.(sparsecheckout|sparsecheckoutcone)|index\\.sparse)$";
   const { ok, code, stdout, stderr } = await runGit(worktreePath, [
@@ -1038,13 +1070,38 @@ async function readSparseCheckoutConfig(worktreePath: string): Promise<Map<strin
 }
 
 /** A directory with cone configuration can still be an empty --no-checkout shell. */
-export async function hasWorktreeIndex(worktreePath: string, creating: boolean): Promise<boolean> {
+export async function hasWorktreeIndex(
+  worktreePath: string,
+  creationMode: WorktreeSparseCheckout["mode"] | null,
+): Promise<boolean> {
   const index = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
   if (!index.ok || !existsSync(resolve(worktreePath, index.stdout.trim()))) return false;
+  if (creationMode === "full") {
+    // Recovery only needs proof of a populated checkout. Do not collect status,
+    // untracked paths, package inputs, or PR evidence for ordinary operations.
+    return gitRequestContext.run({ ...gitRequestContext.getStore(), localOnly: true }, async () => {
+      if ((await readSparseCheckoutConfig(worktreePath)).get("core.sparsecheckout")) return false;
+      let complete = true;
+      const valid = await readGitRecords(
+        worktreePath,
+        ["ls-files", "--sparse", "--cached", "--deleted", "-v", "-z"],
+        (entry) => {
+          // H marks a regular cached entry. Reject skipped, hidden, missing and unmerged files.
+          if (!entry.startsWith("H ")) complete = false;
+        },
+      );
+      return (
+        valid &&
+        complete &&
+        (await runGit(worktreePath, ["diff-index", "--cached", "--quiet", "--diff-filter=DU", "HEAD", "--"])).ok
+      );
+    });
+  }
   // A partially populated new checkout can have an index file with all
   // entries staged as deletions. Never run a reset to "repair" user edits.
   return (
-    !creating || (await runGit(worktreePath, ["diff-index", "--cached", "--quiet", "--diff-filter=D", "HEAD", "--"])).ok
+    !creationMode ||
+    (await runGit(worktreePath, ["diff-index", "--cached", "--quiet", "--diff-filter=D", "HEAD", "--"])).ok
   );
 }
 
@@ -1326,14 +1383,14 @@ export async function diffGitRefs(options: {
     options.mode === "three-dot"
       ? `${options.baseRef}...${options.targetRef}`
       : `${options.baseRef}..${options.targetRef}`;
-  const diff = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff"];
+  const diff = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--no-color"];
   const commonArgs = [range, ...(options.path ? ["--", options.path.replaceAll("\\", "/")] : [])];
   const [statRes, shortStatRes, mbRes, headRes, targetDirtyFiles] = await Promise.all([
-    runGit(options.repoPath, [...diff, "--numstat", "-z", ...commonArgs], 30_000, signal),
+    runGit(options.repoPath, [...diff, "--raw", "--numstat", "-z", ...commonArgs], 30_000, signal),
     runGit(options.repoPath, [...diff, "--stat", ...commonArgs], 30_000, signal),
     runGit(options.repoPath, ["merge-base", options.baseRef, options.targetRef], 30_000, signal),
     runGit(options.repoPath, ["rev-parse", options.targetRef], 30_000, signal),
-    dirtyFilesOf(options.targetPath, signal),
+    computeDirtyFilesOf(options.targetPath, signal, "delivery"),
   ]);
   if (!statRes.ok) {
     throw new GitWorktreeError(
@@ -1344,8 +1401,18 @@ export async function diffGitRefs(options: {
   }
   const files: WorktreeDiffResult["files"] = [];
   const stats = statRes.stdout.split("\0");
+  // Read statuses and counts from one diff, keyed by the destination for renames and copies.
+  const statuses = new Map<string, string>();
   for (let i = 0; i < stats.length; i++) {
-    const row = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(stats[i] ?? "");
+    const part = stats[i] ?? "";
+    if (part.startsWith(":")) {
+      const status = part.charAt(part.lastIndexOf(" ") + 1);
+      if (status === "R" || status === "C") i++;
+      const name = stats[++i];
+      if (name) statuses.set(name, status);
+      continue;
+    }
+    const row = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(part);
     if (!row) continue;
     const [, addRaw, delRaw, path] = row;
     // For a rename or copy, --numstat -z emits an empty field, then old and new names.
@@ -1354,7 +1421,7 @@ export async function diffGitRefs(options: {
     if (!filePath) continue;
     files.push({
       path: filePath,
-      status: "M",
+      status: statuses.get(filePath) ?? "X",
       additions: addRaw === "-" ? null : Number.parseInt(addRaw ?? "0", 10),
       deletions: delRaw === "-" ? null : Number.parseInt(delRaw ?? "0", 10),
     });
@@ -1379,7 +1446,23 @@ export async function diffGitRefs(options: {
   };
 }
 
-/** Zero-side-effect merge conflict probe using `git merge-tree --write-tree` (touches no working tree or index). */
+async function probeMerge(repoPath: string, target: string, source: string, signal?: AbortSignal) {
+  const res = await runGit(
+    repoPath,
+    ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--", target, source],
+    30_000,
+    signal,
+  );
+  // Exit 1 can also mean an invalid ref. Even a conflicted merge produces a tree.
+  if ((res.code !== 0 && res.code !== 1) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})\0/.test(res.stdout))
+    throw new GitWorktreeError(
+      "git_conflict_check_failed",
+      hostText("Could not check merge conflicts. Check both Git revisions.", "无法检查合并冲突，请核对两个 Git 版本。"),
+    );
+  return { clean: res.ok, conflictedFiles: res.stdout.split("\0").slice(1).filter(Boolean) };
+}
+
+/** Merge conflict probe using `git merge-tree --write-tree` (touches no working tree or index). */
 export async function checkConflictsMergeTree(options: {
   repoKey: string;
   repoPath: string;
@@ -1392,47 +1475,26 @@ export async function checkConflictsMergeTree(options: {
   signal?: AbortSignal;
 }): Promise<WorktreeConflictReport> {
   const signal = resolveSignal(options.signal);
+  const sourceStatus = isDirtyWorkingTree(options.sourcePath, signal);
   const [res, mbRes, srcCommit, tgtCommit, sourceDirty, targetDirty] = await Promise.all([
-    runGit(
-      options.repoPath,
-      ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", options.targetRef, options.sourceRef],
-      30_000,
-      signal,
-    ),
+    probeMerge(options.repoPath, options.targetRef, options.sourceRef, signal),
     runGit(options.repoPath, ["merge-base", options.targetRef, options.sourceRef], 30_000, signal),
     runGit(options.repoPath, ["rev-parse", options.sourceRef], 30_000, signal),
     runGit(options.repoPath, ["rev-parse", options.targetRef], 30_000, signal),
-    isDirtyWorkingTree(options.sourcePath, signal),
-    isDirtyWorkingTree(options.targetPath, signal),
+    sourceStatus,
+    options.sourcePath === options.targetPath ? sourceStatus : isDirtyWorkingTree(options.targetPath, signal),
   ]);
   const baseCommit = mbRes.ok ? mbRes.stdout.trim() : null;
   const sourceCommit = srcCommit.ok ? srcCommit.stdout.trim() : null;
   const targetCommit = tgtCommit.ok ? tgtCommit.stdout.trim() : null;
-  if (res.ok) {
-    return {
-      repoKey: options.repoKey,
-      sourceWorkspaceId: options.sourceWorkspaceId,
-      targetWorkspaceId: options.targetWorkspaceId,
-      clean: true,
-      baseCommit,
-      sourceCommit,
-      targetCommit,
-      conflictedFiles: [],
-      sourceDirty,
-      targetDirty,
-    };
-  }
-  // The first field is the result tree OID. Without messages the rest are literal file names.
-  const conflictedFiles = res.stdout.split("\0").slice(1).filter(Boolean);
   return {
     repoKey: options.repoKey,
     sourceWorkspaceId: options.sourceWorkspaceId,
     targetWorkspaceId: options.targetWorkspaceId,
-    clean: false,
+    ...res,
     baseCommit,
     sourceCommit,
     targetCommit,
-    conflictedFiles,
     sourceDirty,
     targetDirty,
   };
@@ -1750,6 +1812,207 @@ export async function pushGitBranch(
   return { remote, branch: options.branch, stdout: res.stdout, stderr: res.stderr };
 }
 
+/** A checkout revision may be a branch, a remote-tracking ref, a tag or a
+ * pinned commit. Only a branch has an unambiguous name for GitHub's --base. */
+export async function worktreePrBaseBranch(repoPath: string, ref: string): Promise<string | null> {
+  // HEAD would now point at the newly created branch.
+  if (ref === "HEAD" || ref === "@" || ref === "origin/HEAD" || ref === "refs/remotes/origin/HEAD") return null;
+  const result = await runGit(repoPath, ["rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", ref]);
+  if (!result.ok || result.stderr) return null;
+  const name = result.stdout.trim();
+  for (const prefix of ["refs/heads/", "refs/remotes/origin/"]) {
+    if (name.startsWith(prefix)) return name.slice(prefix.length);
+  }
+  return null;
+}
+
+async function readinessBase(
+  root: string,
+  ref: string | null | undefined,
+  head: string,
+  checkConflicts: boolean,
+): Promise<WorktreeReadiness["base"]> {
+  if (!ref) return null;
+  const branch = await worktreePrBaseBranch(root, ref);
+  if (!branch) return null;
+  // A parent Workspace can be on an unrelated branch, or main may not have
+  // a checkout at all. Compare the saved ref and HEAD by immutable object ID.
+  const commit = await sparseCommit(root, ref);
+  // A quiet diff reports differences with exit 1. Use raw stderr so an
+  // execFile error string cannot be mistaken for a diagnostic from Git.
+  const diff = await runGitBuffer(root, [
+    "diff",
+    "--quiet",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=none",
+    `${commit}...${head}`,
+    "--",
+  ]);
+  const hasDiff = diff.stderr ? null : diff.ok ? false : diff.code === 1 ? true : null;
+  const merge = hasDiff && checkConflicts ? await probeMerge(root, commit, head).catch(() => null) : null;
+  if ((await sparseCommit(root, ref)) !== commit) return null;
+  return { ref, branch, commit, hasDiff, cleanMerge: merge?.clean ?? null };
+}
+
+// A large index can exceed the buffered Git output limit. Fold NUL-delimited
+// records as they arrive, retaining at most one unfinished path between chunks.
+async function readGitRecords(root: string, args: string[], consume: (record: string) => void) {
+  const signal = currentGitAbortSignal();
+  return hostGitLimiter.run(
+    () =>
+      new Promise<boolean>((done, reject) => {
+        const child = spawn("git", ["--no-optional-locks", "-c", "advice.sparseIndexExpanded=false", ...args], {
+          cwd: root,
+          env: cleanGitEnv(),
+          signal,
+          timeout: 30_000,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let tail = "";
+        let diagnostic = false;
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+          const records = (tail + chunk).split("\0");
+          tail = records.pop() ?? "";
+          for (const record of records) consume(record);
+        });
+        child.stderr.on("data", () => {
+          diagnostic = true;
+        });
+        child.once("error", reject);
+        child.once("close", (code) => done(code === 0 && !diagnostic && !tail));
+      }),
+    signal,
+  );
+}
+
+async function readinessIndex(root: string, targets: string[] = []) {
+  let regularFiles = 0;
+  const index = { skipped: false, assumedUnchanged: false, submodules: false };
+  const valid = await readGitRecords(
+    root,
+    ["--literal-pathspecs", "ls-files", "--sparse", "-v", "--stage", "-z", "--", ...targets],
+    (entry) => {
+      if (entry.startsWith("H 100")) regularFiles++;
+      if (entry.startsWith("S ") || entry.startsWith("s ")) index.skipped = true;
+      if (/^[a-z] /.test(entry)) index.assumedUnchanged = true;
+      if (entry.startsWith("160000 ", 2)) index.submodules = true;
+    },
+  );
+  return valid ? { regularFiles, index } : null;
+}
+
+async function readinessChanges(root: string, targets: string[] = []) {
+  let intentToAdd = 0;
+  const changes = { staged: 0, unstaged: 0, untracked: 0, deleted: false, unmerged: false };
+  const valid = await readGitRecords(
+    root,
+    [
+      "--literal-pathspecs",
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--no-renames",
+      "--untracked-files=normal",
+      "--ignore-submodules=none",
+      "--",
+      ...targets,
+    ],
+    (record) => {
+      const xy = record.slice(0, 2);
+      if (xy === "??") {
+        changes.untracked++;
+        return;
+      }
+      if (xy === " A") intentToAdd++;
+      if (xy[0] !== " ") changes.staged++;
+      if (xy[1] !== " ") changes.unstaged++;
+      if (xy.includes("D")) changes.deleted = true;
+      if (xy.includes("U") || xy === "AA" || xy === "DD") changes.unmerged = true;
+    },
+  );
+  return valid ? { intentToAdd, changes } : null;
+}
+
+async function readinessInventory(root: string, targets?: string[]) {
+  const [entries, status] = await Promise.all([readinessIndex(root, targets), readinessChanges(root, targets)]);
+  // ls-files reports an intent-to-add entry like any other regular file.
+  const index = entries ? { ...entries.index, populated: !!status && entries.regularFiles > status.intentToAdd } : null;
+  return { index, changes: status?.changes ?? null };
+}
+
+function hasScopeGaps({ index, changes }: Pick<WorktreeReadiness, "index" | "changes">) {
+  return (
+    !index ||
+    !changes ||
+    index.skipped ||
+    index.assumedUnchanged ||
+    index.submodules ||
+    changes.deleted ||
+    changes.unmerged
+  );
+}
+
+async function readinessDependencies(
+  root: string,
+  check: WorktreeDependencyCheck,
+  inventory: Pick<WorktreeReadiness, "index" | "changes">,
+): Promise<WorktreeReadiness["dependencies"]> {
+  const { targets, status, issues, checkedLinks } = check;
+  // A broken dependency link need not stop us reading the importer. A skipped
+  // file elsewhere in the repository should not invalidate it either.
+  const present = targets.every((dir) => sparseFileOnDisk(root, `${dir}/package.json`) === "present");
+  const scoped = present && hasScopeGaps(inventory) ? await readinessInventory(root, targets) : inventory;
+  const targetsPresent = !present ? false : hasScopeGaps(scoped) ? null : true;
+  return { commit: check.commit, targets, status, issues, checkedLinks, targetsPresent };
+}
+
+/** Single-checkout probe. Keep the sparse index collapsed and never return
+ * path inventories. A failed or oversized read cannot establish coverage. */
+export async function inspectWorktreeReadiness(
+  root: string,
+  ref: string | null | undefined,
+  options: WorktreeReadinessOptions,
+): Promise<WorktreeReadiness> {
+  return gitRequestContext.run({ ...gitRequestContext.getStore(), localOnly: true }, async () => {
+    const before = readWorkspaceDetails(root);
+    const commit = await sparseCommit(root, "HEAD");
+    const checkout = inspectSparseCheckout(root).catch(() => null);
+    const [scope, inventory, base, file, packageState] = await Promise.all([
+      checkout,
+      readinessInventory(root),
+      readinessBase(root, ref, commit, !!options.checkConflicts).catch(() => null),
+      checkout
+        .then((scope) => (scope && options.file ? inspectSparseFile(root, options.file, scope, commit) : null))
+        .catch(() => null),
+      options.packages?.length ? checkWorktreeDependencies(root, options.packages).catch(() => null) : null,
+    ]);
+    const dependencies =
+      packageState?.check.commit === commit && packageState.check.targets.length
+        ? await readinessDependencies(root, packageState.check, inventory).catch(() => null)
+        : null;
+    currentGitAbortSignal()?.throwIfAborted();
+    const after = readWorkspaceDetails(root);
+    if (before.branch !== after.branch || before.git?.headCommit !== commit || after.git?.headCommit !== commit) {
+      throw new GitWorktreeError(
+        "worktree_revision_changed",
+        hostText("The checkout changed. Check again.", "检出版本已变化，请重新检查。"),
+      );
+    }
+    return {
+      commit,
+      branch: after.git.detached ? null : after.branch,
+      checkoutMode: scope?.mode ?? null,
+      coneMode: scope?.coneMode ?? null,
+      ...inventory,
+      base,
+      file,
+      dependencies,
+    };
+  });
+}
+
 /** Builds a universal GitHub Compare URL that works even when `gh` CLI is unavailable. */
 export function buildGitHubCompareUrl(
   repoSlug: string | null,
@@ -1838,8 +2101,12 @@ export async function probeGhCli(
   return res;
 }
 
-/** Fetches up to 100 PRs for a repository in ONE batched `gh pr list` call to avoid N+1 per worktree. */
-export async function listRepoPrsViaGh(repoPath: string, signal?: AbortSignal): Promise<GitPullRequestSummary[]> {
+/** A failed or incomplete list cannot establish absence. */
+export async function listRepoPrsViaGh(
+  repoPath: string,
+  head?: string,
+): Promise<{ prs: GitPullRequestSummary[]; complete: boolean } | null> {
+  const limit = 100;
   const res = await runGh(
     repoPath,
     [
@@ -1848,39 +2115,27 @@ export async function listRepoPrsViaGh(repoPath: string, signal?: AbortSignal): 
       "--state",
       "all",
       "--limit",
-      "100",
+      String(limit),
+      ...(head ? ["--head", head] : []),
       "--json",
-      "number,title,state,isDraft,url,headRefName,baseRefName,updatedAt",
+      head
+        ? "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,baseRefOid,isCrossRepository,updatedAt"
+        : "number,title,state,isDraft,url,headRefName,baseRefName,updatedAt",
     ],
     20_000,
-    signal,
   );
-  if (!res.ok) return [];
+  if (!res.ok) return null;
   try {
-    const raw = JSON.parse(res.stdout) as Array<Record<string, unknown>>;
-    if (!Array.isArray(raw)) return [];
-    const out: GitPullRequestSummary[] = [];
+    const raw: unknown = JSON.parse(res.stdout);
+    if (!Array.isArray(raw)) return null;
+    const prs: GitPullRequestSummary[] = [];
     for (const item of raw) {
-      const num = typeof item.number === "number" ? item.number : Number(item.number);
-      const stateRaw = String(item.state ?? "").toUpperCase();
-      const state = stateRaw === "OPEN" || stateRaw === "CLOSED" || stateRaw === "MERGED" ? stateRaw : "OPEN";
-      if (!Number.isFinite(num) || num <= 0 || typeof item.url !== "string" || typeof item.headRefName !== "string") {
-        continue;
-      }
-      out.push({
-        number: num,
-        title: typeof item.title === "string" ? item.title : `PR #${num}`,
-        state,
-        isDraft: Boolean(item.isDraft),
-        url: item.url,
-        headRefName: item.headRefName,
-        baseRefName: typeof item.baseRefName === "string" ? item.baseRefName : "",
-        updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : null,
-      });
+      const pr = GitPullRequestSummary.safeParse(item);
+      if (pr.success && (!head || pr.data.headRefName === head)) prs.push(pr.data);
     }
-    return out;
+    return { prs, complete: raw.length < limit && prs.length === raw.length };
   } catch {
-    return [];
+    return null;
   }
 }
 

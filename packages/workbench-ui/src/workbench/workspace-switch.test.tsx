@@ -12,7 +12,7 @@ import { createGroup, panes } from "../state/layout.ts";
 import { composerOf, createUiStore } from "../state/ui-store.ts";
 import type { Overlays } from "../ui/overlays.tsx";
 import { Workbench } from "../Workbench.tsx";
-import { createWorkbenchActions, switchWorkspace } from "./actions.tsx";
+import { createWorkbenchActions, findReusableOpenDraftKey, switchWorkspace } from "./actions.tsx";
 import { workbenchDest } from "./index.tsx";
 
 function setViewport(width: number, height: number) {
@@ -75,6 +75,40 @@ afterEach(() => {
 });
 
 describe("workspace switching reliability and performance", () => {
+  it("keeps a Worktree draft separate from new chats and incoming context", async () => {
+    const { api, ui, host, client } = makeMultiWorkspaceApi();
+    try {
+      host.start();
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      const workspaceId = "w-main";
+      api.actions.newAgent(workspaceId);
+      const original = api.activeKey()!;
+      const scope = { selected: [{ path: "apps/web", name: null, pkg: true }], commit: "a".repeat(40), count: 1 };
+      ui.getState().set((s) => ({
+        comp: {
+          ...s.comp,
+          [original]: {
+            ...composerOf(s, original),
+            draftWorktree: {
+              authority: "local",
+              state: { mode: "new", branch: "topic", baseRef: "main", carry: "none", scope },
+            },
+          },
+        },
+      }));
+      expect(findReusableOpenDraftKey(api, workspaceId)).toBeNull();
+      api.actions.newAgent(workspaceId);
+      const fresh = api.activeKey()!;
+      expect(fresh).not.toBe(original);
+      expect(ui.getState().comp[fresh]?.draftWorktree).toBeUndefined();
+      expect(ui.getState().comp[original]?.draftWorktree?.state.scope).toEqual(scope);
+      expect(findReusableOpenDraftKey(api, workspaceId)).toBe(fresh);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("keeps both the current and stashed draft separate from a blank handoff recovery tab", async () => {
     const { api, ui, host, client } = makeMultiWorkspaceApi();
     try {

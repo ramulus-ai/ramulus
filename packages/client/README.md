@@ -466,6 +466,12 @@ When the verified Host instance reports that its Computer daemon is unavailable,
 
 ## Worktree requests and receipt recovery
 
+Ordinary `worktree.create` calls use `POST /api/commands` with the existing payload, even with `baseRef: "origin/main"`. A branch choice alone requests no refresh, scope plan or dependency preparation.
+
+### Experimental Worktree requests
+
+The optional `worktreeReadiness(workspaceId, options)` reads the owning Host without caching. Select `file` or `packages`, pass `checkConflicts` for a local merge probe and use `signal` for cancellation. Older Hosts can leave readiness unverified. Only an explicit assessment refresh calls `gitPrStatus(workspaceId, { refresh: true, readiness: true })` for revision and fork details. A regular refresh continues to use the repository list.
+
 Use `workspaceSparseChoices` to list committed package paths and root directories for the selected ref. Pass the returned commit to the preview and as `expectedSparseCommit` on scoped creation. Use `workspaceSparsePlan` to preview tracked directories or committed package dependencies and `workspaceSparseCheckout` to inspect a checkout. The Host directory routes these reads by Workspace. Explicit sparse creation without a base refresh uses `/api/commands/worktree-sparse` with the usual command ID and receipt. An older Host's 404 yields `sparse_checkout_unavailable`. The SDK never retries as a full checkout. Ordinary commands retain their original URL.
 
 For a directory-only plan pass `{ packages: [], paths: ["src/api"] }`. Clients with resilient decoders that predate the `sparse` operation kind may skip these operation records and advance the event cursor with a diagnostic. Use an updated client to inspect or reconcile sparse operations.

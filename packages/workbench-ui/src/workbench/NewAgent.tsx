@@ -64,7 +64,7 @@ import {
   type StashedNewDraft,
   useUi,
 } from "../state/ui-store.ts";
-import type { DraftWorktreeState } from "../state/worktree-draft.ts";
+import { type DraftWorktreeState, switchWorktreeMode } from "../state/worktree-draft.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { WizardFooter, WizardHead, WizardStep, WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
@@ -643,6 +643,7 @@ export function NewAgentDraft({
       ? wtDraft.state
       : { mode: "current", branch: "", baseRef: null, carry: "none" };
   const base = useWorktreeBase(ws, wt.baseRef, worktreeEnabled && wt.mode === "new");
+  const needsScopeReview = !!wt.scope && (wt.scope.needsReview || reviewScope === wt.scope);
   const checkoutLocked = creatingWt || !!unresolved;
   const waitingForHost = !ws && conn.phase !== "live" && conn.fleetSummary.online === 0;
   const showConnecting = useDelayedPending(waitingForHost && conn.isBusy);
@@ -1370,7 +1371,7 @@ export function NewAgentDraft({
       target.draftWorktree !== wtDraft ||
       wtDraft.authority !== checkoutScope(api.host, ws.id) ||
       target.pendingWorktree !== unresolved ||
-      (wt.scope && reviewScope === wt.scope)
+      (!unresolved && needsScopeReview)
     )
       return { cancel: true };
 
@@ -1394,7 +1395,7 @@ export function NewAgentDraft({
         sourceWorkspaceId: ws.id,
         branch,
         createBranch: true,
-        ...base.input,
+        baseRef: base.ref,
         path: null,
         name: branch,
         projectId: ws.projectId,
@@ -1919,9 +1920,9 @@ export function NewAgentDraft({
     if (differentSource) return { text: t("window.recovery"), err: true };
     if (unresolved) return creatingWt || (canRetryCheckout && showWorktreeDrawer) ? null : preparingCheckout();
     if (!showWorktreeDrawer) return null;
-    if (wt.scope && reviewScope === wt.scope) {
+    if (needsScopeReview) {
       return {
-        text: t("wt.scope.moved"),
+        text: t(wt.scope?.needsReview ? "wt.scope.reviewFolders" : "wt.scope.moved"),
         action: {
           label: t("wt.wizard.advanced"),
           run: () => openDraftWorktreeOptions(api, { workspace: ws, initial: wt, onChange: setWt }),
@@ -2141,7 +2142,7 @@ export function NewAgentDraft({
                     disabled={!!pending || !!waitingRunId || checkoutLocked}
                     onClick={() => {
                       triggerHaptic(api.platform, api.ui, "selection");
-                      setWt({ ...wt, mode: wt.mode === "new" ? "current" : "new" });
+                      setWt(switchWorktreeMode(wt, wt.mode === "new" ? "current" : "new"));
                     }}
                   >
                     <span className="mob-create-qic" aria-hidden="true">

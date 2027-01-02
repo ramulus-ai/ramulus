@@ -318,7 +318,15 @@ Optionally add `--hook <entry>` during review to require an enabled Library turn
 
 ## Create and expand Worktrees
 
-Use `ramulus worktree create <branch> --from-default --json` for a new independent branch with the Workbench default. A matching `origin` branch is refreshed before creation. A failed branch read or fetch stops the request. For a specific revision use `--from <ref>`. To check out an existing branch use `--existing-branch`. Omit `--from-default` in both cases. Scripts that omit all base flags keep their existing behavior.
+Use `ramulus worktree create <branch> --json` for an ordinary full checkout, even from a sparse source. Choose an existing ref with `--from <ref>` or check out an existing branch with `--existing-branch`. For example, `--from origin/main` uses the locally available remote-tracking ref. Creation keeps the project’s usual bootstrap policy.
+
+### Experimental Worktree tools
+
+Each option applies only to the requested operation. Ordinary creation and listing skip remote refresh, scope planning, readiness assessment and dependency preparation. To explicitly refresh the default base, use `--from-default` on a new branch without `--from`. A failed branch read or fetch stops creation.
+
+Run `ramulus worktree readiness [workspaceId] --json` for a local assessment. Choose `--file <path>` for one tracked file or repeat `--package <importer>` for pnpm projects. Use `--refresh` to also query GitHub and check the merge against the locally available base. This does not fetch branches, change the checkout, install dependencies or run tests.
+
+Read each `data.readiness` entry independently. `minimumUsable` checks source availability, `complete` measures tracked coverage at HEAD and `searchable` indicates whether local search is sufficient. `developmentReady` highlights setup blockers and `prReady` checks local changes, the saved base and the committed diff. An exit code of zero means the assessment ran. Each entry includes a reason `code` and a `status` of `ready`, `partial`, `blocked`, `needs_check` or `unknown`. A pending test, review or CI check still needs independent verification.
 
 Preview a large checkout with `ramulus worktree sparse plan <workspaceId> --package @example/web --path scripts --from main --json`. For a directory-only preview, use `--path src/api` alone with the chosen ref. Review `data.commit` and `data.paths`. To use that exact revision, run `ramulus worktree create <branch> --workspace <workspaceId> --from <data.commit> --sparse-package @example/web --sparse-path scripts --no-bootstrap --json`. On creation, `--path` sets the destination. Repeat `--sparse-package` or `--sparse-path` to extend the selection.
 
@@ -326,9 +334,9 @@ With `--new-worktree`, `worktree transfer`, `agent delegate` and `agent handoff`
 
 Use `worktree sparse inspect` to read the current scope and `worktree sparse add --package <name>` to expand it. `worktree sparse set --path <dir>` replaces the directory list. Repeat the flag for every directory to keep. `worktree sparse set --full` restores the full checkout.
 
-### Recover a missing file or package
+#### Recover a missing file or package
 
-For a pnpm build or test in a linked Worktree, select the project that imports the dependency. If `apps/web` imports `@example/ui`, run this once in the assigned Workspace.
+To explicitly prepare a pnpm project, select the package that imports the dependency. For example, if `apps/web` imports `@example/ui`, run the following command.
 
 ```sh
 ramulus worktree ensure --package apps/web --prepare --json
@@ -336,13 +344,17 @@ ramulus worktree ensure --package apps/web --prepare --json
 
 The CLI adds missing package directories and prepares dependencies offline at the checked revision. When `data.ready` is true, run the original test or build. Otherwise inspect `data.reason` or `data.issues` and preserve local changes. The default target is `RAMULUS_WORKSPACE_ID` even after changing directories. From the parent chat, pass the new Workspace ID after `ensure`.
 
-For sources only, omit `--prepare`. Here `data.ready` covers the requested sources even when links are missing. For one file, use `ramulus worktree ensure [workspaceId] --file <path> --json`. This adds the parent directory only for an excluded file and preserves local deletions. Neither source-only form installs dependencies. `data.addedPaths` lists new directories.
+Package results include the resolved importer directories in `data.targets` and the observed checkout mode in `data.checkoutMode` (`full` or `sparse`). A sparse checkout can be ready for a package check while local search misses other packages. For skipped files, supplement local search with `git --no-lazy-fetch grep --cached -nIF -e "$QUERY" --` from the root. Give local edits and deletions precedence over index matches.
+
+For sources only, omit `--prepare`. For one file, use `ramulus worktree ensure [workspaceId] --file <path> --json`. A tracked regular file already on disk succeeds in a full or sparse checkout. Only a verified exclusion adds the parent directory. Local deletions stay untouched. Neither source-only form installs dependencies. `data.addedPaths` lists new directories.
+
+`data.readyFor` is `source` after a successful file or source-only check, `package_check` after successful preparation and `null` when blocked. Package source checks verify directories and manifests. Run the actual checks to verify development and PR requirements.
 
 With `--prepare`, an explicit `--command-id <id>` identifies preparation. If expansion is needed, it uses `<id>-expand` and has its own receipt. A combined result includes `data.expansionCommandId` when expansion occurred. If preparation fails after expansion, keep `error.detail.expansionReceipt`. On `worktree_verification_incomplete`, recheck the file or links using the accepted receipt in `error.detail`. On exit 6, run `ramulus receipt get <command-id> --json` with `error.commandId` before retrying.
 
 To check one missing file, run `ramulus worktree sparse inspect <workspaceId> --file <path> --json`. For `excluded`, review `data.directory` and use `ramulus worktree sparse add <workspaceId> --file <path> --from <data.commit> --json`. Use a repository-relative path and the full commit. Repeat the original test after the file appears.
 
-### Prepare pnpm dependencies
+#### Prepare pnpm dependencies
 
 The read-only command `ramulus worktree deps check [workspaceId] --package @example/web --json` reports inputs and local links. It cannot verify third-party packages.
 
@@ -353,6 +365,12 @@ Only a fresh install runs pnpm, offline from the local store with a frozen lockf
 Read the JSON even on exit 0. If `data.status` is `review_required`, inspect `data.reason` and preserve existing modules. `data.preparation` is `reused` if checks passed without changes or `prepared` after a verified install or repair. Only a successful repair includes `data.repairedLinks`, the number of links restored. After either success, rerun the importing package’s test or build. On exit 6, recover the original receipt before retrying.
 
 Only an operator can start a regular install with `ramulus worktree deps install <workspaceId> --package @example/web --from <full-commit> [--offline] [--ignore-scripts] --json`. Review `data.install.command` from the check first. The install may download packages and run scripts. It leaves bootstrap trust unchanged. Use `ramulus terminal wait <terminalId> --exit --json` to verify `data.exited` is true and `data.exitCode` is zero, then recheck links and run the package test.
+
+### Check the PR target
+
+`ramulus git pr status [workspaceId] --json` reports the suggested GitHub branch in `data.defaultBaseBranch`. A checkout from `origin/main` targets `main`. A local parent branch keeps its name. If the checkout revision identifies no unique branch, the default and Compare link are null. Supply `--base <branch>` to `ramulus git pr create` in that case. Otherwise the command returns `git_pr_base_required` before pushing. Verify the committed diff, local edits, CI and reviews separately.
+
+`git pr status --refresh` refreshes the repository list of up to 100 PRs. If `data.pr` is null and `data.ghMessage` is set, the result is inconclusive. Only the experimental `worktree readiness --refresh` requests a separate branch lookup with commit IDs.
 
 ## Continue a session
 

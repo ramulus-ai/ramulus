@@ -950,6 +950,7 @@ export const Routes = {
   gitCloneCancel: "/api/git/clone/cancel", // POST { operationId?, commandId? }
   gitCloneStatus: "/api/git/clone/status", // GET → { operations: GitCloneProgressEvent[] }
   workspaceWorktrees: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/worktrees`,
+  worktreeReadiness: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/worktree-readiness`,
   workspaceSparseCheckout: (workspaceId: string) =>
     `/api/workspaces/${encodeURIComponent(workspaceId)}/sparse-checkout`,
   workspaceSparsePlan: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/sparse-plan`,

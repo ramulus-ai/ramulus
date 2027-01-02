@@ -429,9 +429,15 @@ GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可�
 
 ## 工作树契约
 
-工作台和 CLI 通过 `defaultWorktreeBaseRef` 与 `shouldRefreshWorktreeBase` 共用仓库默认分支及远端刷新规则。可选的 `WorktreeDependencyCheck.paths` 返回当前提交中的目标包和依赖目录，便于调用方比较现有范围，避免重复扫描清单。
+`defaultWorktreeBaseRef` 优先选择已有的远端默认分支跟踪引用。常规创建直接使用本地引用。未指定包或目录时完整检出，省略 `sparseCheckout`。恢复时也兼容显式记录完整检出范围的旧操作。可选字段 `WorktreeOperation.baseRef` 保留原始基线。
 
-从 `origin/<branch>` 创建新分支时，`worktree.create` 可传入 `refreshBase: true`。Host 先拉取该分支，再核对 `expectedSparseCommit`。使用本地版本、已有分支或固定提交时省略该字段。
+### 实验性工作树契约
+
+CLI 仅在显式指定 `--from-default` 时调用 `shouldRefreshWorktreeBase`。从 `origin/<branch>` 创建新分支时，`worktree.create` 可传入 `refreshBase: true`。Host 先拉取该分支，再核对 `expectedSparseCommit`。使用本地版本、已有分支或固定提交时省略该字段。
+
+`WorktreeReadiness` 描述一个工作树在某个提交时的状态。索引和改动摘要、所选文件或包输入、已保存的基线比较结果均可能单独缺失。计数依据 Git 状态条目，未跟踪的目录可能折叠成一项。`GitPullRequestSummary` 的可选字段 `headRefOid`、`baseRefOid` 和 `isCrossRepository` 帮助调用方区分匹配的 PR、其他修订和来自分叉仓库的 PR。
+
+可选字段 `WorktreeDependencyCheck.paths` 返回当前提交中的目标包和依赖目录，调用方可直接对照当前范围，无需再次扫描清单。
 
 直接创建和内联创建 Worktree 都可选填 `sparsePackages` 和 `sparsePaths`。`WorktreeSparsePlan` 描述提交、目标包、本地依赖和合并后的目录。`WorktreeSparseCheckout` 描述实际检出范围。操作可携带请求的提交或原有范围以便恢复。读取外部配置的目录时不会按写入上限截断。远端检出确认成功后会记录 `Assignment.remoteWorktreeSourceWorkspaceId`，方便重试派发时重新检查源工作区的授权。
 

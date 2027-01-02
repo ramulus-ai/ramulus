@@ -558,6 +558,39 @@ function source(hostId: string, grantId = "grant") {
   return { binding, cached, enabled: false };
 }
 
+it("routes readiness only to the owning Host, even when another Host has the same local Workspace ID", async () => {
+  const store = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => fetch, {
+    remoteOnly: true,
+    initialHosts: ["left", "right"].map((id) => ({ ...source(id), enabled: true })),
+  });
+  cleanup.push(() => store.dispose?.());
+  const left = store.directory.clientForHost!("left")!;
+  const right = store.directory.clientForHost!("right")!;
+  const id = store.getState().workspaces.find((ws) => ws.hostId === "right")!.id;
+  left.worktreeReadiness = vi.fn();
+  const evidence = {
+    commit: "a".repeat(40),
+    branch: "topic",
+    checkoutMode: "full" as const,
+    coneMode: null,
+    index: null,
+    changes: null,
+    base: null,
+    file: null,
+    dependencies: null,
+  };
+  right.worktreeReadiness = vi.fn().mockResolvedValue(evidence);
+  const options = { packages: ["apps/web"], checkConflicts: true, signal: new AbortController().signal };
+  expect(await store.client.worktreeReadiness!(id, options)).toEqual(evidence);
+  expect(right.worktreeReadiness).toHaveBeenCalledWith("same-workspace", options);
+  delete right.worktreeReadiness;
+  await expect(store.client.worktreeReadiness!(id)).rejects.toMatchObject({
+    status: 404,
+    code: "worktree_readiness_unavailable",
+  });
+  expect(left.worktreeReadiness).not.toHaveBeenCalled();
+});
+
 it.each(["scoped", "raw", "expired"] as const)("prioritizes the saved Host in the first batch (%s)", async (kind) => {
   const rows = ["one", "two", "three", "four"].map((id) => ({ ...source(id), enabled: true }));
   const launched: string[] = [];

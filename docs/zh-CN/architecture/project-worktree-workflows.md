@@ -182,25 +182,33 @@ Git 在磁盘上将所有 Worktree 扁平挂在同一 `gitCommonDir` 下，而 R
    - **`setupCommand` 执行**：
      - 用户在 Project / Workspace 设置中开启「信任此项目的 Worktree 初始化」后，后续所有建树（无论 UI 还是 Agent CLI 触发）自动在托管后台终端运行并把实时进度/结果回显在 `worktree_op` 卡片中；
      - 首次检测到仓库声明了未记录指纹的 `setupCommand` 时，在建树向导或卡片上呈现一条轻量确认条（「运行并记住此仓库的初始化命令」），确认一次后记录命令内容哈希（`sha256`）即长期免打扰自动执行，仅当脚本内容发生变化时才再次确认。
-3. **大型仓库**
+3. **默认创建流程**
 
-工作台的两个入口都会在读取分支列表后确定仓库默认分支。选择 `origin` 分支时，通过 `POST /api/commands/worktree-refresh` 请求 `refreshBase`，同时指定检出范围时也使用此路径。Host 仅拉取该分支并锁定提交。拉取失败或已确认的提交发生变化时，创建流程会在应用改动前停止。本地版本和已有分支的行为保持不变。
+工作台的两个入口在读取分支列表后，优先选择本地已有的远端默认分支跟踪引用。普通创建通过 `POST /api/commands` 提交所选基线，不自动拉取。CLI 未指定基线时沿用原来逻辑，`--from origin/main` 使用本地跟踪引用。即使来源是稀疏工作树，新建和已有分支都完整检出。项目原有的初始化信任规则仍然有效。
 
-默认创建流程把检出范围和环境准备收在「高级选项」中。Agent 启动提示复用现有 Git 工作区信息。对于范围明确的独立任务，`worktree create --from-default` 可结合工作台的基线规则及可选的包和路径选择。
+4. **实验性工作树工具**
 
-在非主工作树中构建或测试 pnpm 项目时，Agent 对引用依赖的项目运行 `worktree ensure --package IMPORTER --prepare --json`，`data.ready` 为真时即可继续。CLI 复用依赖检查返回的已提交目录，按需扩展检出范围，遇到变更或不安全的输入就停止。CLI 在同一提交上复查检出范围、所选包和依赖链接。扩展目录和准备依赖各自记录回执，中断后可单独核对，避免重复写入。
+各项功能按次显式启用。仓库大或构建失败都不会触发目录规划、评估、范围扩展或依赖准备。仅展开**高级选项**不会启用按需检出。切回当前工作区会清除选择。恢复草稿后要重新核对保存的目录。已提交的命令按原回执恢复。
 
-省略 `--prepare` 时，`data.ready` 只表示所需文件或包源码已就绪。文件检查保留本地删除记录。复查失败时保留已接受的命令 ID。转移改动仍需单独操作。
+仅 `--from-default` 或 `refreshBase: true` 请求刷新基线。对于 `origin` 分支，`POST /api/commands/worktree-refresh` 只拉取该分支并锁定提交。拉取失败或预览过的提交发生变化时，在应用改动前停止创建。
+
+仅在明确要求离线准备 pnpm 项目时，Agent 对引用依赖的项目运行 `worktree ensure --package IMPORTER --prepare --json`，`data.ready` 为真时即可继续。CLI 复用依赖检查返回的已提交目录，按需扩展检出范围，遇到变更或不安全的输入就停止。CLI 在同一提交上复查检出范围、所选包和依赖链接。扩展目录和准备依赖各自记录回执，中断后可单独核对，避免重复写入。
+
+`data.readyFor` 表明下一步能做什么。单文件或仅源码请求成功时返回 `source`，依赖准备成功时返回 `package_check`，遇阻时返回 `null`。按包请求还会返回所选项目 `data.targets` 和实际检出模式 `data.checkoutMode`。要验证运行效果，仍需执行实际测试或构建。复查失败时保留已接受的命令 ID。转移改动仍需单独操作。
+
+只读评估命令 `worktree readiness` 向指定工作区的 Host 发起一次不使用缓存的读取。可选的文件或包与工作树共用同一次版本核对。CLI 分别报告源码可用性、检出完整性、搜索覆盖、开发和 PR 所需条件。只有 `--refresh` 额外请求本地冲突检查并查询 GitHub，远端跟踪引用保持不变。结果会标出无法核实的信息和待完成的测试或评审。
+
+检出是否完整以 HEAD 为准。其他分支可以包含不同的文件。在稀疏检出中搜索整个仓库时，先搜索本地文件，包括未被忽略的新文件。再从索引中补充磁盘上缺失且标记为跳过检出的文件。这样可以保留本地编辑和删除，无需展开检出范围。对象缺失或结果截断时应说明搜索不完整。
 
 创建 Worktree 时可以重复传入 `--sparse-package` 和 `--sparse-path`。转移、委派、任务编排和交接中的内联创建也支持相同的范围配置。无需刷新基线时，SDK 将指定范围的创建命令发送至 `POST /api/commands/worktree-sparse`，沿用原来的命令、授权和回执机制，避免旧版 Host 忽略可选字段后执行完整检出。普通请求沿用原路径。
 
 `worktree sparse plan` 只传 `--path` 时验证指定提交里的目录，跳过包清单扫描。传入 `--package` 时会读取已提交的包清单。Host 批量读取 Git 对象，沿着常规、开发、可选和同伴依赖中的本地包名、工作区别名和相对目录引用进行查找，包括根包清单。保守推导可能多选包。构建脚本、工作区排除规则和 TypeScript 引用需要额外核对。不支持的依赖关系可改用显式目录。规划最多检查 8,192 个候选清单，单次 Git 输出上限为 16 MiB。写入锥形范围时最多接受 128 个目录，每个目录最多 512 个字符。
 
-Host 在创建前校验目录，通过 `git worktree add --no-checkout` 建立 Worktree，启用锥形模式与稀疏索引，再通过 `git read-tree -mu HEAD` 填充索引和文件。回滚保留原有分支。各工作区可以复用包存储，独立维护可变链接和构建产物。`--no-bootstrap` 跳过初始化和文件复制。
+按需检出时，Host 在创建前校验目录，通过 `git worktree add --no-checkout` 建立 Worktree，启用锥形模式与稀疏索引，再通过 `git read-tree -mu HEAD` 填充索引和文件。回滚保留原有分支。各工作区可以复用包存储，独立维护可变链接和构建产物。`--no-bootstrap` 跳过初始化和文件复制。
 
 在已有工作树中选择 **Git 与 Worktree → 扩展检出范围**，即可按目录原地扩展。选择器比较已提交的包路径与当前范围，并将子目录合并到父目录。Host 锁定目标路径后重新核对已预览的提交和目录范围。发生变化时需再次确认。响应丢失时查询原回执，必要时调用 `worktree.reconcile` 并重新读取实际范围。缺少链接时，点击**安装依赖**即可开始离线准备。重新核对已检出的包不会写入 Git。
 
-`GET /api/workspaces/:id/sparse-file` 按字面路径检查一个相对仓库根目录的文件。祖先目录的直属文件已在检出范围内。磁盘上缺失的普通文件须与索引中跳过检出的条目或折叠目录匹配，核对提交中的模式和对象 ID。按文件补齐通过 `/api/commands/worktree-expand-file` 发送 `worktree.sparse.add`，传入 `review.file`、`review.commit`、`review.currentPaths` 和空 `paths` 数组。Host 在追加上级目录前复查索引，并通过回执确认文件落盘。核对未知结果后，工作台还要复查文件才能报告成功。
+`GET /api/workspaces/:id/sparse-file` 按字面路径检查一个相对仓库根目录的文件。在完整和稀疏检出中，已落盘的受跟踪普通文件都返回 `present`。完整检出中缺失的受跟踪文件返回 `local_change`。在锥形模式下，祖先目录的直属文件已在检出范围内。只有跳过检出的索引条目与提交中的模式和对象 ID 一致，或折叠目录与提交匹配，才允许扩展。按文件补齐通过 `/api/commands/worktree-expand-file` 发送 `worktree.sparse.add`，传入 `review.file`、`review.commit`、`review.currentPaths` 和空 `paths` 数组。Host 在追加上级目录前复查索引，并通过回执确认文件落盘。核对未知结果后，工作台还要复查文件才能报告成功。
 
 `worktree sparse inspect` 读取 Git 配置。`sparse add` 基于 HEAD 扩充范围，完整检出保持不变。`sparse set` 替换目录列表，附加 `--full` 可恢复完整检出。收缩前会重新检查 Git 状态，包含被忽略和未跟踪的文件。进行中的操作会占用目标路径。中断后，`worktree reconcile` 会核对检出身份、索引和实际范围。如果实际范围与记录的原范围和目标范围都不符，操作会继续保持未解决状态。
 
@@ -327,10 +335,12 @@ Host 根据已提交的工作区配置和锁文件生成 pnpm 命令，只将选
    - `@ramulus/client` 按 Repo-Family 维护一份共享去重投影供 Sidebar、`ProjectDetail`、`Right Inspector` 与 `ChangesPanel` 复用。
 2. **PR 状态低频缓存刷新（对齐决策 5）**：
    - 即时刷新：打开交付面板 / `WorktreeDiffView` / 执行 `git.push` / `git.pr.create` / 点击手动刷新时立即查询；
-   - 后台低频刷新：客户端在窗口处于聚焦且连接 `live` 时，对存在上游跟踪分支或已有 PR 的 Worktree 按仓库合并触发 **3 分钟 TTL** 缓存刷新（Host 侧同步按 `(repoKey, branch)` 做 3 分钟内存缓存并合并并发 `gh pr list --json ...` 单次批量请求，一次拉全该仓库所有开放 PR，零 N+1 调用、不触发 GitHub 限流）。
+   - 窗口聚焦且 Host 连接处于 `live` 时，对存在上游跟踪分支或已有 PR 的工作树按 **3 分钟 TTL** 刷新。Host 按仓库共享一次批量查询，最多获取 100 个 PR。主动刷新时，若批量结果可能不完整且没有匹配的开放 PR，Host 会单独补查一次当前分支。确认无匹配项的结果只适用于该分支。查询失败或结果可能不完整且没有匹配项时，`ghMessage` 会提示该分支的 PR 状态未知。
 3. **新增 Git Remote & PR 契约**：
    - 只读接口：`GET /api/workspaces/:id/git/branches`（本地/远程分支、HEAD/detached、默认基线）、`GET /api/workspaces/:id/git/pr-status`（`ghStatus: "ready" | "not_installed" | "not_authenticated"`、当前分支 PR 与通用 Compare URL）；
-   - 命令：`git.fetch`、`git.push`（支持 `setUpstream`、`forceWithLease`，禁止无保护 `--force`）、`git.pr.create`（`baseBranch` 默认取 `ws.baseRef` 支持堆叠 PR；`gh` 就绪时按需 push + `gh pr create`，未就绪时 push + 返回 `fallbackCompareUrl`）。
+   - 交付使用 `git.fetch` 和 `git.push`，推送时可设置上游和 `forceWithLease`。`git.pr.create` 在 `gh` 可用时调用 `gh pr create`，否则在推送后返回 `fallbackCompareUrl`。
+   - 查询和创建 PR 时，将 `ws.baseRef` 解析为分支名。本地父分支保留原名，`origin/main` 对应 `main`。无法确定分支时，默认值和比较链接均为 `null`，创建 PR 须在推送前指定 `baseBranch`。
+   - 工作树差异将已提交的 Git 变更类型和行数与当前本地改动分开列出。冲突检查比较已提交的版本。读取状态或运行 merge-tree 失败时会返回错误。
 
 ### 8.2 交付台 UI 闭环与 WorktreeWizard 修复
 

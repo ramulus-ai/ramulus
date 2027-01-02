@@ -529,6 +529,10 @@ textarea.input.wt-file-input {
   .wt-scope-options {
     max-height: 124px;
   }
+  /* Leave room for the optional two-line install switch above the sticky footer. */
+  .wt-draft-options:has(.wt-scope + .wiz-rows) .wt-scope-options {
+    max-height: 15dvh;
+  }
   .wt-wiz .wiz-body {
     gap: 8px;
   }

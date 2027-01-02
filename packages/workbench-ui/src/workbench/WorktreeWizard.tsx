@@ -128,7 +128,7 @@ function WorktreeWizardBody({ sourceWorkspace, close }: { sourceWorkspace: Works
       sourceWorkspaceId: source.id,
       branch: cleanBranch,
       createBranch: branchMode === "new",
-      ...(branchMode === "new" ? base.input : { baseRef: null }),
+      baseRef: branchMode === "new" ? base.ref : null,
       path: customPath.trim() || null,
       name: effectiveName || null,
       projectId: source.projectId,

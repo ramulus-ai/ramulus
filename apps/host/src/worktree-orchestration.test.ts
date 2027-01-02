@@ -12,6 +12,7 @@ import { createHost, type HostInstance } from "./host.ts";
 import { hostText } from "./i18n.ts";
 import { createApp } from "./server.ts";
 import { createHandoffAdapter, handoffAccount } from "./testing/handoff-account.ts";
+import * as worktree from "./workspace/worktree.ts";
 import { removeGitWorktree } from "./workspace/worktree.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -143,7 +144,10 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
 
     // 4. Diff between primary and track-a
     const diff = await client.worktreeDiff!(workspaceId, wsA);
-    expect(diff.files.map((f) => f.path).sort()).toEqual(["app.ts", "feature-a.ts"]);
+    expect(diff.files.map((f) => [f.path, f.status])).toEqual([
+      ["app.ts", "M"],
+      ["feature-a.ts", "A"],
+    ]);
     expect(diff.patch).toContain("export const version = 2;");
 
     // 5. Zero-side-effect conflict check: Track A into main is clean; Track A vs Track B conflicts on app.ts
@@ -2369,6 +2373,177 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(recoveredOp?.error).toContain("Host restarted");
     expect(repoDir).toBeTruthy();
   }, 20_000);
+
+  it("separates committed changes, live local edits and failed delivery checks", async () => {
+    const { repoDir, client, workspaceId } = await setupHostWithGitRepo();
+    const created = await client.command("worktree.create", {
+      sourceWorkspaceId: workspaceId,
+      branch: "topic",
+      baseRef: "main",
+      createBranch: true,
+      runBootstrap: false,
+      name: null,
+      path: null,
+      projectId: null,
+      grantToCaller: false,
+    });
+    const path = created.result!.path!;
+    const id = created.result!.workspaceId!;
+    git(repoDir, ["config", "status.showUntrackedFiles", "no"]);
+    await worktree.listWorktreesPorcelain(repoDir);
+    writeFileSync(join(path, "pending.txt"), "new");
+    expect(await client.worktreeDiff!(workspaceId, id)).toMatchObject({
+      files: [],
+      targetDirtyFiles: ["pending.txt"],
+    });
+    expect(await client.worktreeCheckConflicts!(id, workspaceId)).toMatchObject({
+      clean: true,
+      sourceDirty: true,
+      targetDirty: false,
+    });
+    const dryRun = await client.command("worktree.sync", {
+      workspaceId: id,
+      fromRef: "missing-branch",
+      strategy: "merge",
+      dryRun: true,
+      leaveConflicts: false,
+    });
+    expect(dryRun.error?.code).toBe("git_conflict_check_failed");
+    expect(readFileSync(join(path, "pending.txt"), "utf8")).toBe("new");
+    git(path, ["rm", "-q", "app.ts"]);
+    writeFileSync(join(path, "new.bin"), Buffer.from([0, 1]));
+    git(path, ["add", "new.bin"]);
+    git(path, ["commit", "-qm", "replace source with binary"]);
+    expect(await client.worktreeDiff!(workspaceId, id, { stat: true })).toMatchObject({
+      files: [
+        { path: "app.ts", status: "D", additions: 0, deletions: 1 },
+        { path: "new.bin", status: "A", additions: null, deletions: null },
+      ],
+      targetDirtyFiles: ["pending.txt"],
+    });
+    await expect(
+      worktree.checkConflictsMergeTree({
+        repoKey: "demo",
+        repoPath: repoDir,
+        sourcePath: join(repoDir, "missing"),
+        sourceRef: "topic",
+        sourceWorkspaceId: id,
+        targetPath: repoDir,
+        targetRef: "main",
+        targetWorkspaceId: workspaceId,
+      }),
+    ).rejects.toMatchObject({ code: "git_status_failed" });
+  }, 60_000);
+
+  it("distinguishes a failed or limited PR lookup from a complete empty list", async () => {
+    const { client, workspaceId } = await setupHostWithGitRepo();
+    const sibling = await client.command("worktree.create", {
+      sourceWorkspaceId: workspaceId,
+      branch: "sibling",
+      createBranch: true,
+      baseRef: "main",
+      path: null,
+      name: null,
+      projectId: null,
+      grantToCaller: false,
+      runBootstrap: false,
+    });
+    const probe = vi.spyOn(worktree, "probeGhCli").mockResolvedValue({ status: "ready", message: null });
+    const list = vi.spyOn(worktree, "listRepoPrsViaGh").mockResolvedValue(null);
+    const refresh = () => client.gitPrStatus!(workspaceId, { refresh: true });
+    try {
+      expect(await refresh()).toMatchObject({ ghStatus: "ready", ghMessage: expect.any(String), pr: null });
+      expect((await client.gitPrStatus!(workspaceId)).ghMessage).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(1);
+      list.mockResolvedValue({ prs: [], complete: false });
+      expect((await refresh()).ghMessage).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(list).toHaveBeenLastCalledWith(expect.any(String));
+      const assess = () => client.gitPrStatus!(workspaceId, { refresh: true, readiness: true });
+      list.mockResolvedValue({ prs: [], complete: true });
+      expect(await assess()).toMatchObject({ ghMessage: null, pr: null });
+      expect(list).toHaveBeenLastCalledWith(expect.any(String), "main");
+      const pr = {
+        number: 41,
+        state: "OPEN" as const,
+        title: "Older change",
+        url: "https://example.invalid/pull/41",
+        headRefName: "main",
+        baseRefName: "release",
+        isDraft: false,
+        headRefOid: "a".repeat(40),
+      };
+      list.mockResolvedValue({ prs: [pr], complete: true });
+      expect(await assess()).toMatchObject({ ghMessage: null, pr });
+      expect(list).toHaveBeenCalledTimes(4);
+      // The branch-specific response must never replace the repo cache, even on the same branch.
+      expect(await client.gitPrStatus!(workspaceId)).toMatchObject({ ghMessage: expect.any(String), pr: null });
+      expect((await client.gitPrStatus!(sibling.result!.workspaceId!)).ghMessage).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(4);
+      list.mockResolvedValue({ prs: [], complete: false });
+      expect((await assess()).ghMessage).toBeTruthy();
+      list.mockResolvedValue({ prs: [], complete: true });
+      expect(await refresh()).toMatchObject({ ghMessage: null, pr: null });
+      expect(list).toHaveBeenLastCalledWith(expect.any(String));
+    } finally {
+      list.mockRestore();
+      probe.mockRestore();
+    }
+  }, 30_000);
+
+  it("uses a branch name for PRs and requires a target before pushing a pinned checkout", async () => {
+    const { root, repoDir, host, client, workspaceId } = await setupHostWithGitRepo();
+    const remote = join(root, "origin.git");
+    git(root, ["clone", "-q", "--bare", repoDir, remote]);
+    git(repoDir, ["remote", "add", "origin", remote]);
+    git(repoDir, ["fetch", "-q", "origin"]);
+    const create = async (branch: string, baseRef: string) => {
+      const result = await client.command("worktree.create", {
+        sourceWorkspaceId: workspaceId,
+        branch,
+        baseRef,
+        createBranch: true,
+        runBootstrap: false,
+        name: null,
+        path: null,
+        projectId: null,
+        grantToCaller: false,
+      });
+      expect(result.status, result.error?.message).toBe("accepted");
+      return result.result!.workspaceId!;
+    };
+    const tracked = await create("topic", "origin/main");
+    const pinned = await create("pinned", git(repoDir, ["rev-parse", "HEAD"]).trim());
+    git(repoDir, ["tag", "v1"]);
+    git(repoDir, ["branch", "origin/local"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/release/v2", "HEAD"]);
+    expect(await worktree.worktreePrBaseBranch(repoDir, "refs/remotes/origin/release/v2")).toBe("release/v2");
+    expect(await worktree.worktreePrBaseBranch(repoDir, "origin/local")).toBe("origin/local");
+    expect(await worktree.worktreePrBaseBranch(repoDir, "v1")).toBeNull();
+    expect(await worktree.worktreePrBaseBranch(repoDir, "HEAD")).toBeNull();
+    const probe = vi.spyOn(worktree, "probeGhCli").mockResolvedValue({ status: "not_installed", message: null });
+    const gh = vi
+      .spyOn(worktree, "createPrViaGh")
+      .mockResolvedValue({ url: "https://example.invalid/pull/1", number: 1 });
+    try {
+      expect((await client.gitPrStatus!(tracked)).defaultBaseBranch).toBe("main");
+      expect(host.repo.workspace(tracked)?.baseRef).toBe("origin/main");
+      const request = { workspaceId: tracked, title: "Test", pushFirst: false };
+      expect((await client.command("git.pr.create", request)).result?.baseBranch).toBe("main");
+      expect(await client.gitPrStatus!(pinned)).toMatchObject({ defaultBaseBranch: null, compareUrl: null });
+      const blocked = await client.command("git.pr.create", { workspaceId: pinned, title: "Test", pushFirst: true });
+      expect(blocked.error?.code).toBe("git_pr_base_required");
+      expect(git(remote, ["branch", "--list", "pinned"])).toBe("");
+      probe.mockResolvedValue({ status: "ready", message: null });
+      await client.command("git.pr.create", { ...request, baseBranch: "origin/main" });
+      expect(gh).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ baseBranch: "main" }));
+      await client.command("git.pr.create", { ...request, workspaceId: pinned, baseBranch: "release/v2" });
+      expect(gh).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ baseBranch: "release/v2" }));
+    } finally {
+      gh.mockRestore();
+      probe.mockRestore();
+    }
+  }, 60_000);
 
   it("supports Phase 2 multi-level stacked worktrees, real ahead/behind & git branches/fetch/push/PR cache, and safe intermediate parent reparenting", async () => {
     const { root, repoDir, host, client, workspaceId } = await setupHostWithGitRepo();

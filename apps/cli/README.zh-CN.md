@@ -318,7 +318,15 @@ ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
 
 ## 创建工作树与扩展检出范围
 
-新开独立分支时，运行 `ramulus worktree create <branch> --from-default --json` 可使用与工作台相同的默认基线。如果存在对应的 `origin` 分支，会在创建前刷新。分支读取或拉取失败时操作停止。要指定版本，请使用 `--from <ref>`。要检出已有分支，请使用 `--existing-branch`。这两种情况都应省略 `--from-default`。未指定基线参数的已有脚本保持原行为。
+使用 `ramulus worktree create <branch> --json` 正常创建工作树。即使来源是稀疏工作树，默认也会完整检出。用 `--from <ref>` 指定基线，或用 `--existing-branch` 检出已有分支。例如，`--from origin/main` 直接使用本地已有的远端跟踪引用。创建时沿用项目原有的初始化规则。
+
+### 实验性工作树工具
+
+每项选择只对本次操作生效。常规创建和列表查询不会刷新远端基线、规划目录、评估准备情况或准备依赖。只有需要刷新默认基线时，才在创建新分支时使用 `--from-default`，并省略 `--from`。分支读取或拉取失败会停止创建。
+
+运行 `ramulus worktree readiness [workspaceId] --json` 可在本地评估工作树。用 `--file <path>` 检查一个受跟踪文件，或重复指定 `--package <importer>` 检查多个 pnpm 项目。加 `--refresh` 还会查询 GitHub，并根据本地已有的基线检查合并冲突。评估不会拉取分支、改变检出范围、安装依赖或运行测试。
+
+分别查看 `data.readiness` 中的五项结果。`minimumUsable` 检查源码是否可用，`complete` 检查当前 HEAD 的受跟踪文件是否完整，`searchable` 判断本地搜索能否覆盖全仓，`developmentReady` 指出开发环境的阻碍，`prReady` 核对本地改动、已保存的基线和已提交的差异。退出码为零表示评估已执行。每项都包含原因 `code` 和状态 `status`，可能为 `ready`、`partial`、`blocked`、`needs_check` 或 `unknown`。尚未完成的测试、评审或 CI 仍需单独验证。
 
 用 `ramulus worktree sparse plan <workspaceId> --package @example/web --path scripts --from main --json` 预览大型仓库的检出范围。只需预览目录时，在指定版本上仅选择 `--path src/api`。核对 `data.commit` 和 `data.paths`。要从该提交创建工作树，运行 `ramulus worktree create <branch> --workspace <workspaceId> --from <data.commit> --sparse-package @example/web --sparse-path scripts --no-bootstrap --json`。创建时，`--path` 设置目标路径。可重复使用 `--sparse-package` 或 `--sparse-path` 扩大选择范围。
 
@@ -326,9 +334,9 @@ ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
 
 用 `worktree sparse inspect` 查看当前范围，用 `worktree sparse add --package <name>` 扩大范围。`worktree sparse set --path <dir>` 会替换目录列表，请为每个要保留的目录重复指定该参数。`worktree sparse set --full` 恢复完整检出。
 
-### 补齐缺失的文件或包
+#### 补齐缺失的文件或包
 
-在非主工作树中构建或测试 pnpm 项目时，选择引用依赖的项目。如果 `apps/web` 引用 `@example/ui`，在分配给当前任务的工作区运行一次以下命令即可。
+需要显式准备 pnpm 项目时，选择引用依赖的包。例如，`apps/web` 引用了 `@example/ui`，可执行以下命令。
 
 ```sh
 ramulus worktree ensure --package apps/web --prepare --json
@@ -336,13 +344,17 @@ ramulus worktree ensure --package apps/web --prepare --json
 
 CLI 会在同一提交上补齐缺少的包目录并离线准备依赖。`data.ready` 为真时，运行原测试或构建。否则查看 `data.reason` 或 `data.issues`，保留本地改动。默认目标为 `RAMULUS_WORKSPACE_ID`，切换目录不会改变它。从原会话操作新工作区时，在 `ensure` 后传入新工作区 ID。
 
-只需要源码时省略 `--prepare`。此时 `data.ready` 只表示所需源码已就绪，依赖链接仍可能缺失。补齐单个文件可用 `ramulus worktree ensure [workspaceId] --file <path> --json`，只有文件被排除在检出范围外时才会添加上级目录，并保留本地删除记录。两种仅补齐源码的用法都不会安装依赖。`data.addedPaths` 列出新增目录。
+按包检查时，`data.targets` 列出实际选中的引用方目录，`data.checkoutMode` 表示检查时的检出模式（`full` 或 `sparse`）。稀疏检出能满足目标包检查时，本地搜索仍可能漏掉其他包。可在仓库根目录用 `git --no-lazy-fetch grep --cached -nIF -e "$QUERY" --` 补查跳过检出的文件。索引结果与本地修改或删除记录冲突时，以本地状态为准。
+
+只需要源码时省略 `--prepare`。检查单个文件用 `ramulus worktree ensure [workspaceId] --file <path> --json`。在完整和稀疏检出中，已落盘的受跟踪普通文件都能通过检查。只有确认文件被排除在检出范围外时才会添加上级目录，并保留本地删除记录。两种仅补齐源码的用法都不会安装依赖。`data.addedPaths` 列出新增目录。
+
+单文件或仅源码检查通过时，`data.readyFor` 为 `source`，依赖准备成功时为 `package_check`，遇阻时为 `null`。包源码检查会核对目录和包清单。开发和提 PR 所需的检查仍需实际运行。
 
 使用 `--prepare` 时，显式传入的 `--command-id <id>` 标识依赖准备操作。若需扩展目录，该操作使用 `<id>-expand` 并单独记录回执。两步都执行时，结果包含 `data.expansionCommandId`。如果扩展后依赖准备报错，请保留 `error.detail.expansionReceipt`。若返回 `worktree_verification_incomplete`，根据 `error.detail` 中已接受的回执复查文件或链接。退出码为 6 时，先用 `error.commandId` 运行 `ramulus receipt get <command-id> --json` 查回执，再决定是否重试。
 
 缺少单个文件时，运行 `ramulus worktree sparse inspect <workspaceId> --file <path> --json`。若状态为 `excluded`，核对 `data.directory` 后执行 `ramulus worktree sparse add <workspaceId> --file <path> --from <data.commit> --json`。请使用相对仓库根目录的路径和完整提交哈希。文件出现后再运行原测试。
 
-### 准备 pnpm 依赖
+#### 准备 pnpm 依赖
 
 只读命令 `ramulus worktree deps check [workspaceId] --package @example/web --json` 检查输入和本地链接，无法验证第三方依赖。
 
@@ -353,6 +365,12 @@ CLI 会在同一提交上补齐缺少的包目录并离线准备依赖。`data.r
 即使退出码为 0 也要查看 JSON。若 `data.status` 为 `review_required`，请查看 `data.reason` 并保留已有依赖。依赖无需改动就通过检查时，`data.preparation` 为 `reused`。安装或修复后通过检查时，该字段为 `prepared`。只有修复成功时才会返回 `data.repairedLinks`，表示补齐的链接数。无论是哪种成功结果，都请重新运行引用方的测试或构建。退出码为 6 时，先找回原回执再决定是否重试。
 
 只有操作员可以用 `ramulus worktree deps install <workspaceId> --package @example/web --from <full-commit> [--offline] [--ignore-scripts] --json` 启动常规安装。先核对检查结果中的 `data.install.command`。常规安装可能下载包并运行脚本，不改变初始化信任设置。用 `ramulus terminal wait <terminalId> --exit --json` 确认 `data.exited` 为真且 `data.exitCode` 为零，再复查链接并运行包测试。
+
+### 核对 PR 目标
+
+`ramulus git pr status [workspaceId] --json` 在 `data.defaultBaseBranch` 中返回建议的 GitHub 目标分支。从 `origin/main` 创建时，目标为 `main`。本地父分支会保留原名。无法从检出版本唯一确定分支时，默认值和比较链接都为 `null`。此时请为 `ramulus git pr create` 指定 `--base <branch>`，否则命令会在推送前返回 `git_pr_base_required`。请分别核对已提交的差异、本地改动、CI 和评审状态。
+
+`git pr status --refresh` 刷新仓库的 PR 列表，最多返回 100 个 PR。若 `data.pr` 为 `null` 且存在 `data.ghMessage`，则结果仍不确定。只有实验性命令 `worktree readiness --refresh` 会单独查询当前分支和提交 ID。
 
 ## 接续会话
 

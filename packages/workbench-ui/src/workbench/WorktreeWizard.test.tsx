@@ -98,7 +98,9 @@ async function setup(readBranches?: () => Promise<GitBranchListResult>) {
           onClick={() => {
             const menu = workspaceMenuItems(api, { ...source, worktree: true, primary: false });
             const sub = menu.find((item) => item.label === "Git & Worktree")?.submenu;
-            const expand = Array.isArray(sub) ? sub.find((item) => item.label === "Expand checkout") : null;
+            const expand = Array.isArray(sub)
+              ? sub.find((item) => item.label === "Expand checkout (Experimental)")
+              : null;
             expect(expand?.disabled).toBeFalsy();
             expand?.run?.();
           }}
@@ -136,7 +138,7 @@ async function mount(readBranches?: () => Promise<GitBranchListResult>) {
   const openOptions = async () => {
     fireEvent.click(advanced);
     await waitFor(() => expect(disclosure.open).toBe(true));
-    return screen.findByRole("switch", { name: "Selective checkout" });
+    return screen.findByRole("switch", { name: "Selective checkout (Experimental)" });
   };
   return { source, advanced, disclosure, openOptions, submit, command, choices, preview, client };
 }
@@ -357,13 +359,13 @@ describe("Worktree wizard expansion", () => {
       error: null,
       result: { workspaceId: source.id, commit, status: "review_required", reason: "cache_miss" },
     }));
-    fireEvent.click(screen.getByRole("button", { name: "Install dependencies" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install dependencies (Experimental)" }));
     await screen.findByText("Some packages need to be downloaded.");
     expect(command).toHaveBeenNthCalledWith(2, "worktree.deps.prepare", target, expect.any(String));
-    expect(screen.queryByRole("dialog", { name: "Install dependencies" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Install dependencies (Experimental)" })).toBeNull();
     expect(check).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "Install dependencies" }));
-    const confirm = within(await screen.findByRole("dialog", { name: "Install dependencies" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install dependencies (Experimental)" }));
+    const confirm = within(await screen.findByRole("dialog", { name: "Install dependencies (Experimental)" }));
     expect(confirm.getByText(recipe.command)).toBeTruthy();
     expect(command).toHaveBeenCalledTimes(2);
     command.mockImplementationOnce(async (_t, _i, id) => ({
@@ -376,7 +378,7 @@ describe("Worktree wizard expansion", () => {
     client.streamTerminal = async function* () {
       yield { type: "exit", exitCode: 0 };
     };
-    fireEvent.click(confirm.getByRole("button", { name: "Install dependencies" }));
+    fireEvent.click(confirm.getByRole("button", { name: "Install dependencies (Experimental)" }));
     await screen.findByText("Local dependency links verified.");
     expect(command).toHaveBeenCalledTimes(3);
     expect(command).toHaveBeenNthCalledWith(
@@ -395,7 +397,7 @@ describe("Worktree wizard expansion", () => {
     await select();
     fireEvent.click(await screen.findByRole("button", { name: "Check dependencies" }));
     await screen.findByText("Local dependency links verified.");
-    expect(screen.queryByText("Install dependencies")).toBeNull();
+    expect(screen.queryByText("Install dependencies (Experimental)")).toBeNull();
     expect(command).not.toHaveBeenCalled();
   });
   it("does not send an add for a plain folder that is already covered", async () => {
@@ -564,7 +566,7 @@ describe("Worktree wizard expansion", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     await screen.findByText("pnpm-lock.yaml");
     expect(command).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText("Install dependencies")).toBeNull();
+    expect(screen.queryByText("Install dependencies (Experimental)")).toBeNull();
   });
 });
 
@@ -604,9 +606,9 @@ describe("Worktree wizard", () => {
         result: { workspaceId: (input as { workspaceId: string }).workspaceId, status, commit },
       };
     });
-    fireEvent.click(screen.getByRole("button", { name: "Install dependencies" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install dependencies (Experimental)" }));
     await screen.findByText("Installing dependencies…");
-    expect(screen.queryByRole("dialog", { name: "Install dependencies" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Install dependencies (Experimental)" })).toBeNull();
     expect(launch.disabled).toBe(true);
     expect(command).toHaveBeenCalledWith(
       "worktree.deps.prepare",
@@ -652,31 +654,28 @@ describe("Worktree wizard", () => {
     await screen.findByText("From origin/trunk");
     fireEvent.click(submit);
     await screen.findByText("Worktree created");
-    expect(command.mock.calls.find(([kind]) => kind === "worktree.create")?.[1]).toMatchObject({
-      baseRef: "origin/trunk",
-      refreshBase: true,
-    });
+    const input = command.mock.calls.find(([kind]) => kind === "worktree.create")?.[1];
+    expect(input).toMatchObject({ baseRef: "origin/trunk" });
+    expect(input).not.toHaveProperty("refreshBase");
     expect(choices).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["origin/main~1", false],
-    ["origin/main@{yesterday}", false],
-    ["origin/release/v2", true],
-  ] as const)("preserves an explicit %s when branch discovery fails", async (ref, refresh) => {
-    const { openOptions, submit, command } = await mount(async () => {
-      throw new Error("Failed to read the branch list");
-    });
-    await screen.findByText("Couldn’t load the default branch.");
-    await openOptions();
-    fireEvent.change(screen.getByRole("textbox", { name: "Base branch or ref" }), { target: { value: ref } });
-    fireEvent.click(submit);
-    await screen.findByText("Worktree created");
-    const input = command.mock.calls.find(([kind]) => kind === "worktree.create")?.[1];
-    expect(input).toMatchObject({ baseRef: ref });
-    if (refresh) expect(input).toHaveProperty("refreshBase", true);
-    else expect(input).not.toHaveProperty("refreshBase");
-  });
+  it.each(["origin/main~1", "origin/main@{yesterday}", "origin/release/v2"])(
+    "uses the local ref %s without fetching when branch discovery fails",
+    async (ref) => {
+      const { openOptions, submit, command } = await mount(async () => {
+        throw new Error("Failed to read the branch list");
+      });
+      await screen.findByText("Couldn’t load the default branch.");
+      await openOptions();
+      fireEvent.change(screen.getByRole("textbox", { name: "Base branch or ref" }), { target: { value: ref } });
+      fireEvent.click(submit);
+      await screen.findByText("Worktree created");
+      const input = command.mock.calls.find(([kind]) => kind === "worktree.create")?.[1];
+      expect(input).toMatchObject({ baseRef: ref });
+      expect(input).not.toHaveProperty("refreshBase");
+    },
+  );
 
   it("preserves a local default branch whose name begins with origin/", async () => {
     const { submit, command } = await mount(async () =>
@@ -705,7 +704,7 @@ describe("Worktree wizard", () => {
     await screen.findByText("Worktree created");
     const input = command.mock.calls.find(([kind]) => kind === "worktree.create")?.[1];
     expect(input).toMatchObject({ branch: "feat/picker" });
-    for (const field of ["sparsePackages", "sparsePaths", "expectedSparseCommit", "runBootstrap"])
+    for (const field of ["sparsePackages", "sparsePaths", "expectedSparseCommit", "runBootstrap", "refreshBase"])
       expect(input).not.toHaveProperty(field);
   });
   it("previews the chosen directories and never sends a stale plan after a failed edit", async () => {

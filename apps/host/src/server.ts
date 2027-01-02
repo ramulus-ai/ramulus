@@ -6185,6 +6185,28 @@ export function createApp(
     return c.json(list.filter((entry) => !entry.workspaceId || allowedWorkspace(c, host, entry.workspaceId)));
   });
 
+  app.get("/api/workspaces/:id/worktree-readiness", async (c) => {
+    const id = c.req.param("id");
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    const files = z
+      .array(WorktreeSparseFilePath)
+      .max(1)
+      .safeParse(c.req.queries("file") ?? []);
+    const packages = z
+      .array(WorktreeSparsePath)
+      .max(128)
+      .safeParse(c.req.queries("package") ?? []);
+    if (!files.success || !packages.success || (files.data.length && packages.data.length))
+      return fail(c, 400, "invalid_sparse_selection", "Provide one repository-relative file or package names");
+    const options = {
+      ...(files.data[0] ? { file: files.data[0] } : {}),
+      packages: packages.data,
+      checkConflicts: c.req.query("checkConflicts") === "1",
+    };
+    c.header("cache-control", "no-store");
+    return c.json(await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.readiness(id, options)));
+  });
+
   app.get("/api/workspaces/:id/sparse-checkout", async (c) => {
     const id = c.req.param("id");
     if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
@@ -6267,7 +6289,12 @@ export function createApp(
     if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
     const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
     return c.json(
-      await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.getPrStatus(id, { forceRefresh: refresh })),
+      await withGitAbortSignal(c.req.raw.signal, () =>
+        host.worktrees.getPrStatus(id, {
+          forceRefresh: refresh,
+          readiness: refresh && c.req.query("readiness") === "1",
+        }),
+      ),
     );
   });
 

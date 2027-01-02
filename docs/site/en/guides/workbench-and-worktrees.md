@@ -31,34 +31,44 @@ Running two coding Agents inside the same checkout causes index locks, conflicti
 
 ### Large repositories
 
-Open the Workspace menu and choose **Git & Worktree → New Worktree**. Enter a new branch name or select an existing branch, then choose **Create Worktree**. From a full checkout, the new Worktree includes the whole repository by default. If the current Workspace uses selective checkout, Git may carry over its folder selection.
+Open the Workspace menu and choose **Git & Worktree → New Worktree**. Enter a new branch name or select an existing branch, then choose **Create Worktree**. The new Worktree includes all tracked files by default, even when the current Workspace uses selective checkout.
 
-New branches start from the repository’s default branch, preferably `origin/main` if `main` is the default. Creating refreshes the selected `origin` branch. If the remote is unavailable, retry or choose a local branch in **Advanced options**. When the commit changes after preview, review the folders again.
+For new branches, Ramulus prefers the existing remote-tracking default, such as `origin/main`. Creation uses the local ref without fetching. Your usual project setup still applies.
 
-To work on one package, open **Advanced options → Selective checkout**. Search for the package or enter a folder. Expand the folder count to see included local dependencies. Closing the options keeps your choices. Selective checkout skips setup and file copies.
+**Starting an Agent?** Choose **New Worktree** in the draft. Leave the branch name blank for automatic naming. Sending the first message creates the Worktree. If the outcome is uncertain, choose **Check state** to recover the receipt before sending again.
 
-**Starting an Agent?** In a new draft, choose **New Worktree** and leave the branch name blank for automatic naming. Open **Advanced options** to choose a base, bring local edits or limit the checkout. **Save** updates the draft. Sending the first message creates the Worktree. If you reload first, the branch and scope stay selected. Choose **Copy edits** or **Move edits** again if you still want to bring local edits.
+For a full checkout from a known base in the CLI, set `BASE_WS` to the source Workspace ID and run the following command. Omit `--from` to keep the CLI’s usual base.
 
-For supported pnpm packages, an Agent with write access can prepare dependencies when needed. To do this earlier, choose **Install dependencies** after creation or enable **Install dependencies before starting the Agent** in the draft. Enable it again if you reload before sending.
+```sh
+ramulus worktree create feat/web --workspace "$BASE_WS" --from origin/main --json
+```
+
+### Experimental Worktree tools
+
+These tools are off by default. A large repository or missing dependency never enables them. Choose only the operation you need. Asking an Agent for a readiness check leaves the checkout and dependencies unchanged.
+
+To limit the checkout, open **Advanced options → Selective checkout (Experimental)**. Pick a package or folder and review included local dependencies. The wizard skips setup and file copies for a selective checkout. In an Agent draft, choose **Save**. After a reload, review and save the folders again. Switching back to the current workspace clears the selection, installation and carry choices.
+
+For supported pnpm projects, choose **Install dependencies (Experimental)** after creation or enable **Install dependencies before starting the Agent (Experimental)** in the draft. Enable it again if you reload before sending.
 
 Ramulus reuses dependencies that pass its checks. In pnpm 10’s isolated layout it can restore missing links to direct workspace and third-party dependencies already on disk. It checks all proposed links first and never replaces a file or link. Only a fresh install runs pnpm, offline from the local cache with scripts disabled. Preparation needs no extra confirmation.
 
 If a package is missing from the cache, you can review a regular install that may download packages or run scripts. In a draft you can also choose **Continue without installing**. Send the draft again after either choice.
 
-If creation is unconfirmed, choose **Check state**. When the recovered branch appears as the target, review the draft and send it. Checking the result does not start an Agent.
+#### CLI workflow
 
-### CLI workflow
+To explicitly refresh the default branch before creating a new Worktree, replace `--from origin/main` with `--from-default`. If the fetch fails, creation stops.
 
-Set `BASE_WS` to the repository root’s Workspace ID. This example starts a branch from the default branch and selects the web package, its local dependencies and shared scripts.
+For a selective checkout from a local ref, specify the desired packages and directories.
 
 ```sh
-ramulus worktree create feat/web --workspace "$BASE_WS" --from-default \
+ramulus worktree create feat/web --workspace "$BASE_WS" --from origin/main \
   --sparse-package @example/web --sparse-path scripts --no-bootstrap --json
 ```
 
-Repeat `--sparse-package` or `--sparse-path` for more packages or folders. These selectors also work with `--new-worktree` on transfer, delegate and handoff. On creation, `--path` sets the destination. Git includes direct files in the root and ancestor folders. `--no-bootstrap` skips setup and file copies.
+This selects the web package, its local dependencies and shared scripts. Repeat either selector for more packages or folders. The same selectors work with `--new-worktree` on transfer, delegate and handoff. On creation, `--path` sets the destination. Git includes direct files in the root and ancestor folders. `--no-bootstrap` skips setup and file copies.
 
-For a preview at a specific revision, use `ramulus worktree sparse plan "$BASE_WS" --from <ref> --package @example/web --path scripts --json`. Review `data.paths` and replace `--from-default` with `--from <full-commit>` using `data.commit` to create from that revision. For a directory-only preview, omit `--package @example/web`.
+For a preview at a specific revision, use `ramulus worktree sparse plan "$BASE_WS" --from <ref> --package @example/web --path scripts --json`. Review `data.paths` and replace `--from origin/main` with `--from <full-commit>` using `data.commit` to create from that revision. For a directory-only preview, omit `--package @example/web`.
 
 Set `TARGET_WS` to the new `data.workspaceId`. Select the project you want to test or build. If `@example/web` imports `@example/core`, choose `@example/web`. The same command adds any missing package folders and prepares dependencies offline.
 
@@ -66,15 +76,19 @@ Set `TARGET_WS` to the new `data.workspaceId`. Select the project you want to te
 ramulus worktree ensure "$TARGET_WS" --package @example/web --prepare --json
 ```
 
-When `data.ready` is true, run the test or build in the `data.path` returned by creation. Otherwise check `data.reason` or `data.issues` and preserve local changes. For source only, omit `--prepare`. In that case `data.ready` covers just the requested sources.
+When `data.ready` is true, run the test or build in the `data.path` returned by creation. Otherwise check `data.reason` or `data.issues` and preserve local changes. For source only, omit `--prepare`. Check `data.readyFor` to distinguish available sources (`source`) from a package ready to test (`package_check`).
 
-### Check pnpm workspace links
+To see what you can do now, run `ramulus worktree readiness "$TARGET_WS" --package apps/web`. It checks source, checkout, search, development and PR requirements without installing anything. Add `--refresh` to check conflicts and GitHub.
+
+If `data.checkoutMode` is `sparse`, local search can miss files. The Agent can check skipped files in the Git index while respecting your edits and deletions. Before opening a PR, verify the test results, committed changes and target branch. A Worktree based on `origin/main` targets `main`.
+
+#### Check pnpm workspace links
 
 Use `ramulus worktree deps check "$TARGET_WS" --package @example/web --json` for a read-only check. Inspect `data.issues` for changed files or unexpected links. Local links alone cannot tell you whether all dependencies work.
 
 If a regular install is needed, an operator can review `data.install.command` and use `ramulus worktree deps install "$TARGET_WS" --package @example/web --from <full-commit> --json` with the checked `data.commit`. This leaves bootstrap trust unchanged. Pass the returned `data.terminalId` to `ramulus terminal wait <terminalId> --exit --json`. Check for a zero exit code, then recheck links and run the test.
 
-### Change the checkout scope
+#### Change the checkout scope
 
 In the existing Worktree’s menu, choose **Git & Worktree → Expand checkout**. Select a package or enter a folder. Open the new folder count to see only what will be added, including local dependencies. Choose **Add folders** to keep working on the same branch with your edits and chat intact. If the commit or current folders change, review the retained selection again. If the result is uncertain, choose **Check state** first.
 

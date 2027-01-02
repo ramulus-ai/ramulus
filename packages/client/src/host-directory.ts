@@ -8031,6 +8031,16 @@ export function createHostDirectoryStore(
         activeAgents: wt.activeAgents.map((a) => ({ ...a, id: scoped(source, a.id) })),
       }));
     },
+    async worktreeReadiness(id, options) {
+      const { entry, value } = route(id);
+      if (!entry.store.client.worktreeReadiness)
+        throw new HostRequestError(
+          404,
+          "worktree_readiness_unavailable",
+          "Worktree readiness is unavailable on this Host",
+        );
+      return entry.store.client.worktreeReadiness(value, options);
+    },
     async workspaceSparseCheckout(id, signal): Promise<WorktreeSparseCheckout> {
       const { entry, value } = route(id);
       if (!entry.store.client.workspaceSparseCheckout) {
