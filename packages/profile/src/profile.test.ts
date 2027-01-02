@@ -1014,7 +1014,8 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(l0).toContain("companion publish receipt --id <opId>");
     expect(l0).toContain("ramulus-browser");
     expect(l0).toContain("Visual replies (GenUI");
-    expect(l0).toContain("plugin tools --workspace <id> --json");
+    expect(l0).toContain('"$RAMULUS_CLI_BIN" plugin tools --workspace <id> --json');
+    expect(l0).toContain("plugin capabilities");
   });
 
   it("avoids Companion plugin advice when the built-in guide is disabled or replaced", () => {

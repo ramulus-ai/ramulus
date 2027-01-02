@@ -551,7 +551,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const companionPluginHint =
     options.scenario === "companion" && enabledBuiltinSet?.has("ramulus-plugin")
       ? options.companionRole === "main"
-        ? "- Trusted plugin tasks within grants → `ramulus-plugin`. `workspace list --json` → `plugin tools --workspace <id> --json`."
+        ? '- For trusted plugin requests, read `ramulus-plugin`. Run `workspace list --json` → `"$RAMULUS_CLI_BIN" plugin tools --workspace <id> --json` before reporting missing tools. For creation check `plugin capabilities` even if the list is empty.'
         : options.companionRole === "worker"
           ? "- With assigned `workspaceRef` only, inspect via `ramulus-plugin` and `plugin tools --workspace <id> --json`. Never invoke or edit."
           : null
