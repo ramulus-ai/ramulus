@@ -111,7 +111,23 @@ async function readPublicPolicy(publicKey) {
     redirect: "error",
     signal: AbortSignal.timeout(15000),
   });
-  return acceptReleasePolicy(await verifiedResponse(response, publicKey));
+  const verified = await verifiedResponse(response, publicKey);
+  const expiresAt = policyExpiry(verified.policy);
+  if (expiresAt <= Date.now())
+    throw Error(
+      `Stale release policy revision ${verified.policy.revision} expired at ${new Date(expiresAt).toISOString()}`,
+    );
+  return acceptReleasePolicy(verified);
+}
+
+export async function checkDistributionPolicy(publicKey = RELEASE_POLICY_PUBLIC_KEY) {
+  const { policy } = await readPublicPolicy(publicKey);
+  const expiresAt = policyExpiry(policy);
+  if (expiresAt - Date.now() <= 48 * hour)
+    throw Error(
+      `Release policy revision ${policy.revision} expires within 48 hours at ${new Date(expiresAt).toISOString()}`,
+    );
+  return { revision: policy.revision, expiresAt };
 }
 
 // Renewals advance the live revision without rewriting the reviewed file in Git.
@@ -213,6 +229,9 @@ if (import.meta.main) {
       prefetch: values.prefetch,
     });
     console.log(JSON.stringify(result, null, 2));
+  } else if (process.argv[2] === "preflight") {
+    const { revision, expiresAt } = await checkDistributionPolicy();
+    report(`Verified policy revision ${revision}. Expires ${new Date(expiresAt).toISOString()}.`);
   } else if (process.argv[2] === "check") {
     const { next, expiresAt, due, digest } = await inspectRenewal(config);
     report(
@@ -238,6 +257,6 @@ if (import.meta.main) {
   } else if (!process.argv[2]) {
     console.log("Validated release policy revision", config.revision);
   } else {
-    throw Error("Expected check, plan, publish or renew");
+    throw Error("Expected check, preflight, plan, publish or renew");
   }
 }
