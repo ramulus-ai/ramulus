@@ -182,6 +182,24 @@ describe("Tooltip anchors", () => {
 });
 
 describe("OverlayProvider toast lifecycle and stacking", () => {
+  it("withdraws only the aborted action and ignores clicks while it exits", () => {
+    const { api } = mountOverlays();
+    const controller = new AbortController();
+    const run = vi.fn();
+    act(() => {
+      api.toast("Saved");
+      api.toast("Keep syncing", { action: { label: "Enable", run }, signal: controller.signal });
+    });
+    const button = screen.getByRole("button", { name: "Enable" });
+    act(() => controller.abort());
+    fireEvent.click(button);
+    expect(run).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Enable" })).toBeNull();
+    expect(screen.getByText("Saved")).toBeTruthy();
+    act(() => api.toast("Expired", { signal: controller.signal }));
+    expect(screen.queryByText("Expired")).toBeNull();
+  });
+
   it("refreshes one keyed action toast when it repeats and exposes full detail as a tooltip", () => {
     const { api } = mountOverlays();
     const first = vi.fn();

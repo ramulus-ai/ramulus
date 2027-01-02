@@ -382,7 +382,118 @@
     document.close();
   }
 
+  // The native navigation promise can settle before the separate davsync
+  // read redraws the list, even when a previous visit left rows in the DOM.
+  function waitForSyncList(page) {
+    const list = page.querySelector("#syncList");
+    const settings = page.closest("#view-settings");
+    if (!list || !settings || typeof syncView === "undefined") return false;
+    const ready = () => syncView && !settings.classList.contains("set-wait");
+    if (ready()) return true;
+    return new Promise((resolve) => {
+      const done = () => {
+        observer.disconnect();
+        clearTimeout(timeout);
+        resolve(!!ready());
+      };
+      const observer = new MutationObserver(() => {
+        if (ready()) done();
+      });
+      const timeout = setTimeout(done, 10_000);
+      observer.observe(list, { childList: true });
+      observer.observe(settings, { attributes: true, attributeFilter: ["class"] });
+    });
+  }
+
+  // A frame focus starts a native reload. Magpie protects an open editor
+  // from that reload, so wait to request focus until the editor exists.
+  function focusSync() {
+    if (document.hasFocus()) return;
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timeout);
+        window.removeEventListener("focus", done);
+        resolve();
+      };
+      // A platform may deny focus. Keep the native form usable by touch.
+      const timeout = setTimeout(done, 1000);
+      window.addEventListener("focus", done);
+      port.postMessage({ focusSync: true });
+    });
+  }
+
+  // Magpie's classic app.js exposes these navigation and editor bindings to its
+  // own lazy modules. Keep version-specific access here, inside the sandbox.
+  // Never submit a form or replace a draft. The native paste listener owns
+  // passphrase entry, decryption, the category choices and the preview.
+  async function openSync(setup) {
+    if (typeof window.show !== "function" || typeof window.setSetTab !== "function" || typeof syncOpen !== "string")
+      return false;
+    const page = document.querySelector("#setPage-sync");
+    const settings = page?.closest("#view-settings");
+    if (!settings) return false;
+    if (syncOpen) {
+      if (setup) {
+        port.postMessage({ syncUnavailable: "draft" });
+        return true;
+      }
+      if (page.closest("[hidden]")) return false;
+      page.querySelector(".sync-form")?.scrollIntoView({ block: "nearest" });
+      return true;
+    }
+    if (settings.hidden && !(await window.show("settings"))) return true;
+    const search = document.querySelector("#setQ");
+    if (search?.value) {
+      search.value = "";
+      search.dispatchEvent(new Event("input"));
+    }
+    window.setSetTab("sync", true);
+    await settingsLoad;
+    if (!(await waitForSyncList(page))) return false;
+    if (page.closest("[hidden]")) return !setup;
+    page.scrollIntoView({ block: "start" });
+    if (syncView?.on !== false || typeof window.renderSync !== "function") return !setup;
+    await globalThis.__ramulusImport("./syncfiles.js");
+    if (syncOpen || syncView?.on !== false || page.closest("[hidden]") || typeof window.davForm !== "function")
+      return false;
+    syncOpen = "dav";
+    await window.renderSync();
+    const form = page.querySelector("#syncList .sync-form:has(.sync-peek)");
+    if (!form || form.querySelector(".sync-copy")) return false;
+    if (!setup) return true;
+    await focusSync();
+    if (!form.isConnected || page.closest("[hidden]") || syncOpen !== "dav" || syncView?.on !== false) return false;
+    const data = new DataTransfer();
+    data.setData("text/plain", setup);
+    const accepted = !form.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+    // On small screens native focus alone can leave the field against the bottom bar.
+    const field = document.activeElement;
+    if (accepted && form.contains(field)) {
+      const offset = field.getBoundingClientRect().top - settings.getBoundingClientRect().top;
+      if (offset > settings.clientHeight * 0.75) {
+        settings.scrollBy({ top: offset - settings.clientHeight / 2, behavior: "instant" });
+        // Use the same scroll anchor as Magpie's own jumps into Settings.
+        window.arrived?.(settings);
+      }
+    }
+    return accepted;
+  }
+
+  let openingSync = false;
   port.onmessage = ({ data }) => {
+    if (data.openSync === true) {
+      if (openingSync) return;
+      openingSync = true;
+      void openSync(data.setup)
+        .catch(() => false)
+        .then((opened) => {
+          openingSync = false;
+          if (!opened) port.postMessage({ syncUnavailable: true });
+        });
+      return;
+    }
     if (data.theme) theme = data.theme;
     if (data.shortcuts) shortcuts = data.shortcuts;
     if (data.bundle) {

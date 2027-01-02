@@ -1109,6 +1109,8 @@ export interface UiState {
   magpieDesktopScope: string | null;
   /** The empty state, top bar and Connections share one pending desktop request. */
   magpieOpeningScope: string | null;
+  /** Session-only actions for the mounted native page. Neither accepts data from the caller. */
+  magpieSync: { scope: string; setup: boolean; open: () => void; enableLogin: (() => Promise<void>) | null } | null;
   /** Session-only: open Settings page id. */
   settings: string | null;
   /** Session-only: optional target `data-setting` anchor to scroll & highlight inside Settings. */
@@ -1947,6 +1949,7 @@ type ExcludedUiKeys =
   | "magpieHostKey"
   | "magpieDesktopScope"
   | "magpieOpeningScope"
+  | "magpieSync"
   | "settings"
   | "settingsTarget"
   | "palette"
@@ -2467,6 +2470,7 @@ export function createUiStore(
     magpieHostKey: null,
     magpieDesktopScope: null,
     magpieOpeningScope: null,
+    magpieSync: null,
     settings: null,
     settingsTarget: null,
     palette: null,

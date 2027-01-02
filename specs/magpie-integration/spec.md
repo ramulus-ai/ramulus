@@ -20,6 +20,12 @@ The user can open Settings → Sync and backup in the embedded page. Connections
 
 Magpie owns Sync storage, passphrases, selected categories, conflicts and writes. Ramulus does not implement a Sync backend, store a passphrase or read encrypted Sync files.
 
+For an unconfigured target, a user with full management access to both Hosts can explicitly transfer a running source's native sealed setup to the target editor. The target's native UI owns unlocking, preview and confirmation. Manual configuration remains available.
+
+When signed in, users can connect a previously unpaired Host in the account directory from the source chooser. Explain the full device grant before connecting. Keep the setup transfer a separate explicit choice. Neither sign-in nor a directory refresh may create a grant or export a setup.
+
+For a known automatic schedule, distinguish a temporary gateway, app login item and native service. A local operator can explicitly enable the login item on a supported desktop. Check for a competing service and read back the native result. Respect OS approval and manual schedules. Show service recovery or installation instructions in Connections without starting or registering a service.
+
 ### R05 · Host-scoped local behavior
 
 Each Ramulus Host observes the Magpie installation and Sync state on its own machine. A Host can use the setup that Magpie native Sync has materialized locally.
@@ -65,7 +71,9 @@ All new UI copy is localized for zh-CN, en and system. The destination follows t
 - The Magpie entry is reachable from the standard desktop rail and mobile navigation.
 - A supported running installation opens inline. The user can navigate its native settings, open Remote Magpie, and return from Connections without losing the selected page.
 - A configured native Sync backend is represented as a Host-scoped Magpie observation.
-- Sync-off and Sync-unknown states retain the native setup instructions and leave local Agent use available.
+- Sync-off and Sync-unknown states retain a path to native setup and leave local Agent use available.
+- A cancelled, expired, disconnected or replaced selection cannot deliver a pending setup. The editor preserves existing drafts and configured targets.
+- The first sync requires a native save. Incorrect passphrases and preview alone leave the target unconfigured. Subsequent syncs follow Magpie's own schedule.
 - A user can add a direct Remote Magpie endpoint through the existing credential flow.
 - Two or more Ramulus Hosts can each show their own Magpie state without sharing Ramulus credentials.
 - A saved Remote Magpie credential can be selected in the existing binding flow for compatible executors.

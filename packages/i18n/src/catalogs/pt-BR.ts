@@ -776,7 +776,41 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "magpie.openFailed": "Não foi possível confirmar a inicialização. Verifique o Magpie neste Host.",
   "magpie.recheck": "Verificar novamente",
   "magpie.installGuide": "Obter o Magpie",
+  "magpie.syncShort": "Sincronizar",
   "magpie.sync": "Sincronização e backup",
+  "magpie.setupSync": "Configurar sincronização",
+  "magpie.manageSync": "Gerenciar sincronização",
+  "magpie.joinSync": "Com qual Host você quer sincronizar {host}?",
+  "magpie.joinHint":
+    "Escolha um Host já sincronizado. O Magpie enviará a configuração criptografada. Digite a mesma frase secreta e confira as alterações antes de ativar a sincronização.",
+  "magpie.manualSync": "Configurar à mão",
+  "magpie.useSetup": "Usar configuração",
+  "magpie.syncSourceNotReady":
+    "Inicie o Magpie no Host de origem e confirme se a sincronização foi concluída antes de tentar novamente.",
+  "magpie.syncDraft":
+    "Seu rascunho foi mantido. Feche o formulário aberto no Magpie antes de importar as configurações de sincronização.",
+  "magpie.syncUnavailable":
+    "Não foi possível abrir ou importar a configuração. Verifique a conexão ou continue no Magpie em Configurações → Sincronização e backup.",
+  "magpie.connectHint":
+    "A conexão dá a este dispositivo controle total do outro host. Você confirmará a sincronização separadamente.",
+  "magpie.connectFailed": "Não foi possível confirmar a conexão. Confira os hosts nas configurações e tente novamente.",
+  "magpie.loginGuide": "Inicie o Magpie ao entrar para continuar sincronizando após sair desta página.",
+  "magpie.syncManualOnly":
+    "Sincronização automática desativada. Escolha um intervalo em Sincronização e backup para retomá-la.",
+  "magpie.loginEnable": "Iniciar ao entrar",
+  "magpie.loginNext": "O Magpie será iniciado no próximo login. Abra o app agora para continuar sincronizando.",
+  "magpie.loginOn": "O Magpie está configurado para iniciar ao entrar.",
+  "magpie.loginApproval":
+    "Permita o Magpie em Ajustes do Sistema → Geral → Itens de Início → Permitir em Segundo Plano.",
+  "magpie.loginUnknown": "Não foi possível confirmar a inicialização. Confira a opção de abrir ao entrar no Magpie.",
+  "magpie.serviceGuide":
+    "Para usar o serviço em segundo plano, feche esta página, aguarde a parada do gateway e execute o comando no host. Escolha só um modo de inicialização.",
+  "magpie.serviceOn": "O serviço Magpie está em execução e inicia ao ligar o computador ou entrar.",
+  "magpie.serviceStopped": "Serviço parado. Inicie no host quando a porta do gateway estiver livre.",
+  "magpie.serviceManual": "O serviço está em execução sem início automático. Confira no host.",
+  "magpie.serviceCheck": "Início automático do serviço ativado. Confira o processo do gateway no host.",
+  "magpie.syncBackground":
+    "As configurações foram salvas. Mantenha o aplicativo ou o serviço do Magpie em execução para sincronizar automaticamente após sair desta página.",
   "magpie.syncGuide":
     "Para sincronizar as configurações, abra o Magpie em cada computador e acesse Configurações → Sincronização e backup.",
   "magpie.syncStatus.off": "Desativada",

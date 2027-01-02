@@ -108,6 +108,8 @@ interface DialogOptions {
 interface ToastOptions {
   kind?: "ok" | "err" | "info";
   action?: { label: string; run: () => void };
+  /** Withdraw a transient action when its owning view or operation expires. */
+  signal?: AbortSignal;
   ms?: number;
   /** Full detail (for example an absolute path) exposed as the message tooltip while the visible copy stays short. */
   detail?: string;
@@ -2130,6 +2132,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
           o.signal?.addEventListener("abort", cancel, { once: true });
         }),
       toast: (rawMsg, opts = {}) => {
+        if (opts.signal?.aborted) return;
         const msg = opts.kind === "err" ? formatUserError(rawMsg) : rawMsg;
         const defaultMs = opts.action ? TOAST_MS_ACTION : opts.kind === "err" ? TOAST_MS_ERROR : TOAST_MS_DEFAULT;
         const ms = opts.ms ?? defaultMs;
@@ -2722,6 +2725,14 @@ function ToastView({
   }, [onMeasure, toast.id, toast.leaving]);
 
   const { msg, opts, ms } = toast;
+  useEffect(() => {
+    const signal = opts.signal;
+    if (!signal || toast.leaving) return;
+    const withdraw = () => dismiss();
+    if (signal.aborted) return withdraw();
+    signal.addEventListener("abort", withdraw, { once: true });
+    return () => signal.removeEventListener("abort", withdraw);
+  }, [opts.signal, toast.leaving, dismiss]);
   const kind = opts.kind ?? "info";
   const phase = toast.leaving ? "leaving" : entered ? "open" : "entering";
   const showLife = !toast.leaving && depth === 0 && ms > 0;
@@ -2846,7 +2857,7 @@ function ToastView({
               tabIndex={toast.leaving ? -1 : undefined}
               onClick={() => {
                 dismiss("dismiss");
-                opts.action?.run();
+                if (!opts.signal?.aborted) opts.action?.run();
               }}
             >
               {opts.action.label}

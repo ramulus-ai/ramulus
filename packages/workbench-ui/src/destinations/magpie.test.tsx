@@ -5,13 +5,14 @@ import {
   type HostSourceSummary,
   type VaultClient,
 } from "@ramulus/client";
-import type { HostCredential, MagpieObservation } from "@ramulus/core";
+import type { CloudHostDirectoryEntry, HostCredential, MagpieObservation } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
+import { broadcastCloudAuthUpdated, setCloudDirectoryHostsSnapshot } from "../model/use-cloud-account.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { createUiStore, DESTS, UiContext } from "../state/ui-store.ts";
@@ -47,7 +48,7 @@ const credential: HostCredential = {
   updatedAt: 1,
 };
 
-function mount(hidden = false, embed = false, initial: MagpieObservation["state"] = "healthy") {
+function mount(hidden = false, embed = false, initial: MagpieObservation["state"] = "healthy", account = false) {
   const base = createFixtureClient({ script: false, latencyMs: 0 });
   const store = createHostStore(base, { treeCacheKey: null });
   const ui = createUiStore(null);
@@ -59,7 +60,7 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
       mode: "auto",
       observations: [],
       observedAt: null,
-      authorization: null,
+      authorization: index ? { device: "test", expiresAt: Date.now() + 600_000, scope: "full", workspaces: 1 } : null,
       error: null,
       key,
       reference: key,
@@ -87,7 +88,9 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
   const open = vi.fn(async () => ({ state: "requested" as const, guide: null }));
   const officeCreate = vi.fn();
   const vault = { create, verify, remove } as unknown as VaultClient;
-  const home = { ...base, magpie: { status: homeStatus }, vault };
+  const homeWeb = vi.fn(async () => ({ id: crypto.randomUUID(), bundle: "other", boot: "other" }));
+  const homeRequest = vi.fn();
+  const home = { ...base, magpie: { status: homeStatus, web: homeWeb, request: homeRequest }, vault };
   const web = vi.fn(async () => ({ id: crypto.randomUUID(), bundle: "bundle", boot: "boot" }));
   const request = vi.fn();
   const office = {
@@ -103,13 +106,50 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
   };
   Object.assign(store, { directory, getState: () => state });
   const openSettings = vi.fn();
+  const pairCloudHost = vi.fn(async (entry: CloudHostDirectoryEntry) => {
+    const remote: HostSourceSummary = {
+      ...sources[1]!,
+      enabled: true,
+      key: entry.hostId,
+      name: entry.name,
+      publicKey: entry.hostPublicKey,
+      host: {
+        id: entry.hostId,
+        name: entry.name,
+        dataEpoch: entry.dataEpoch,
+        status: "online",
+        version: "1",
+        kind: "remote",
+      },
+    };
+    sources.push(remote);
+    return remote.key;
+  });
+  if (account) {
+    sources[1]!.key = "elsewhere";
+    sources[1]!.enabled = false;
+  }
 
   function Inner() {
     const api = createShellApi({
       ui,
       host: store,
       overlays: useOverlays(),
-      platform: { kind: "desktop" },
+      platform: {
+        kind: "desktop",
+        ...(account && {
+          remoteHosts: {
+            inspect: vi.fn(),
+            pair: vi.fn(),
+            pending: () => null,
+            pendingRotation: () => null,
+            resume: vi.fn(),
+            discardPending: vi.fn(),
+            rotate: vi.fn(),
+            pairCloudHost,
+          },
+        }),
+      },
       dests: { workbench: workbenchDest(), magpie: magpieDestination } as ShellApi["dests"],
       t: (k, values) => translate(i18n, k, values),
       actions: createWorkbenchActions,
@@ -141,12 +181,15 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
   };
   return {
     base,
+    pairCloudHost,
     store,
     ui,
     officeStatus,
     web,
     request,
     homeStatus,
+    homeWeb,
+    homeRequest,
     create,
     officeCreate,
     open,
@@ -159,6 +202,464 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
 }
 
 afterEach(cleanup);
+
+async function attachSyncFrame() {
+  const frame = (await screen.findByTitle("Magpie")) as HTMLIFrameElement;
+  const channel = frame.getAttribute("srcdoc")?.match(/data-channel="([^"]+)"/)?.[1];
+  const postMessage = vi.fn();
+  const port = { postMessage, close: vi.fn() } as unknown as MessagePort;
+  window.dispatchEvent(
+    new MessageEvent("message", { source: frame.contentWindow, origin: "null", data: channel, ports: [port] }),
+  );
+  await waitFor(() => expect(postMessage).toHaveBeenCalledOnce());
+  const send = (data: unknown) => port.onmessage?.(new MessageEvent("message", { data }));
+  send({ loaded: true });
+  const setup = await screen.findByRole("button", { name: "Set up sync" });
+  postMessage.mockClear();
+  return { postMessage, setup, send, frame };
+}
+
+const synced: MagpieObservation = { ...observation, canEmbed: true, sync: { state: "synced", provider: "WebDAV" } };
+const sealed = { status: 200, base64: btoa(JSON.stringify({ text: "magpie-sync:demo_only" })) };
+
+function publishDirectory(online = true, owner = "test-user") {
+  const now = Date.now();
+  const entry: CloudHostDirectoryEntry = {
+    hostId: "home",
+    hostPublicKey: "K".repeat(43),
+    dataEpoch: "test-epoch",
+    name: "Studio Mac",
+    platform: "darwin",
+    version: "1.0.0",
+    online,
+    boundAt: now,
+    lastSeenAt: now,
+    relayEdge: null,
+    routes: [{ kind: "lan", origin: "http://192.168.1.5:14317" }],
+  };
+  broadcastCloudAuthUpdated({
+    session: {
+      accessToken: "test-access-token",
+      refreshToken: "test-refresh-token",
+      expiresAt: now + 3600000,
+      user: {
+        id: "test-user",
+        email: "test@example.com",
+        emailVerified: true,
+        displayName: "Test",
+        avatarUrl: null,
+        plan: "pro",
+        createdAt: now,
+      },
+      entitlementsJwt: "test.payload.signature",
+      entitlements: {
+        accountId: "test-user",
+        plan: "pro",
+        relayTier: "pro",
+        relayDailyFrameLimit: 1000,
+        maxOnlineHosts: 5,
+        computerLiveRelay: true,
+        largeMediaRelay: true,
+        cloudSync: true,
+        hostedSandbox: true,
+        maxCloudSandboxes: 1,
+        issuedAt: now,
+        expiresAt: now + 86400000,
+        offlineGraceMs: 86400000,
+      },
+    },
+  });
+  setCloudDirectoryHostsSnapshot(
+    [entry, { ...entry, hostId: "office", name: "Local" }, { ...entry, hostId: "elsewhere", name: "Disabled" }],
+    null,
+    owner,
+  );
+  return entry;
+}
+
+describe("Ramulus Account in Magpie", () => {
+  afterEach(() => broadcastCloudAuthUpdated({ session: null }));
+
+  it("connects with the account before offering the independently confirmed setup", async () => {
+    const entry = publishDirectory();
+    const h = mount(false, true, "healthy", true);
+    try {
+      h.homeStatus.mockResolvedValue(synced);
+      h.homeRequest.mockResolvedValue(sealed);
+      const { setup, postMessage } = await attachSyncFrame();
+      fireEvent.click(setup);
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getAllByRole("radio")).toHaveLength(1);
+      expect(dialog.getByRole("radio", { name: /Studio Mac/ }).getAttribute("aria-checked")).toBe("true");
+      expect(dialog.getByText(translate(i18n, "magpie.connectHint"))).toBeTruthy();
+      expect(h.pairCloudHost).not.toHaveBeenCalled();
+      expect(h.homeStatus).not.toHaveBeenCalled();
+      fireEvent.click(dialog.getByText("Connect"));
+      await dialog.findByText("WebDAV · Synced");
+      expect(dialog.queryByText("Disabled")).toBeNull();
+      expect(h.pairCloudHost).toHaveBeenCalledWith(entry, "test-access-token", expect.any(String));
+      expect(h.homeRequest).not.toHaveBeenCalled();
+      fireEvent.click(dialog.getByText("Use setup"));
+      await waitFor(() => expect(postMessage).toHaveBeenCalledWith({ openSync: true, setup: "magpie-sync:demo_only" }));
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("only offers a recheck when offline and withdraws the account listing at sign-out", async () => {
+    publishDirectory(false);
+    const h = mount(false, true, "healthy", true);
+    try {
+      fireEvent.click((await attachSyncFrame()).setup);
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByText("Check again")).toBeTruthy();
+      expect(dialog.queryByText("Connect")).toBeNull();
+      act(() => broadcastCloudAuthUpdated({ session: null }));
+      expect(dialog.queryByText("Studio Mac")).toBeNull();
+      expect(dialog.getByText(translate(i18n, "cloudLifecycle.changed"))).toBeTruthy();
+      expect(h.pairCloudHost).not.toHaveBeenCalled();
+      expect(h.homeStatus).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("discards setup if the account changes during export", async () => {
+    publishDirectory();
+    const h = mount(false, true, "healthy", true);
+    try {
+      h.homeStatus.mockResolvedValue(synced);
+      h.homeRequest.mockImplementationOnce(async () => {
+        broadcastCloudAuthUpdated({ session: null });
+        return sealed;
+      });
+      const { setup, postMessage } = await attachSyncFrame();
+      fireEvent.click(setup);
+      const dialog = within(await screen.findByRole("dialog"));
+      fireEvent.click(dialog.getByText("Connect"));
+      await dialog.findByText("WebDAV · Synced");
+      fireEvent.click(dialog.getByText("Use setup"));
+      await dialog.findByText(translate(i18n, "cloudLifecycle.changed"));
+      expect(h.homeRequest).toHaveBeenCalledOnce();
+      expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ openSync: true }));
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("ignores another account's directory", async () => {
+    publishDirectory(true, "someone-else");
+    const h = mount(false, true, "healthy", true);
+    try {
+      const { setup, postMessage } = await attachSyncFrame();
+      fireEvent.click(setup);
+      expect(postMessage).toHaveBeenCalledWith({ openSync: true });
+      expect(h.pairCloudHost).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+});
+
+const automatic: MagpieObservation = {
+  ...synced,
+  sync: { ...synced.sync, automatic: true },
+  background: { role: "web", login: "off", service: "absent" },
+};
+
+describe("Native background sync", () => {
+  it("keeps startup in Connections after the prompt is dismissed and never adds a second toolbar", async () => {
+    const h = mount(false, true);
+    try {
+      const { setup, send, frame } = await attachSyncFrame();
+      expect(setup.closest(".magpie-tools")).toBeTruthy();
+      h.officeStatus.mockResolvedValue(automatic);
+      h.request.mockResolvedValue({ status: 200, headers: {}, base64: "" });
+      send({ id: 1, request: { method: "POST", path: "api/davsync/save", body: "{}" } });
+      const offer = await screen.findByRole("button", { name: "Start at login" });
+      const toast = offer.closest<HTMLElement>(".toast")!;
+      fireEvent.click(within(toast).getByRole("button", { name: "Close" }));
+      expect(frame.parentElement?.children).toHaveLength(1);
+      const tools = within(document.querySelector<HTMLElement>(".magpie-tools")!);
+      expect(tools.getByRole("button", { name: "Sync and backup" })).toBeTruthy();
+      expect(tools.getAllByRole("button", { name: "Open desktop app" })).toHaveLength(1);
+      expect(h.officeStatus).toHaveBeenCalledTimes(2);
+      fireEvent.click(tools.getByRole("button", { name: "Connections" }));
+      const panel = within(await screen.findByRole("dialog"));
+      const enable = await panel.findByRole("button", { name: "Start at login" });
+      h.request.mockImplementationOnce(async () => {
+        h.officeStatus.mockResolvedValue({
+          ...automatic,
+          background: { role: "web", login: "on", service: "absent" },
+        });
+        return { status: 200, headers: {}, base64: "" };
+      });
+      fireEvent.click(enable);
+      await panel.findByText(translate(i18n, "magpie.loginNext"));
+      expect(screen.getAllByText(translate(i18n, "magpie.loginNext"))).toHaveLength(1);
+      expect(panel.queryByRole("button", { name: "Start at login" })).toBeNull();
+      expect(h.request).toHaveBeenCalledTimes(2);
+      expect(screen.getByTitle("Magpie")).toBe(frame);
+      expect(h.web).toHaveBeenCalledOnce();
+      expect(h.open).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("ignores a previous Host's startup prompt after switching the toolbar", async () => {
+    const h = mount(false, true);
+    try {
+      const { send } = await attachSyncFrame();
+      h.officeStatus.mockResolvedValue(automatic);
+      h.request.mockResolvedValue({ status: 200, headers: {}, base64: "" });
+      send({ id: 1, request: { method: "POST", path: "api/davsync/save", body: "{}" } });
+      const offer = await screen.findByRole("button", { name: "Start at login" });
+      await h.pick("home");
+      await screen.findByText("Not found");
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Start at login" })).toBeNull());
+      fireEvent.click(offer);
+      expect(h.officeStatus).toHaveBeenCalledTimes(2);
+      expect(h.request).toHaveBeenCalledOnce();
+      expect(h.homeRequest).not.toHaveBeenCalled();
+      expect(screen.queryByRole("button", { name: "Sync and backup" })).toBeNull();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it.each(["enabled", "lost", "approval", "competing"] as const)(
+    "rechecks the OS after explicit login startup (%s)",
+    async (outcome) => {
+      const h = mount(false, true);
+      try {
+        const { send } = await attachSyncFrame();
+        h.officeStatus.mockResolvedValue(automatic);
+        h.request.mockResolvedValue({ status: 200, headers: {}, base64: "" });
+        send({ id: 42, request: { method: "POST", path: "api/davsync/save", body: "{}" } });
+        const start = await screen.findByRole("button", { name: "Start at login" });
+        expect(h.request).toHaveBeenCalledOnce();
+        h.request.mockClear();
+        if (outcome === "competing") {
+          h.officeStatus.mockResolvedValue({
+            ...automatic,
+            background: { role: "serve", login: "off", service: "enabled" },
+          });
+        } else {
+          h.request.mockImplementationOnce(async () => {
+            h.officeStatus.mockResolvedValue({
+              ...automatic,
+              background: { role: "web", service: "absent", login: outcome === "approval" ? "approval" : "on" },
+            });
+            if (outcome === "lost") throw new Error("private");
+            return { status: 200, headers: {}, base64: "" };
+          });
+        }
+        fireEvent.click(start);
+        await waitFor(() => expect(screen.queryByRole("button", { name: "Start at login" })).toBeNull());
+        if (outcome === "competing") {
+          expect(h.request).not.toHaveBeenCalled();
+        } else {
+          expect(h.request).toHaveBeenCalledOnce();
+          expect(h.request).toHaveBeenCalledWith(
+            { id: expect.any(String), path: "api/settings/login", method: "POST", body: '{"on":true}' },
+            expect.any(AbortSignal),
+          );
+          await screen.findByText(
+            translate(i18n, outcome === "approval" ? "magpie.loginApproval" : "magpie.loginNext"),
+          );
+        }
+        expect(h.web).toHaveBeenCalledOnce();
+        expect(h.open).not.toHaveBeenCalled();
+      } finally {
+        h.store.stop();
+        h.base.dispose();
+      }
+    },
+  );
+
+  it("stops promoting startup as soon as automatic sync is turned off", async () => {
+    const h = mount(false, true);
+    try {
+      const { send } = await attachSyncFrame();
+      h.officeStatus.mockResolvedValue(automatic);
+      h.request.mockResolvedValue({ status: 200, headers: {}, base64: "" });
+      send({ id: 1, request: { method: "POST", path: "api/davsync/save", body: "{}" } });
+      await screen.findByText("Start at login");
+      h.officeStatus.mockResolvedValue({ ...synced, sync: { ...synced.sync, automatic: false } });
+      send({ id: 2, request: { method: "POST", path: "api/davsync/auto", body: "{}" } });
+      await waitFor(() => expect(screen.queryByText("Start at login")).toBeNull());
+      fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+      await screen.findByText(translate(i18n, "magpie.syncManualOnly"));
+      expect(screen.queryByText("magpie daemon install")).toBeNull();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+});
+
+describe("Magpie native Sync", () => {
+  it("explains why a configured gateway needs to run without starting it automatically", async () => {
+    const h = mount(false, true, "stopped");
+    try {
+      await screen.findByText("Stopped");
+      h.officeStatus.mockResolvedValue({ ...synced, state: "stopped" });
+      fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+      const hint = translate(i18n, "magpie.syncBackground");
+      await screen.findByText(hint);
+      fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+      const panel = within(await screen.findByRole("dialog"));
+      expect(await panel.findByText(hint)).toBeTruthy();
+      expect(await panel.findByText("WebDAV · Paused")).toBeTruthy();
+      expect(panel.queryByText("WebDAV · Synced")).toBeNull();
+      expect(h.web).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("hands only the selected source's sealed setup to the active page, then observes the native save", async () => {
+    const h = mount(false, true);
+    try {
+      h.homeStatus.mockResolvedValue(synced);
+      h.homeRequest.mockResolvedValue(sealed);
+      const { postMessage, setup, send, frame } = await attachSyncFrame();
+      fireEvent.click(setup);
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByRole("radio", { name: /home/ }).getAttribute("aria-checked")).toBe("true");
+      await dialog.findByText("WebDAV · Synced");
+      expect(h.homeWeb).not.toHaveBeenCalled();
+      fireEvent.click(dialog.getByText("Use setup"));
+      await waitFor(() => expect(postMessage).toHaveBeenCalledWith({ openSync: true, setup: "magpie-sync:demo_only" }));
+      expect(h.homeRequest).toHaveBeenCalledWith(
+        { id: expect.any(String), path: "api/davsync/setup-text", method: "POST", body: "{}" },
+        expect.any(AbortSignal),
+      );
+      expect(h.request).not.toHaveBeenCalled();
+      expect(JSON.stringify(h.ui.getState())).not.toContain("demo_only");
+      h.officeStatus.mockResolvedValue(synced);
+      h.request.mockResolvedValue({ status: 200, headers: {}, base64: "" });
+      send({ id: 42, request: { method: "POST", path: "api/davsync/save", body: "{}" } });
+      const manage = await screen.findByRole("button", { name: "Sync and backup" });
+      expect(screen.getByTitle("Magpie")).toBe(frame);
+      expect(h.web).toHaveBeenCalledOnce();
+      postMessage.mockClear();
+      fireEvent.click(manage);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(postMessage).toHaveBeenCalledWith({ openSync: true });
+      expect(h.homeRequest).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+      const panel = within(await screen.findByRole("dialog"));
+      expect(await panel.findByText(translate(i18n, "magpie.syncBackground"))).toBeTruthy();
+      expect(panel.getByText("WebDAV · Synced")).toBeTruthy();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("does not start a stopped source and keeps manual setup available in Connections", async () => {
+    const h = mount(false, true);
+    try {
+      h.homeStatus.mockResolvedValue({ ...synced, state: "stopped" });
+      const { postMessage } = await attachSyncFrame();
+      fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+      fireEvent.click(within(await screen.findByRole("dialog")).getByText("Set up sync"));
+      await screen.findByText(translate(i18n, "magpie.syncSourceNotReady"));
+      expect(screen.queryByText("Use setup")).toBeNull();
+      h.homeStatus.mockResolvedValue(synced);
+      fireEvent.click(screen.getByText("Check again"));
+      await screen.findByText("WebDAV · Synced");
+      expect(screen.getByText("Use setup")).toBeTruthy();
+      expect(h.homeWeb).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText("Set up manually"));
+      expect(postMessage).toHaveBeenCalledWith({ openSync: true });
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it.each(["read-only", "expired", "scoped", "offline", "missing grant"])(
+    "opens native setup without polling or exporting from an ineligible peer (%s)",
+    async (reason) => {
+      const h = mount(false, true);
+      try {
+        const peer = h.sources[1]!;
+        peer.authorization = {
+          device: "test",
+          expiresAt: Date.now() + (reason === "expired" ? -1 : 60_000),
+          scope: reason === "scoped" ? "selected_workspaces" : "full",
+          workspaces: 1,
+        };
+        if (reason === "read-only") peer.capabilities = ["read"];
+        if (reason === "missing grant") peer.authorization = null;
+        if (reason === "offline") peer.enabled = false;
+        const { setup, postMessage } = await attachSyncFrame();
+        fireEvent.click(setup);
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(postMessage).toHaveBeenCalledWith({ openSync: true });
+        expect(h.homeStatus).not.toHaveBeenCalled();
+        expect(h.homeWeb).not.toHaveBeenCalled();
+      } finally {
+        h.store.stop();
+        h.base.dispose();
+      }
+    },
+  );
+
+  it("does not export if the target has already enabled sync elsewhere", async () => {
+    const h = mount(false, true);
+    try {
+      h.homeStatus.mockResolvedValue(synced);
+      const { setup, postMessage } = await attachSyncFrame();
+      fireEvent.click(setup);
+      await screen.findByText("WebDAV · Synced");
+      h.officeStatus.mockResolvedValue(synced);
+      fireEvent.click(screen.getByText("Use setup"));
+      await screen.findByText(translate(i18n, "magpie.syncUnavailable"));
+      expect(h.homeWeb).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it.each(["cancel", "revoke", "changed", "malformed"])("discards late or unsafe setup on %s", async (reason) => {
+    const h = mount(false, true);
+    try {
+      const { postMessage, setup } = await attachSyncFrame();
+      h.homeStatus.mockResolvedValue(synced);
+      let finish!: (value: typeof sealed) => void;
+      const pending = new Promise<typeof sealed>((resolve) => {
+        finish = resolve;
+      });
+      h.homeRequest.mockReturnValue(pending);
+      fireEvent.click(setup);
+      fireEvent.click(await screen.findByText("Use setup"));
+      await waitFor(() => expect(h.homeRequest).toHaveBeenCalledOnce());
+      if (reason === "cancel") fireEvent.click(screen.getByText("Cancel"));
+      if (reason === "revoke") h.sources[1]!.capabilities = ["read"];
+      if (reason === "changed") h.sources[0]!.reference = "other";
+      finish(reason === "malformed" ? { status: 200, base64: btoa('{"text":"plain"}') } : sealed);
+      if (reason === "cancel") await waitFor(() => expect(h.homeRequest.mock.calls[0]?.[1].aborted).toBe(true));
+      else await screen.findByText(translate(i18n, "magpie.syncUnavailable"));
+      expect(postMessage).not.toHaveBeenCalled();
+    } finally {
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+});
 
 describe("Magpie destination", () => {
   it("offers embedded, desktop and gateway actions in the empty state", async () => {
@@ -275,7 +776,16 @@ describe("Magpie destination", () => {
       expect(screen.queryByTitle("Magpie")).toBeNull();
       fireEvent.click(start);
       const frame = await screen.findByTitle("Magpie");
+      let finish!: (value: MagpieObservation) => void;
+      h.officeStatus.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
       fireEvent.click(screen.getByText("Connections"));
+      await screen.findByText(translate(i18n, "magpie.loading"));
+      expect(screen.queryByText("Stopped")).toBeNull();
+      finish({ ...observation, canEmbed: true });
       await screen.findByText("Running");
       expect(h.officeStatus).toHaveBeenCalledTimes(2);
       expect(h.open).not.toHaveBeenCalled();
@@ -547,9 +1057,12 @@ describe("Magpie destination", () => {
       send({ shortcut: `${mod}9` });
       await waitFor(() => expect(h.ui.getState().dest).toBe("workbench"));
 
-      fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+      const more = screen.getByRole("button", { name: translate(i18n, "common.more") });
+      fireEvent.click(more);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Appearance follows Ramulus" }));
       expect(h.openSettings).toHaveBeenCalledWith("appearance");
-      fireEvent.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      fireEvent.click(more);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Keyboard shortcuts" }));
       expect(h.openSettings).toHaveBeenCalledWith("keys", "keys.go-magpie");
     } finally {
       h.store.stop();
