@@ -166,8 +166,12 @@ export function Settings() {
   }, [seat]);
   const [titled, setTitled] = useState(false);
   const [q, setQ] = useState("");
-  const accountsHost = page === "providers" && settingsTarget?.startsWith("host:") ? settingsTarget.slice(5) : null;
-  const [selectedHostKey, setSelectedHostKey] = useState(() => accountsHost ?? settingsHostKey(api.activeKey()));
+  const moreAgentsHost = page === "agents" && settingsTarget?.startsWith("more:") ? settingsTarget.slice(5) : null;
+  const targetHost =
+    (page === "providers" || page === "agents") && settingsTarget?.startsWith("host:")
+      ? settingsTarget.slice(5)
+      : moreAgentsHost;
+  const [selectedHostKey, setSelectedHostKey] = useState(() => targetHost ?? settingsHostKey(api.activeKey()));
   const nativeCli = useNativeCliTools(selectedHostKey, page === "nativeCli");
   const { attention } = nativeCli;
   const cliBadge =
@@ -240,10 +244,10 @@ export function Settings() {
     if (!settingsTarget) return;
     setRoot(false);
     setTitled(false);
-    if (accountsHost) setSelectedHostKey(accountsHost);
-    setJump({ page, key: accountsHost ? undefined : settingsTarget });
+    if (targetHost) setSelectedHostKey(targetHost);
+    setJump({ page, key: moreAgentsHost ? "agents:more" : targetHost ? undefined : settingsTarget });
     api.ui.getState().set(() => ({ settingsTarget: null }));
-  }, [api.ui, page, settingsTarget, accountsHost]);
+  }, [api.ui, page, settingsTarget, targetHost, moreAgentsHost]);
   const flashTimerRef = useRef<{ timer: number; el: HTMLElement } | null>(null);
   useEffect(
     () => () => {
@@ -980,7 +984,7 @@ export function Settings() {
                         <SettingsPage
                           onReady={markPageReady}
                           page={p.id}
-                          hostKey={accountsHost ?? selectedHostKey}
+                          hostKey={targetHost ?? selectedHostKey}
                           nativeCli={nativeCli}
                           setHostKey={setSelectedHostKey}
                           onNavigate={go}

@@ -1,4 +1,5 @@
 // Guided multi-account local discovery & safe OAuth RT / setup-token import wizards (.dlg.wiz).
+import "../agents/agent-store.css";
 import type { AgentProfilesClient } from "@ramulus/client";
 import type {
   AgentProfile,

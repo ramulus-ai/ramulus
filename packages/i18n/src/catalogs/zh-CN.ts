@@ -3059,6 +3059,17 @@ export const zhCN = {
   "effort.persistent": "持久",
 
   // new-agent draft
+  "draft.setupInstall": "安装后会自动识别已登录的账号",
+  "draft.browseAgents": "查看全部 {n} 个 Agent",
+  "draft.setupReuse": "已找到可用账号，选择后仅用于本次对话",
+  "draft.chooseAccount": "选择 {name} 账号",
+  "draft.accountFound": "已找到可用账号",
+  "draft.setupSettings": "在账号设置中确认登录方式",
+  "draft.setupLogin": "登录后就能开始对话",
+  "draft.setupChoose": "选择一个 Agent 查看安装方式",
+  "draft.install": "安装",
+  "draft.installAgent": "安装 {name}",
+  "draft.openAgent": "打开 {name} 的设置",
   "draft.headPre": "想在 ",
   "draft.headPost": " 推进什么？",
   "draft.where": "在哪里创建",
