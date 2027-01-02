@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -80,6 +81,14 @@ function makeFakePeBuf(arch: "arm64" | "x64"): Buffer {
   return buf;
 }
 
+const pluginTargets = [
+  { platform: "darwin", arch: "arm64", makeBinary: makeFakeMachOBuf },
+  { platform: "darwin", arch: "x64", makeBinary: makeFakeMachOBuf },
+  { platform: "linux", arch: "arm64", makeBinary: makeFakeElfBuf },
+  { platform: "linux", arch: "x64", makeBinary: makeFakeElfBuf },
+  { platform: "win32", arch: "x64", makeBinary: makeFakePeBuf },
+] as const;
+
 describe("stageManagedRuntimes", () => {
   it("keeps the upstream signatures only for the two dedicated Nightly plugin executables", () => {
     const config = (suffix: string) =>
@@ -97,23 +106,33 @@ describe("stageManagedRuntimes", () => {
       "runtimes/bin/bun",
     ])
       expect(skipped(path)).toBe(false);
+    expect(config("").win.signExts).toBeUndefined();
+    expect(config("-nightly").win.signExts).toEqual([
+      "!\\host\\plugin-runtime\\node.exe",
+      "!\\host\\plugin-runtime\\bun.exe",
+    ]);
   });
 
-  it("rejects missing licenses, unexpected tools and replacement Nightly binaries before signing", () => {
-    if (process.platform === "win32") return;
-    const host = makeTempDir("ramulus-plugin-host-");
-    const runtime = join(host, "plugin-runtime");
-    mkdirSync(runtime);
-    for (const name of ["node", "bun"]) writeFileSync(join(runtime, name), makeFakeMachOBuf("arm64"), { mode: 0o755 });
-    const check = () => verifyNightlyPluginRuntime(host);
-    expect(check).toThrow(/licenses/);
-    for (const name of ["NODE-LICENSE", "BUN-LICENSE"]) writeFileSync(join(runtime, name), "license");
-    expect(check).toThrow(/SHA-256 mismatch: node/);
-    writeFileSync(join(runtime, "node"), makeFakeMachOBuf("x64"));
-    expect(check).toThrow(/architecture mismatch/);
-    writeFileSync(join(runtime, "other"), "unexpected");
-    expect(check).toThrow(/Expected only/);
-  });
+  it.each(pluginTargets)(
+    "rejects incomplete or replaced Nightly binaries on $platform-$arch",
+    ({ platform, arch, makeBinary }) => {
+      if (process.platform === "win32" && platform !== "win32") return;
+      const host = makeTempDir("ramulus-plugin-host-");
+      const runtime = join(host, "plugin-runtime");
+      mkdirSync(runtime);
+      const tool = (name: string) => join(runtime, platform === "win32" ? `${name}.exe` : name);
+      for (const name of ["node", "bun"]) writeFileSync(tool(name), makeBinary(arch), { mode: 0o755 });
+      const check = () => verifyNightlyPluginRuntime(host, platform, arch);
+      expect(check).toThrow(/licenses/);
+      for (const name of ["NODE-LICENSE", "BUN-LICENSE"])
+        writeFileSync(join(runtime, name), "license", { mode: 0o644 });
+      expect(check).toThrow(/SHA-256 mismatch: node/);
+      writeFileSync(tool("node"), makeBinary(arch === "arm64" ? "x64" : "arm64"));
+      expect(check).toThrow(/architecture mismatch/);
+      writeFileSync(join(runtime, "other"), "unexpected");
+      expect(check).toThrow(/Expected only/);
+    },
+  );
 
   it("stages POSIX binaries, writes SHA-256 manifest, and generates uvx and excludes Bun aliases", () => {
     if (process.platform === "win32") return;
@@ -432,6 +451,12 @@ describe("stageManagedRuntimes", () => {
     };
     writeFileSync(build, JSON.stringify(experiment));
     expect(() => verifyPackagedResources(resDir, standalone)).not.toThrow();
+    expect(() => verifyPackagedResources(resDir, { ...standalone, platform: "win32" })).toThrow(/standalone Host/);
+    const npmStage = makeTempDir("ramulus-plugin-npm-");
+    for (const name of ["host", "cli", "builtins"])
+      cpSync(join(resDir, name), join(npmStage, name), { recursive: true });
+    for (const { platform, arch } of pluginTargets)
+      expect(() => verifyPackagedResources(npmStage, { platform, arch, standalonePluginStage: true })).not.toThrow();
     expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
     for (const mismatch of [{ privatePlugins: true }, { releaseVersion: "0.1.7" }, { buildSha: "" }]) {
       writeFileSync(build, JSON.stringify({ ...experiment, ...mismatch }));
@@ -478,9 +503,10 @@ describe("stageManagedRuntimes", () => {
     expect(() => verifyPackagedResources(resDir, { ...target, desktopVersion: "0.1.7" })).toThrow(
       /versions must match/,
     );
-    for (const mismatch of [{ arch: "x64" }, { platform: "linux" }] as const)
+    for (const mismatch of [{ arch: "ia32" }, { platform: "win32" }] as const)
       expect(() => verifyPackagedResources(resDir, { ...target, ...mismatch })).toThrow(/Private plugin runtimes/);
-    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Missing Nightly plugin input/);
+    for (const { platform, arch } of pluginTargets)
+      expect(() => verifyPackagedResources(resDir, { platform, arch })).toThrow(/Missing Nightly plugin input/);
     const modules = join(host, "node_modules");
     const native = new Set(readdirSync(modules));
     await stagePluginFiles(join(import.meta.dirname, "../../../.."), resDir, { includeSnapshot: false });

@@ -14,9 +14,11 @@ The embedded browser keeps a weak reference to the selected node in the owned gu
 
 Ramulus Desktop runs on Electron.
 
-Nightly Desktop puts experimental Plugins last in the default navigation. On [eligible Apple silicon Macs](../../docs/en/engineering/plugin-distribution.md#nightly-experiment), open Plugins to create, preview and install TypeScript plugins directly in Desktop. Stable and Beta omit this destination.
+Nightly Desktop puts experimental Plugins last in the default navigation. On [supported Hosts](../../docs/en/engineering/plugin-distribution.md#nightly-experiment), open Plugins to create, preview and install TypeScript plugins directly in Desktop. Stable and Beta omit this destination.
 
-Electron manages the Host. The macOS ARM64 Nightly package includes TypeScript, QuickJS/Wasm and dedicated `host/plugin-runtime/{node,bun}` executables. The first request that needs scripts triggers the isolation checks. If those fail, the built-in change ranking remains available. If only Bun fails verification, ordinary scripts still work. System tools use only the bundled Bun and require approval for each plugin version.
+Electron manages the Host. Nightly Desktop for macOS (Apple silicon and Intel), Windows x64 and Linux x64 (glibc) includes TypeScript, QuickJS/Wasm and dedicated Node and Bun executables in `host/plugin-runtime/`. Windows uses `node.exe` and `bun.exe`. The standalone Nightly Host also covers Linux ARM64 (glibc).
+
+The first request that needs scripts triggers the isolation checks. If those fail, the built-in change ranking remains available. If only Bun fails verification, ordinary scripts still work. System tools use only the bundled Bun and require approval for each plugin version.
 
 The [Host bundler](scripts/bundle-computer.ts) also supports a [standalone plugin Host](../../docs/en/engineering/plugin-distribution.md#local-standalone-host) and a separate [local Mac preview](../../docs/en/engineering/plugin-distribution.md#local-mac-app). `package:local --private-plugins` creates **Ramulus Plugins.app** with its own profile and signed Node and Bun executables. Release packaging rejects private preview files.
 

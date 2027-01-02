@@ -39,8 +39,8 @@ export function verifyDmgSignature(dmg, teamId, execute = run) {
 }
 
 function pluginChecks(app, appId, arch) {
-  return appId === "dev.ramulus.desktop.nightly" && arch === "arm64"
-    ? verifyNightlyPluginRuntime(join(app, "Contents", "Resources", "host"))
+  return appId === "dev.ramulus.desktop.nightly"
+    ? verifyNightlyPluginRuntime(join(app, "Contents", "Resources", "host"), "darwin", arch)
     : [];
 }
 
@@ -145,6 +145,7 @@ export function verifyReleaseSignatures(
     const app = windowsSigner(join(dir, "win-unpacked", `${appName}.exe`), execute);
     if (installer !== app) throw new Error("Windows installer and application use different signing certificates");
     if (installer !== winSignerSha256.toUpperCase()) throw new Error("Unexpected Windows signing certificate");
+    if (nightly) verifyNightlyPluginRuntime(join(dir, "win-unpacked", "resources", "host"), "win32", arch);
   } else {
     throw new Error(`Unexpected signing target ${platform}-${arch}`);
   }
@@ -169,6 +170,7 @@ export async function verifyReleaseSignaturesAsync(
     ]);
     if (installer !== app) throw new Error("Windows installer and application use different signing certificates");
     if (installer !== winSignerSha256.toUpperCase()) throw new Error("Unexpected Windows signing certificate");
+    if (nightly) verifyNightlyPluginRuntime(join(dir, "win-unpacked", "resources", "host"), "win32", arch);
   } else {
     throw new Error(`Unexpected signing target ${platform}-${arch}`);
   }

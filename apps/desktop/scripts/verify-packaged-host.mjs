@@ -355,7 +355,19 @@ export function validateNativeBinaryForTarget(filePath, platform, arch) {
 }
 
 function sha256File(filePath) {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(256 * 1024);
+  const fd = openSync(filePath, "r");
+  try {
+    while (true) {
+      const size = readSync(fd, chunk);
+      if (!size) break;
+      hash.update(chunk.subarray(0, size));
+    }
+    return hash.digest("hex");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function assertExecutableBit(filePath, platform, label) {
@@ -367,34 +379,44 @@ function assertExecutableBit(filePath, platform, label) {
   }
 }
 
-// The same two upstream binaries must survive staging, signing and extraction
-// from both archives. Resolve the pins only on this target. Other build and
-// release tools import this module without installing the Host dependencies.
-export function verifyNightlyPluginRuntime(hostDir) {
+// Resolve pins lazily. Other build and release tools import this module
+// without installing the Host dependencies.
+const load = createRequire(import.meta.url);
+function nodePin(platform, arch) {
+  return load("../../host/src/plugins/node-release.ts").getPluginNodeRelease(platform, arch);
+}
+
+// Verify the requested artifact target even if the verifier runs elsewhere.
+// Return additional codesign checks only when inspecting macOS archives.
+export function verifyNightlyPluginRuntime(hostDir, platform = process.platform, arch = process.arch) {
   const runtime = join(hostDir, "plugin-runtime");
+  const windows = platform === "win32";
+  const suffix = windows ? ".exe" : "";
   const files = lstatSync(runtime, { throwIfNoEntry: false })?.isDirectory() ? readdirSync(runtime) : [];
-  if (files.sort().join("/") !== "BUN-LICENSE/NODE-LICENSE/bun/node")
+  if (files.sort().join("/") !== `BUN-LICENSE/NODE-LICENSE/bun${suffix}/node${suffix}`)
     throw new Error("Expected only the Nightly plugin runtimes and their licenses");
   for (const file of files) {
     const info = lstatSync(join(runtime, file));
-    if (!info.isFile() || !info.size || info.mode & 0o022)
+    if (!info.isFile() || !info.size || (!windows && info.mode & 0o022))
       throw new Error(`Invalid Nightly plugin runtime file: ${file}`);
   }
-  const load = createRequire(import.meta.url);
-  const { pluginNodeRelease } = load("../../host/src/plugins/node-release.ts");
-  const { release: bun } = load("../../host/src/plugins/bun-install.ts");
+  const node = nodePin(platform, arch);
+  const bun = load("../../host/src/plugins/bun-install.ts").getBunRelease(platform, arch);
+  if (!node || !bun) throw new Error(`Unsupported Nightly plugin target: ${platform}-${arch}`);
   const pins = [
-    ["node", pluginNodeRelease.digest, pluginNodeRelease.requirement],
+    ["node", node.digest, node.requirement],
     ["bun", bun.digest, `=anchor apple generic and identifier "bun" and certificate leaf[subject.OU] = "${bun.team}"`],
   ];
-  return pins.map(([name, digest, requirement]) => {
-    const path = join(runtime, name);
-    assertExecutableBit(path, "darwin", name);
-    const binary = validateNativeBinaryForTarget(path, "darwin", "arm64");
+  const checks = [];
+  for (const [name, digest, requirement] of pins) {
+    const path = join(runtime, name + suffix);
+    assertExecutableBit(path, platform, name);
+    const binary = validateNativeBinaryForTarget(path, platform, arch);
     if (!binary.ok) throw new Error(`Invalid Nightly plugin runtime ${name}: ${binary.reason}`);
     if (sha256File(path) !== digest) throw new Error(`Nightly plugin runtime SHA-256 mismatch: ${name}`);
-    return ["--verify", "--strict", "-R", requirement, path];
-  });
+    if (platform === "darwin") checks.push(["--verify", "--strict", "-R", requirement, path]);
+  }
+  return checks;
 }
 
 const pluginModules = {
@@ -530,7 +552,8 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
     nightly &&
     typeof hostBuild.buildSha === "string" &&
     /^[a-f0-9]{40}$/.test(hostBuild.buildSha);
-  const nightlyDesktop = platform === "darwin" && arch === "arm64" && hostBuild.distribution === "desktop" && nightly;
+  const supportedNightly = nightly && !!nodePin(platform, arch);
+  const nightlyDesktop = supportedNightly && hostBuild.distribution === "desktop";
   const embedded = join(hostDir, "plugin-runtime");
   const present = (path) => Boolean(lstatSync(path, { throwIfNoEntry: false }));
   if (
@@ -542,12 +565,16 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
   if (
     standaloneStage &&
     (options.localPluginPreview ||
-      platform !== "darwin" ||
-      arch !== "arm64" ||
       hostBuild.distribution !== "npm" ||
-      (!experimental && (hostBuild.privatePlugins !== true || hostBuild.experimentalPlugins !== undefined)))
+      hostBuild.schemaVersion !== 1 ||
+      (experimental
+        ? !supportedNightly
+        : platform !== "darwin" ||
+          arch !== "arm64" ||
+          hostBuild.privatePlugins !== true ||
+          hostBuild.experimentalPlugins !== undefined))
   )
-    throw new Error("Expected a script-capable macOS ARM64 standalone Host stage");
+    throw new Error("Expected a script-capable standalone Host stage for this target");
   if (!nightlyDesktop && present(embedded))
     throw new Error("Private plugin runtimes cannot be included in this package");
   if (nightlyDesktop) {
@@ -558,9 +585,9 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
       present(pluginRuntime) ||
       present(join(hostDir, "plugin-registry"))
     )
-      throw new Error("Expected a script-capable macOS ARM64 Nightly Desktop Host");
+      throw new Error("Expected a script-capable Nightly Desktop Host");
     verifyPluginModules(hostModules);
-    verifyNightlyPluginRuntime(hostDir);
+    verifyNightlyPluginRuntime(hostDir, platform, arch);
   } else if (options.localPluginPreview) {
     if (
       platform !== "darwin" ||

@@ -20,6 +20,10 @@ mac:
 
 win:
   icon: ../../design/assets/brand/ramulus-nightly.ico
+  # Keep the pinned executables byte-for-byte intact during extraResources signing.
+  signExts:
+    - '!\host\plugin-runtime\node.exe'
+    - '!\host\plugin-runtime\bun.exe'
 
 nsis:
   shortcutName: Ramulus Nightly

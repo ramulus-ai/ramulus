@@ -53,7 +53,11 @@ export declare function verifySelfContainedJsBundle(
 ): void;
 export declare function verifySelfContainedElectronEntries(appOutRoot: string): void;
 export declare function verifyDesktopBuild(out: string): void;
-export declare function verifyNightlyPluginRuntime(hostDir: string): string[][];
+export declare function verifyNightlyPluginRuntime(
+  hostDir: string,
+  platform?: NodeJS.Platform,
+  arch?: string,
+): string[][];
 export declare function verifyPackagedResources(resourcesDir: string, options?: VerifyPackagedResourcesOptions): void;
 export declare function beforeBuild(context: { appDir: string }): false;
 export default function verifyPackagedHost(context: {

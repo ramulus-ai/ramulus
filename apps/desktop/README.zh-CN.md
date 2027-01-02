@@ -14,9 +14,11 @@
 
 Ramulus Desktop 基于 Electron 运行。
 
-桌面 Nightly 在主导航末尾提供实验性「插件」。在[符合条件的 Apple 芯片 Mac](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 上，打开「插件」即可在桌面端创建、预览和安装 TypeScript 插件。正式版和 Beta 不显示这个入口。
+桌面 Nightly 在主导航末尾提供实验性「插件」。在[符合条件的 Host](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 上，打开「插件」即可在桌面端创建、预览和安装 TypeScript 插件。正式版和 Beta 不显示这个入口。
 
-Host 由 Electron 管理。macOS ARM64 Nightly 随包提供 TypeScript、QuickJS/Wasm 和插件专用的 `host/plugin-runtime/{node,bun}`。首次需要脚本时才检查隔离环境。检查失败仍可使用内置改动排行。若只有 Bun 校验失败，普通脚本仍可使用。系统工具只使用随包 Bun，每个插件版本都需单独确认。
+Host 由 Electron 管理。macOS（Apple 芯片和 Intel）、Windows x64 和 Linux x64（glibc）的桌面 Nightly 包含 TypeScript、QuickJS/Wasm 和 `host/plugin-runtime/` 下的插件专用 Node 和 Bun。Windows 使用 `node.exe` 和 `bun.exe`。独立 Nightly Host 还支持 Linux ARM64（glibc）。
+
+首次需要脚本时才检查隔离环境。检查失败仍可使用内置改动排行。若只有 Bun 校验失败，普通脚本仍可使用。系统工具只使用随包 Bun，每个插件版本都需单独确认。
 
 [Host 打包器](scripts/bundle-computer.ts)也支持[独立插件 Host](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和单独的[本地 Mac 试用版](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)。`package:local --private-plugins` 生成 **Ramulus Plugins.app**，使用独立的配置目录并随附带签名的 Node 和 Bun。发行打包会拒绝私有试用版文件。
 

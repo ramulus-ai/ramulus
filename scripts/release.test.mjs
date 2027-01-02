@@ -512,19 +512,31 @@ test("macOS ignores the artwork directory but rejects missing, duplicate or link
   }
 });
 
-test("Nightly on Apple silicon requires the upstream plugin tools inside signed archives", (t) => {
-  const { dir } = desktopArtifacts(t, "mac", "arm64", []);
+test("Nightly on both Mac architectures requires the upstream plugin tools inside signed archives", (t) => {
   const version = "1.2.3-nightly.4";
-  for (const ext of ["zip", "dmg"]) writeFileSync(join(dir, `Ramulus-Nightly-${version}-mac-arm64.${ext}`), "fixture");
-  const target = { dir, version, platform: "mac", arch: "arm64", teamId, mountRoot: dir };
-  assert.throws(
-    () =>
-      verifyReleaseSignatures(target, (command, args) => {
-        if (command === "/usr/bin/ditto") mkdirSync(join(args.at(-1), "Ramulus Nightly.app"), { recursive: true });
-        if (command === "/usr/bin/hdiutil") assert.fail("An incomplete ZIP should fail before mounting the DMG");
-      }),
-    /Nightly plugin runtimes/,
-  );
+  for (const arch of ["arm64", "x64"]) {
+    const { dir } = desktopArtifacts(t, "mac", arch, []);
+    for (const ext of ["zip", "dmg"])
+      writeFileSync(join(dir, `Ramulus-Nightly-${version}-mac-${arch}.${ext}`), "fixture");
+    const target = { dir, version, platform: "mac", arch, teamId, mountRoot: dir };
+    assert.throws(
+      () =>
+        verifyReleaseSignatures(target, (command, args) => {
+          if (command === "/usr/bin/ditto") mkdirSync(join(args.at(-1), "Ramulus Nightly.app"), { recursive: true });
+          if (command === "/usr/bin/hdiutil") assert.fail("An incomplete ZIP should fail before mounting the DMG");
+        }),
+      /Nightly plugin runtimes/,
+    );
+  }
+});
+
+test("Windows Nightly checks the plugin tools after signing the app and installer", async (t) => {
+  const version = "1.2.3-nightly.4";
+  const target = { ...desktopArtifacts(t, "win", "x64", []), version, winSignerSha256: "ab".repeat(32) };
+  writeFileSync(join(target.dir, `Ramulus-Nightly-${version}-win-x64.exe`), "fixture");
+  const signed = () => JSON.stringify({ status: "Valid", type: "Authenticode", sha256: target.winSignerSha256 });
+  assert.throws(() => verifyReleaseSignatures(target, signed), /Nightly plugin runtimes/);
+  await assert.rejects(verifyReleaseSignaturesAsync(target, signed), /Nightly plugin runtimes/);
 });
 
 test("macOS checks the DMG signature, ticket and Gatekeeper before mounting, then both enclosed apps", (t) => {
