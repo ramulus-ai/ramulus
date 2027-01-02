@@ -6,15 +6,15 @@
 
 所有原生移动包（含直装 APK）都排除 `web-program`。构建检查会拒绝其 QuickJS/Wasm Worker 及 `/api/plugins/sources/page` 路由。手机浏览器可通过[Web/H5](../web/README.zh-CN.md)在安全上下文中直连同源 Host，打开自定义样例页。
 
-在手机上使用 Android Nightly 直装 APK 时，可从「更多 → 插件」打开内置改动排行，底部五个入口保持原位。商店版、TestFlight、稳定版和 Beta 直装 APK 隐藏插件入口。所有原生移动构建恢复会话时都保留尚未发送的普通文字，丢弃私人插件草稿引用。命令结构校验、发送前的序列化检查和安装包扫描分别覆盖这条边界。
+在手机上使用 Android Nightly 直装 APK 时，可从「更多 → 插件」打开内置改动排行和已配对 Host 共享的只读面板，底部五个入口保持原位。每个私人面板都需要在 Host 本地针对当前设备、工作区和插件版本单独授权。旧版 Host 只返回改动排行。商店版、TestFlight、稳定版和 Beta 直装 APK 隐藏插件入口。所有原生移动构建恢复会话时都保留尚未发送的普通文字，丢弃私人插件草稿引用。
 
 商店包使用 [store-updates.ts](src/store-updates.ts)。交接时再次校验商店网址。缺失或不合规的链接只能在商店流程内重试。用 [build-android.ts](scripts/build-android.ts) 的 `--direct` 构建直装 APK。直装版需要配套的 Vite 资源和 Gradle 源集。Play 包排除 APK 分发和前端补丁。[产物检查](scripts/verify-package.mjs) 扫描 Android 清单和 DEX 文件、iOS 主应用与分享扩展的可执行文件、各自同目录下的动态库以及包内的前端代码。
 
-原生移动端的插件协议只允许使用内置改动排行。直装更新器不会授予插件访问权限。[渠道检查](scripts/plugin-distribution.ts)按 Host 协议生成排除的命令清单。Vite 和[产物验证](scripts/verify-package.mjs)扫描最终代码的 UTF-8 与 UTF-16LE 内容，排除受限路由、运行时与命令。客户端校验发出的命令，拒绝旧版 Host 返回的不兼容画面。
+所有移动构建都保留受限的命令结构和渲染器。Nightly 直装 APK 通过 `remoteViews=1` 请求共享面板，沿用 `plugin.invoke` 命令调用已授权的 `open` 动作，输入为空，不携带资源引用。插件代码在 Host 上运行。[受限客户端](../../packages/client/src/store-plugin-views.ts)校验返回的面板，仅允许通过已核对的排行开关发送输入。直装更新器不会授予插件访问权限。
 
-只有当前已核对的排行开关可以发送输入。[受限客户端](../../packages/client/src/store-plugin-views.ts)过滤私有事件，保留游标推进与撤权通知。安装包检查还会拒绝脚本运行时标识、自定义动作定义和旧版市场路由。
+[渠道检查](scripts/plugin-distribution.ts)按 Host 协议生成排除的命令清单。Vite 和[产物验证](scripts/verify-package.mjs)扫描最终代码的 UTF-8 与 UTF-16LE 内容，排除受限路由、运行时与命令。仅 Nightly 直装版的 JavaScript 可以包含远程查询标记。完整构建和前端补丁都需要设置 `RAMULUS_DIRECT_APK=1`，将 `RAMULUS_DISTRIBUTION` 和 `VITE_RAMULUS_DISTRIBUTION` 同时设为 `nightly`，并为 `RAMULUS_RELEASE_VERSION` 和 `VITE_RAMULUS_RELEASE_VERSION` 提供相同的 `X.Y.Z-nightly.N` 版本号，才能编入该标记。
 
-Vite 为目标平台生成 `plugin-distribution.json`。Android 源集提供独立的 `plugin-channel.json`，Apple 应用和 TestFlight 测试版共用 `Info.plist` 中的 App Store 配置。只有 `RAMULUS_DIRECT_APK=1` 选择直装前端，与发布轨道无关。Play APK 使用 `node scripts/verify-package.mjs --store-apk <file.apk>` 检查，直装 APK、AAB 和 Apple 应用省略该标志。配套前端位于 `dist` 之外时指定 `--web-dir <directory>`。检查会逐字节核对包内 HTML、JavaScript 模块和 WebAssembly。构建记录不会授予 Host 访问权限。
+Vite 为目标平台生成 `plugin-distribution.json`。Android 源集提供独立的 `plugin-channel.json`，Apple 应用和 TestFlight 测试版共用 `Info.plist` 中的 App Store 配置。执行 `node scripts/verify-package.mjs <包路径>` 时，Play APK 添加 `--store-apk`，Nightly 直装 APK 添加 `--nightly-version X.Y.Z-nightly.N`。其他直装 APK、AAB 和 Apple 应用省略这两个参数。配套前端位于 `dist` 之外时指定 `--web-dir <目录>`。检查会逐字节核对包内 HTML、JavaScript 模块和 WebAssembly。构建记录不会授予 Host 访问权限。
 
 商店版和直装版将 `https://ramulus.app/plugins/…` 链接留在浏览器中打开。[移动端路由](src/main.ts)会忽略这些链接中的配对码和邀请信息。[Android 清单](android/app/src/official/AndroidManifest.xml)仅声明正式域的配对与邀请路径。Nightly 使用独立 URL 协议。
 
@@ -99,6 +99,8 @@ pnpm accept:mobile doctor --json
 pnpm accept:mobile boot --platform android --json
 pnpm accept:mobile connect --platform android --accept-name <task> --root <accept-root> --open --json
 ```
+
+隔离验收 Nightly 时，提供 [Nightly 构建元数据](../../.github/workflows/nightly-android.yml)，运行 `pnpm accept:mobile build --platform android --nightly` 生成调试 APK。执行 `install`、`launch`、`connect --open` 和 WebView 检查时都传入 `--app-id dev.ramulus.mobile.nightly.debug`。验收脚本使用 `ramulus-nightly://invite` 打开 Nightly 应用的配对邀请。
 
 iOS 系统启动屏、Capacitor Storyboard 与 Android 启动 Drawable 均与 HTML 入口居中对齐同一枚枝杈标志（iOS 为 48 pt，Android 为 48 dp）。iOS 在文档完成首绘后释放原生遮罩，Android 在入口加载完成后释放 pre-draw 闸门，HTML 启动层在 Workbench 首次提交后淡出；开启「减弱动态效果」时标志保持静止并跳过淡出动画。
 

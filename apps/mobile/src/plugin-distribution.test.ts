@@ -12,15 +12,74 @@ import {
   mobilePluginBuild,
   mobilePluginPolicy,
   mobileWebCode,
+  remotePluginVersion,
 } from "../scripts/plugin-distribution.ts";
 
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), "utf8");
 
 describe("mobile plugin channels", () => {
+  const nightly = {
+    RAMULUS_DIRECT_APK: "1",
+    RAMULUS_DISTRIBUTION: "nightly",
+    VITE_RAMULUS_DISTRIBUTION: "nightly",
+    RAMULUS_RELEASE_VERSION: "1.2.3-nightly.42",
+    VITE_RAMULUS_RELEASE_VERSION: "1.2.3-nightly.42",
+  };
+  it("enables remote views only for paired direct Nightly assets without changing the local runtime", () => {
+    const version = remotePluginVersion(nightly);
+    expect(version).toBe(nightly.RAMULUS_RELEASE_VERSION);
+    expect(mobilePluginBuild(true, version)).toEqual({
+      __RAMULUS_DIRECT_APK__: "true",
+      __RAMULUS_STORE_BUILD__: "true",
+      __RAMULUS_REMOTE_PLUGINS__: "true",
+    });
+    const native = JSON.parse(read("android/app/src/nightly/assets/plugin-channel.json"));
+    expect(native).toEqual({ distributionId: "apk", policyVersion: 1, channel: "nightly" });
+    expect(mobilePluginPolicy(true, version)).toEqual({
+      ...mobilePluginPolicy(true),
+      remoteViews: { channel: native.channel, version },
+    });
+    expect(remotePluginVersion({ ...nightly, RAMULUS_DIRECT_APK: "0" })).toBeUndefined();
+    expect(remotePluginVersion({ RAMULUS_DIRECT_APK: "1", RAMULUS_DISTRIBUTION: "nightly" })).toBeUndefined();
+    expect(mobilePluginBuild(false, version).__RAMULUS_REMOTE_PLUGINS__).toBe("false");
+    expect(mobilePluginPolicy(false, version)).not.toHaveProperty("remoteViews");
+    for (const channel of [undefined, "beta", "stable"]) {
+      expect(
+        remotePluginVersion({ ...nightly, RAMULUS_DISTRIBUTION: channel, VITE_RAMULUS_DISTRIBUTION: channel }),
+      ).toBeUndefined();
+    }
+  });
+  it("rejects mismatched or malformed direct Nightly build metadata", () => {
+    for (const invalid of [
+      { VITE_RAMULUS_DISTRIBUTION: "beta" },
+      { RAMULUS_DISTRIBUTION: undefined },
+      { RAMULUS_RELEASE_VERSION: undefined },
+      { VITE_RAMULUS_RELEASE_VERSION: "1.2.3-nightly.41" },
+      ...["1.2.3-beta.42", "1.2.3", "1.2.3-nightly.0", "1.2.3-nightly.2100000001"].map((version) => ({
+        RAMULUS_RELEASE_VERSION: version,
+        VITE_RAMULUS_RELEASE_VERSION: version,
+      })),
+    ])
+      expect(() => remotePluginVersion({ ...nightly, ...invalid })).toThrow();
+  });
+  it("requires the remote query marker in Nightly JS alongside both direct update bridges", () => {
+    const web = createMobileCodeCheck(true, "web", nightly.RAMULUS_RELEASE_VERSION);
+    web.scan(Buffer.from("remoteViews"), "index.html");
+    web.scan(Buffer.from("RamulusApkUpdate"), "main.js");
+    expect(() => web.finish()).toThrow("remoteViews");
+    web.scan(Buffer.from("remoteViews"), "client.js");
+    expect(() => web.finish()).toThrow("RamulusFrontend");
+    web.scan(Buffer.from("RamulusFrontend"), "updates.js");
+    expect(() => web.finish()).not.toThrow();
+    expect(() => web.scan(Buffer.from("plugin.draft.import"), "lazy.js")).toThrow("plugin.draft.import");
+    const native = createMobileCodeCheck(true, "native", nightly.RAMULUS_RELEASE_VERSION);
+    expect(() => native.scan(Buffer.from("remoteViews"), "classes.dex")).toThrow("remoteViews");
+  });
   it.each(["utf8", "utf16le"] as const)("scans both APK channels for private plugin code in %s", (encoding) => {
     const scan = (marker: string, direct: boolean) => checkMobileCode(Buffer.from(marker, encoding), "lazy.js", direct);
     for (const direct of [true, false]) {
       for (const marker of [
+        "remoteViews",
         "plugin.draft.create",
         "plugin.draft.import",
         "plugin.draft.checkpoint",
@@ -215,6 +274,7 @@ describe("mobile plugin channels", () => {
     expect(mobilePluginBuild(direct)).toEqual({
       __RAMULUS_DIRECT_APK__: String(direct),
       __RAMULUS_STORE_BUILD__: "true",
+      __RAMULUS_REMOTE_PLUGINS__: "false",
     });
     for (const channel of web.profiles) {
       expect(channel.compiledFeatures).toEqual(["builtin"]);

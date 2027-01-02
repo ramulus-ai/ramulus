@@ -48,6 +48,9 @@ describe("Android Nightly packaging contract", () => {
 
   it("builds and uploads only the Nightly APK under the agreed artifact contract", () => {
     expect(builder).toContain('"assembleNightlyRelease"');
+    expect(builder).toContain('"assembleNightlyDebug"');
+    expect(builder).toContain('"--nightly-version"');
+    expect(workflow).toContain('verify-package.mjs --nightly-version "$INPUT_VERSION" "$apk_path"');
     expect(builder).toContain("`" + `Ramulus-Nightly-\${releaseVersion}-android.apk` + "`");
     expect(workflow).toContain("name: ramulus-android-nightly");
     expect(workflow).toContain(`Ramulus-Nightly-\${{ inputs.version }}-android.apk`);
