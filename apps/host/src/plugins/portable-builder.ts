@@ -331,6 +331,8 @@ export async function compilePlugin(
     return { ok: true, script, lockDigest, dependencies: lock.packages, ...(guide ? { guide } : {}) };
   } catch (error) {
     if (signal.aborted) throw signal.reason;
+    if (error instanceof Error && error.message === "isolation_unavailable")
+      return { ok: false, diagnostic: { code: "isolation_unavailable", retry: "none" } };
     return fail(
       error instanceof Error &&
         (error.message === "quota_exceeded" ||

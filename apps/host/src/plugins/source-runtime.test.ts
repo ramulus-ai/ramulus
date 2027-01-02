@@ -94,19 +94,22 @@ it("keeps probes read-only and installs just the requested adapters on the one-t
   expect(second.adapters).toEqual({ ...options, pluginModels: expect.any(Function) });
 });
 
-it("keeps isolated scripts when the private Desktop runtime or directory is damaged", async () => {
-  expect(sourceOptions(["desktop", "--plugin-connectors=bun"])).toBeUndefined();
-  const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };
-  vi.spyOn(runner, "qualifyDarwinScriptRuntime").mockResolvedValue(runtime);
-  const prepare = vi.spyOn(bun, "prepareBun").mockRejectedValue(new Error("invalid_binary"));
-  const { adapters, report } = await prepareSourcePlugins("desktop", new Set(["bun"]), "/missing/desktop.json");
-  expect(prepare).toHaveBeenCalledWith("desktop");
-  expect(report).toMatchObject({ scripts: "ready", directory: "unavailable", connectors: { bun: "unavailable" } });
-  expect(adapters?.pluginScripts).toBe(runtime);
-  expect(adapters?.pluginBun).toBeUndefined();
-  expect(adapters?.pluginBunRepair).toBe("desktop");
-  expect(adapters?.pluginDirectory).toBeUndefined();
-});
+it.each(["desktop", "nightly"] as const)(
+  "keeps isolated scripts when the %s Bun or directory is damaged",
+  async (mode) => {
+    expect(sourceOptions([mode, "--plugin-connectors=bun"])).toBeUndefined();
+    const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };
+    vi.spyOn(runner, "qualifyDarwinScriptRuntime").mockResolvedValue(runtime);
+    const prepare = vi.spyOn(bun, "prepareBun").mockRejectedValue(new Error("invalid_binary"));
+    const { adapters, report } = await prepareSourcePlugins(mode, new Set(["bun"]), "/missing/desktop.json");
+    expect(prepare).toHaveBeenCalledWith(mode);
+    expect(report).toMatchObject({ scripts: "ready", directory: "unavailable", connectors: { bun: "unavailable" } });
+    expect(adapters?.pluginScripts).toBe(runtime);
+    expect(adapters?.pluginBun).toBeUndefined();
+    expect(adapters?.pluginBunRepair).toBe("desktop");
+    expect(adapters?.pluginDirectory).toBeUndefined();
+  },
+);
 
 it("offers self-managed repair only when the explicitly requested Bun connector failed", async () => {
   const runtime = { runtime: "quickjs-wasm-v1" as const, execute: vi.fn() };

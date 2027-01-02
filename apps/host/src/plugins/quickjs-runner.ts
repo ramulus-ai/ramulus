@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
-import { release } from "node:os";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
 import {
   acceptsPluginValue,
   ChangedFile,
@@ -22,10 +20,20 @@ import type {
   WorkspaceTreeSnapshot,
 } from "../application/plugins/scripts.ts";
 import { ScriptBudgetError, StagedTestError, selectsFile, syntheticFile } from "../application/plugins/scripts.ts";
-import { checkDarwinSandbox, darwinPluginProcess, packageMetadata } from "./darwin-sandbox.ts";
+import {
+  checkDarwinSandbox,
+  darwinPluginProcess,
+  interrupted,
+  packageMetadata,
+  supportsDarwinRuntime,
+  verifyLauncher,
+} from "./darwin-sandbox.ts";
+
 import { compilePlugin, readScriptArtifact, type ScriptArtifact } from "./portable-builder.ts";
 import { quickJsProgram, realmSetup, runtimeSdk } from "./quickjs-program.ts";
 import { allowsStagedSource, safePluginText } from "./source-policy.ts";
+
+export { supportsDarwinRuntime, verifyLauncher } from "./darwin-sandbox.ts";
 
 const expected = "105c3bed22d457e43e3d1c3c1c6959fda62a8fe06f0fc8a985303c3a2be72232";
 const requireModule = createRequire(import.meta.url);
@@ -33,9 +41,6 @@ const requireModule = createRequire(import.meta.url);
 // plugin entries so the Host bundle carries no external SDK import.
 const guestSdk = JSON.stringify("ramulus");
 let running = 0;
-function interrupted(signal: unknown) {
-  return signal === "SIGTERM" || signal === "SIGINT" || signal === "SIGHUP";
-}
 
 function launch(request: object, signal: AbortSignal, progress?: (value: PluginRunProgress) => void) {
   const core = requireModule.resolve("quickjs-emscripten-core");
@@ -294,43 +299,6 @@ export function evaluatePluginSample(
   );
 }
 
-/** Restricted standalone qualification target. No guest, client, environment
- * variable or market policy can enable this adapter or name a launcher. */
-export function supportsDarwinRuntime() {
-  return (
-    process.platform === "darwin" &&
-    !process.versions.electron &&
-    process.arch === "arm64" &&
-    process.versions.node === "24.22.2" &&
-    release() === "27.3.0"
-  );
-}
-
-export async function verifyLauncher(signal: AbortSignal) {
-  if (!supportsDarwinRuntime()) throw Error("isolation_unavailable");
-  signal.throwIfAborted();
-  try {
-    await promisify(execFile)(
-      "/usr/bin/codesign",
-      [
-        "--verify",
-        "--strict",
-        '-R=anchor apple generic and identifier "node" and certificate leaf[subject.OU] = "HX7739G8FX"',
-        process.execPath,
-      ],
-      // Use the same signature deadline on cold qualification and on every
-      // launch. A busy machine can spend several seconds reading signed pages.
-      { env: {}, cwd: "/", signal, timeout: 6000, killSignal: "SIGKILL", maxBuffer: 8192 },
-    );
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof Error && "signal" in error && interrupted(error.signal)) throw Error("interrupted");
-    if (error instanceof Error && "killed" in error && error.killed) throw Error("runner_timeout");
-    throw Error("isolation_unavailable");
-  }
-  signal.throwIfAborted();
-}
-
 // Only the operator-selected virtual modules and a trusted entry enter the
 // compiler. The guest has no filesystem, project configuration or package manager.
 const isolatedTest: NonNullable<PluginScriptRuntime["runTest"]> = async (
@@ -404,8 +372,7 @@ const isolatedTest: NonNullable<PluginScriptRuntime["runTest"]> = async (
   return result.value;
 };
 
-/** Only the opt-in source launcher calls this. Qualify with fixed data,
- * before enabling any connectors. Keep the per-run signature check too. */
+/** Qualify with fixed data before enabling any connectors. Keep the per-run signature check too. */
 export type PluginProbe = "platform" | "signature" | "sandbox" | "compiler" | "guest";
 
 export async function qualifyDarwinScriptRuntime(

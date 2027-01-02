@@ -63,10 +63,10 @@ async function prepareReviewer(signal: AbortSignal) {
   return qualifyPiReview(darwinPiReviewProcess, pluginReviewRole, AbortSignal.any([signal, AbortSignal.timeout(6500)]));
 }
 
-// Only the source entry, explicit private builds and the Apple silicon Nightly standalone Host include this graph.
+// Only the source entry, explicit private builds and Apple silicon Nightly Hosts include this graph.
 // No command, environment variable, downloaded policy or plugin can supply code.
 export async function prepareSourcePlugins(
-  command: "doctor" | "start" | "desktop",
+  command: "doctor" | "start" | "desktop" | "nightly",
   requested: ReadonlySet<PluginConnector>,
   config?: string,
   operationsPath?: string,
@@ -142,7 +142,7 @@ export async function prepareSourcePlugins(
         ...(models ? { pluginModels: models } : {}),
         ...(bun ? { pluginBun: bun } : {}),
         ...(report.connectors.bun === "unavailable"
-          ? { pluginBunRepair: command === "desktop" ? "desktop" : "self-managed" }
+          ? { pluginBunRepair: command === "desktop" || command === "nightly" ? "desktop" : "self-managed" }
           : {}),
         ...(source ? { pluginDirectory: source } : {}),
         ...(operations ? { pluginOperations: operations } : {}),

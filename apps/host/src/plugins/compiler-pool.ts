@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { pluginSourceLimits } from "@ramulus/core";
 import type { PluginBuilder } from "../application/plugins/build.ts";
 import { compilerProgram } from "./compile-worker.ts";
-import { darwinPluginProcess, packageMetadata } from "./darwin-sandbox.ts";
+import { darwinPluginProcess, packageMetadata, verifyLauncher } from "./darwin-sandbox.ts";
 import { systemDeclarations } from "./system-declarations.ts";
 
 type Scope = NonNullable<Parameters<PluginBuilder>[2]>;
@@ -65,7 +65,7 @@ export class CompilerPool {
     ];
     const dir = dirname(typescript);
     const launch =
-      process.platform === "darwin" && !process.versions.electron
+      process.platform === "darwin"
         ? darwinPluginProcess(args, [
             typescript,
             packageMetadata(typescript),
@@ -133,9 +133,12 @@ export class CompilerPool {
   }
   async run(scope: Scope, request: string, signal: AbortSignal) {
     signal.throwIfAborted();
+    const key = JSON.stringify([scope.workspace, scope.owner, scope.draft]);
+    // Cold compilers must verify the independent launcher even after a bundle update.
+    if (process.platform === "darwin" && process.versions.electron && !this.#workers.has(key))
+      await verifyLauncher(signal);
     if (this.#closed) throw Error("interrupted");
     if (CompilerPool.#active >= 2) throw Error("quota_exceeded");
-    const key = JSON.stringify([scope.workspace, scope.owner, scope.draft]);
     if (!this.#workers.has(key) && this.#workers.size >= 2) {
       for (const [id, candidate] of this.#workers)
         if (!candidate.job) {

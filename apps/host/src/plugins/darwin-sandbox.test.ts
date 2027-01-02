@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,41 @@ import { expect, it, vi } from "vitest";
 import * as sandbox from "./darwin-sandbox.ts";
 import { darwinPluginProcess } from "./darwin-sandbox.ts";
 import { qualifyDarwinScriptRuntime, supportsDarwinRuntime } from "./quickjs-runner.ts";
+
+it.runIf(process.platform === "darwin")(
+  "uses only the Node inside the running Electron app for sandbox children",
+  () => {
+    const contents = realpathSync(mkdtempSync(join(tmpdir(), "Nightly App ")));
+    const execPath = join(contents, "MacOS", "Ramulus Nightly");
+    const dir = join(contents, "Resources/host/plugin-runtime");
+    const node = join(dir, "node");
+    try {
+      mkdirSync(join(contents, "MacOS"));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(execPath, "");
+      vi.stubGlobal(
+        "process",
+        Object.create(process, {
+          versions: { value: { ...process.versions, electron: "45.7.0" } },
+          execPath: { value: execPath },
+        }),
+      );
+      expect(() => sandbox.pluginNode()).toThrow();
+      symlinkSync(execPath, node);
+      expect(() => sandbox.pluginNode()).toThrow("isolation_unavailable");
+      rmSync(node);
+      writeFileSync(node, "");
+      expect(sandbox.pluginNode()).toBe(node);
+      const launch = darwinPluginProcess(["--version"], []);
+      expect(launch.executable).toBe("/usr/bin/sandbox-exec");
+      expect(launch.args.slice(-3)).toEqual([node, "--openssl-config=/dev/null", "--version"]);
+      expect(launch.env).toEqual({});
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(contents, { recursive: true, force: true });
+    }
+  },
+);
 
 it.runIf(process.platform === "darwin")(
   "denies ambient authority at the OS boundary even without Node permissions",
