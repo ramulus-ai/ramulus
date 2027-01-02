@@ -12,9 +12,12 @@ import { HostPicker, hostSourceLabel } from "../../settings/controls.tsx";
 import { StepUpInlinePanel } from "../../settings/host/StepUpInlinePanel.tsx";
 import type { ShellApi } from "../../shell/api.ts";
 import { useFormTier, useShell, useTabHidden } from "../../shell/context.ts";
+import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { useUi } from "../../state/ui-store.ts";
+import { BackgroundGuide } from "./MagpieBackground.tsx";
 import { MagpieFrame } from "./MagpieFrame.tsx";
-import { readMagpieOverview, remoteGateways } from "./magpie-bridge.ts";
+import { MagpieSyncButton } from "./MagpieSync.tsx";
+import { magpieObservationPolicy, magpieScope, readMagpieOverview, remoteGateways } from "./magpie-bridge.ts";
 import "../../styles/settings-pages.css";
 import "./magpie.css";
 
@@ -31,12 +34,7 @@ function useMagpieTarget() {
   const live = useHostTree((s) => s.connection);
   const connection = source ? source.enabled && source.connection : store.directory ? null : live;
   const host = useHostTree((s) => s.host);
-  const scope = JSON.stringify([
-    hostKey,
-    source?.reference ?? host?.id,
-    source?.host?.dataEpoch ?? host?.dataEpoch,
-    source?.authorization?.expiresAt,
-  ]);
+  const scope = source ? magpieScope(source) : JSON.stringify([hostKey, host?.id, host?.dataEpoch]);
   return { sources, source, scope, hostKey, connection, client: connection === "live" ? client : undefined };
 }
 
@@ -97,6 +95,7 @@ export function MagpieTopActions() {
   const t = useT();
   const phone = useFormTier() === "mobile";
   const showDesktop = useUi((s) => s.magpieDesktopScope === scope);
+  const ready = useUi((s) => s.magpieSync?.scope === scope);
   const single = source && sources?.length === 1;
   const label =
     single && (phone || !source.local)
@@ -112,9 +111,59 @@ export function MagpieTopActions() {
         value={hostKey}
         onChange={(key) => api.ui.getState().set(() => ({ magpieHostKey: key }))}
       />
-      {showDesktop && client && <DesktopButton key={`desktop:${scope}`} variant="toolbar" />}
-      {client && (!source?.capabilities || source.capabilities.includes("admin")) && <ConnectionsButton key={scope} />}
+      <div className="magpie-top-actions">
+        {ready && <MagpieSyncButton scope={scope} />}
+        {showDesktop && client && <DesktopButton key={`desktop:${scope}`} variant="toolbar" />}
+        {client && (!source?.capabilities || source.capabilities.includes("admin")) && (
+          <ConnectionsButton key={scope} />
+        )}
+        {ready && <MagpieMore key={`more:${scope}`} />}
+      </div>
     </div>
+  );
+}
+
+function MagpieMore() {
+  const api = useShell();
+  const t = useT();
+  const env = useDeviceEnvironment();
+  const hideKeys = env.formFactor === "phone" && env.input.keyboardMode === "virtual";
+  const dismiss = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => dismiss.current?.(), []);
+  const appearance = () => api.openSettings("appearance");
+  if (hideKeys) {
+    return (
+      <button
+        type="button"
+        className="ibtn"
+        aria-label={t("set.appearance")}
+        data-tip={t("magpie.appearanceManaged")}
+        onClick={appearance}
+      >
+        <Icon name="palette" cls="sm" />
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="ibtn magpie-more"
+      aria-haspopup="menu"
+      aria-label={t("common.more")}
+      data-tip={t("common.more")}
+      onClick={(event) => {
+        dismiss.current = api.overlays.menu(
+          event.currentTarget,
+          [
+            { icon: "palette", label: t("magpie.followsAppearance"), run: appearance },
+            { icon: "keyboard", label: t("set.keys"), run: () => api.openSettings("keys", "keys.go-magpie") },
+          ],
+          { align: "end", toggle: true },
+        );
+      }}
+    >
+      <Icon name="more" cls="sm" />
+    </button>
   );
 }
 
@@ -187,6 +236,7 @@ function ConnectionsButton({ fallback = false }: { fallback?: boolean }) {
       className={fallback ? "btn" : "btn ghost magpie-top-connections"}
       aria-haspopup="dialog"
       aria-label={t("magpie.connections")}
+      data-tip={fallback ? undefined : t("magpie.connections")}
       onClick={(event) => {
         dismiss.current = overlays.popover(event.currentTarget, (close) => <Connections close={close} />, {
           align: "end",
@@ -261,13 +311,18 @@ function HostMagpie({
     api.host,
     canManage ? resourceKey : null,
     (signal) => readMagpieOverview(client, signal),
-    { staleTimeMs: 60_000, gcTimeMs: 120_000 },
+    magpieObservationPolicy,
   );
   const panel = !!close;
   const missing = data?.state === "missing";
   const bridge = data?.canEmbed && !missing && client.magpie?.web && client.magpie.request ? client.magpie : null;
   // A model gateway that requires a key still has its own native Web login.
   const running = data?.state === "healthy" || data?.state === "unauthorized";
+  const syncStopped =
+    data?.state === "stopped" &&
+    data.sync.automatic !== false &&
+    data.sync.state !== "off" &&
+    data.sync.state !== "unknown";
   const embedded = bridge && (started || running);
   const showDetails = canManage && (panel || !embedded);
   useEnsureDeferredSnapshot(showDetails);
@@ -347,8 +402,17 @@ function HostMagpie({
       </div>
     );
   }
-  if (!panel && embedded && !error && !awaitingObservation) {
-    return <MagpieFrame bridge={bridge} fallback={<ConnectionsButton fallback />} />;
+  if (!panel && embedded && data && !error && !awaitingObservation) {
+    return (
+      <MagpieFrame
+        bridge={bridge}
+        scope={scope}
+        target={source}
+        data={data}
+        refresh={refresh}
+        fallback={<ConnectionsButton fallback />}
+      />
+    );
   }
   if (!error && ((loading && !data) || awaitingObservation))
     return (
@@ -415,7 +479,15 @@ function HostMagpie({
               <Icon name="server" cls="sm" />
               {t("magpie.local")}
             </h3>
-            {data && !error && <GatewayState data={data} />}
+            {data &&
+              !error &&
+              (refreshing && data.state === "stopped" ? (
+                <span className="magpie-status" role="status">
+                  {t("magpie.loading")}
+                </span>
+              ) : (
+                <GatewayState data={data} />
+              ))}
           </div>
           {error ? (
             <p role="alert">{t("magpie.error")}</p>
@@ -427,7 +499,9 @@ function HostMagpie({
             {recheck}
           </div>
         </section>
-        {data && !missing && !error && <NativeGuides sync={data.sync} />}
+        {data && !missing && !error && (
+          <NativeGuides data={data} scope={scope} close={close} syncStopped={syncStopped} />
+        )}
         {direct}
       </>
     );
@@ -446,13 +520,15 @@ function HostMagpie({
         ) : (
           <p>
             {t(
-              missing
-                ? "magpie.missing"
-                : bridge
-                  ? "magpie.webHint"
-                  : data?.state === "stopped"
-                    ? "magpie.stopped"
-                    : "magpie.manual",
+              syncStopped
+                ? "magpie.syncBackground"
+                : missing
+                  ? "magpie.missing"
+                  : bridge
+                    ? "magpie.webHint"
+                    : data?.state === "stopped"
+                      ? "magpie.stopped"
+                      : "magpie.manual",
             )}
           </p>
         )}
@@ -496,8 +572,24 @@ function HostMagpie({
   );
 }
 
-function NativeGuides({ sync }: { sync: MagpieObservation["sync"] }) {
+function NativeGuides({
+  data,
+  scope,
+  close,
+  syncStopped,
+}: {
+  data: MagpieObservation;
+  scope: string;
+  close: () => void;
+  syncStopped: boolean;
+}) {
   const api = useShell();
+  const { sync } = data;
+  const hasSyncAction = useUi((s) => s.magpieSync?.scope === scope);
+  // A successful last sync can outlive the gateway. Retain failures and
+  // replacement notices even when automatic sync is paused.
+  const paused = syncStopped && !hasSyncAction && sync.state === "synced";
+  const configured = sync.state !== "off" && sync.state !== "unknown";
   const t = useT();
   const locale = useLocale();
   const guideLocale = locale.startsWith("zh") ? "zh/" : locale === "ja" ? "ja/" : "";
@@ -520,12 +612,29 @@ function NativeGuides({ sync }: { sync: MagpieObservation["sync"] }) {
             </button>
           </div>
           {topic === "sync" && (
-            <span className="magpie-status" data-state={sync.state}>
-              {sync.provider && `${sync.provider} · `}
-              {t(sync.state === "unknown" ? "magpie.status.unknown" : `magpie.syncStatus.${sync.state}`)}
-            </span>
+            <div className="magpie-row">
+              <span className="magpie-status" data-state={paused ? "stopped" : sync.state}>
+                {sync.provider && `${sync.provider} · `}
+                {t(
+                  paused
+                    ? "state.paused"
+                    : sync.state === "unknown"
+                      ? "magpie.status.unknown"
+                      : `magpie.syncStatus.${sync.state}`,
+                )}
+              </span>
+              <MagpieSyncButton scope={scope} close={close} />
+            </div>
           )}
-          <p>{t(`magpie.${topic}Guide`)}</p>
+          {topic === "sync" && configured && sync.automatic === false ? (
+            <p>{t("magpie.syncManualOnly")}</p>
+          ) : topic === "sync" && configured && data.background ? (
+            <BackgroundGuide background={data.background} scope={scope} />
+          ) : (
+            (topic !== "sync" || configured || !hasSyncAction) && (
+              <p>{t(topic === "sync" && configured ? "magpie.syncBackground" : `magpie.${topic}Guide`)}</p>
+            )
+          )}
         </section>
       ))}
     </>

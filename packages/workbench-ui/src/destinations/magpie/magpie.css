@@ -31,46 +31,6 @@
   position: absolute;
   visibility: hidden;
 }
-.magpie-frame-guide {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 4px 10px;
-  border-block-end: 1px solid var(--hairline);
-}
-.magpie-frame-guide .btn {
-  color: var(--secondary);
-  white-space: normal;
-  height: auto;
-  min-height: 30px;
-  line-height: 1.3;
-}
-@media (hover: hover) and (pointer: fine) {
-  .magpie-frame-guide .btn:hover {
-    color: var(--text);
-  }
-}
-/* Keep the tap area inside the guide. The frame clips the usual .btn.xs hit pad. */
-@media (pointer: coarse) {
-  .magpie-frame-guide {
-    padding-block: 0;
-  }
-  :root .magpie-frame-guide .btn.xs {
-    min-height: 44px;
-  }
-  :root .magpie-frame-guide .btn.xs::after {
-    content: none;
-  }
-}
-@container stage (max-width: 720px) {
-  .magpie-frame-guide {
-    padding: 0 6px;
-  }
-  .magpie-frame-guide .btn {
-    min-height: 44px;
-  }
-}
 .magpie-wait,
 .magpie-intro,
 .magpie-setup,
@@ -338,20 +298,32 @@
 .magpie-tools .hostpick small {
   display: none;
 }
-.magpie-top-connections,
-.magpie-top-desktop {
+.magpie-startup p {
+  flex: 1 1 160px;
+}
+.magpie-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: auto;
   flex: none;
 }
-.magpie-top-desktop {
-  margin-inline-start: auto;
+.magpie-top-actions .btn {
   padding-inline: 10px;
+  min-width: var(--ctl-h);
+}
+.magpie-top-actions .btn > span:not(.spin) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.magpie-sync-short {
+  display: none;
 }
 .mob-top-actions .magpie-tools {
   flex: 1;
-  justify-content: space-between;
 }
 .mob-top-actions .magpie-tools .hostpick {
-  height: 38px;
   max-width: min(44vw, 202px);
 }
 .mob-top-actions .magpie-host {
@@ -362,35 +334,63 @@
   font-size: var(--text-control);
   font-weight: 500;
 }
-.mob-top-actions .magpie-top-connections {
-  min-width: 44px;
-  max-width: 48%;
-  padding-inline: 10px;
-}
-.mob-top-actions .magpie-top-desktop {
-  min-width: 44px;
-  max-width: 46%;
-  padding-inline: 8px;
-}
-.mob-top-actions .magpie-desktop-label,
-.mob-top-actions .magpie-top-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-@container shelltop (max-width: 350px) {
-  .mob-top-actions .magpie-desktop-label {
+/* Keep the active Host and primary action readable as the shell narrows.
+   Compact actions retain their full accessible name and Workbench tooltip. */
+@container shelltop (max-width: 940px) {
+  .magpie-top-actions:has(.magpie-top-sync) .magpie-desktop-label {
     display: none;
   }
 }
-@container shelltop (max-width: 312px) {
-  .mob-top-actions .magpie-top-label {
+@container shelltop (max-width: 790px) {
+  .magpie-top-actions:has(.magpie-top-sync) .magpie-top-label {
+    display: none;
+  }
+  .magpie-top-actions .btn {
+    padding-inline: 7px;
+  }
+  .magpie-top-sync > span:first-of-type {
+    display: none;
+  }
+  .magpie-top-sync .magpie-sync-short {
+    display: inline;
+  }
+}
+@container shelltop (max-width: 448px) {
+  .magpie-top-actions .magpie-desktop-label,
+  .magpie-tools:has(.hostpick) .magpie-sync-short {
+    display: none;
+  }
+}
+@container shelltop (max-width: 350px) {
+  .mob-top-actions .magpie-host {
+    padding-inline: 0;
+  }
+  .magpie-top-actions {
+    gap: 0;
+  }
+  .magpie-top-sync .magpie-sync-short,
+  .magpie-top-label {
     display: none;
   }
 }
 @media (pointer: coarse), (max-width: 719px), (max-width: 900px) and (max-height: 500px) {
-  .magpie-tools :is(.magpie-top-desktop, .magpie-top-connections) {
+  :root .magpie-tools .hostpick,
+  :root .magpie-top-actions .btn {
+    min-width: 44px;
     height: 44px;
+  }
+  /* Give the edge action a full target inside the row. The shared tablet
+     icon padding would otherwise overlap the adjacent action. */
+  :root .magpie-top-actions .ibtn,
+  :root[data-pointer="coarse"] .topbar .magpie-tools .magpie-top-actions .ibtn {
+    width: 44px;
+    height: 44px;
+    &::after {
+      content: none;
+    }
+  }
+  :root .magpie-top-actions .btn::after {
+    content: none;
   }
   .magpie-page :is(.magpie-actions, .magpie-details, .magpie-direct) .btn,
   .magpie-pop .magpie-connections button {

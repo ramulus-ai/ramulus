@@ -364,6 +364,8 @@ Kilo、Factory Droid 和 MiniMax Code 显式绑定 Magpie 后，Host 通过回�
 
 Magpie 集成按需检查 Host 所在机器的安装情况。`GET /api/magpie/status` 沿用凭据管理权限，只返回网关状态、回环地址、版本、同步状态、存储后端名称和启动能力。Host 合并并发检查，并限制每条 CLI 命令的运行时间。配对管理员可查看状态。仅操作员可以请求 `POST /api/magpie/handoff`，其中 `surface` 仅接受 `magpie` 或 `sync`。启动回执只确认原生进程已创建。同步配置、备份存储凭据及冲突处理均由 Magpie 管理。
 
+识别到自动同步计划后，Host 还会查询 `magpie autostart`，在 macOS 和 Linux 上也查询 `magpie daemon status`。额外状态只包含网关进程类型和启动状态。服务输出可能含有私密管理链接，禁止记录或返回原文。仅手动同步时跳过两项查询。
+
 直连网关使用所选 Host 原有的 SecretVault 和绑定机制。远程模型验证拒绝重定向，并隐藏上游错误正文。集成不会生成 Magpie 管理链接、安装软件、开启共享或在 Host 之间复制凭据。
 
 ## 视频工作室

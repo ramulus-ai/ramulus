@@ -765,7 +765,38 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "magpie.openFailed": "실행 여부를 확인할 수 없습니다. 이 Host에서 Magpie 상태를 확인하세요.",
   "magpie.recheck": "다시 확인",
   "magpie.installGuide": "Magpie 다운로드",
+  "magpie.syncShort": "동기화",
   "magpie.sync": "동기화 및 백업",
+  "magpie.setupSync": "동기화 설정",
+  "magpie.manageSync": "동기화 관리",
+  "magpie.joinSync": "{host}을(를) 어느 호스트와 동기화할까요?",
+  "magpie.joinHint":
+    "동기화를 완료한 호스트를 선택하세요. Magpie가 암호화된 설정을 보냅니다. 같은 암호문을 입력하고 변경 내용을 미리 본 후 동기화를 켜세요.",
+  "magpie.manualSync": "직접 설정",
+  "magpie.useSetup": "이 설정 사용",
+  "magpie.syncSourceNotReady": "원본 호스트에서 Magpie를 시작하고 동기화가 완료되었는지 확인한 후 다시 시도하세요.",
+  "magpie.syncDraft":
+    "작성 중인 내용은 그대로 유지됩니다. 동기화 설정을 가져오기 전에 Magpie에서 열린 양식을 닫으세요.",
+  "magpie.syncUnavailable":
+    "설정을 열거나 가져올 수 없습니다. 연결을 확인하거나 Magpie의 설정 → 동기화 및 백업에서 계속하세요.",
+  "magpie.connectHint":
+    "연결하면 이 기기에 상대 호스트의 전체 관리 권한이 부여됩니다. 동기화 설정은 별도로 확인합니다.",
+  "magpie.connectFailed": "연결을 확인하지 못했습니다. 설정에서 호스트 연결을 확인하고 다시 시도하세요.",
+  "magpie.loginGuide": "로그인할 때 Magpie를 시작하면 이 페이지를 닫아도 동기화가 계속됩니다.",
+  "magpie.syncManualOnly": "자동 동기화가 꺼져 있습니다. 동기화 및 백업에서 주기를 선택하면 다시 시작됩니다.",
+  "magpie.loginEnable": "로그인 시 시작",
+  "magpie.loginNext": "다음 로그인부터 시작합니다. 지금도 동기화를 계속하려면 Magpie를 여세요.",
+  "magpie.loginOn": "로그인할 때 Magpie가 시작됩니다.",
+  "magpie.loginApproval": "시스템 설정 → 일반 → 로그인 항목 → 백그라운드에서 허용에서 Magpie를 허용하세요.",
+  "magpie.loginUnknown": "시작 설정을 확인할 수 없습니다. Magpie 앱에서 로그인 시 시작을 확인하세요.",
+  "magpie.serviceGuide":
+    "백그라운드 서비스를 사용하려면 이 페이지를 닫고 게이트웨이가 멈추면 호스트에서 실행하세요. 시작 방식은 하나만 선택하세요.",
+  "magpie.serviceOn": "Magpie 서비스가 실행 중이며 부팅 또는 로그인 시 자동 시작됩니다.",
+  "magpie.serviceStopped": "서비스가 중지되었습니다. 게이트웨이 포트가 비면 호스트에서 서비스를 시작하세요.",
+  "magpie.serviceManual": "서비스가 실행 중이지만 자동 시작은 꺼져 있습니다. 호스트에서 확인하세요.",
+  "magpie.serviceCheck": "서비스 자동 시작이 켜져 있습니다. 호스트에서 게이트웨이 프로세스를 확인하세요.",
+  "magpie.syncBackground":
+    "동기화 설정이 저장되었습니다. 이 페이지를 떠난 후에도 자동으로 동기화하려면 Magpie 앱이나 서비스를 계속 실행해 주세요.",
   "magpie.syncGuide": "설정을 동기화하려면 각 컴퓨터에서 Magpie를 열고 설정 → 동기화 및 백업으로 이동하세요.",
   "magpie.syncStatus.off": "꺼짐",
   "magpie.syncStatus.configured": "첫 동기화 대기 중",

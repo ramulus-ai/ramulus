@@ -780,7 +780,41 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "magpie.openFailed": "Impossible de confirmer le lancement. Vérifiez l’état de Magpie sur ce Host.",
   "magpie.recheck": "Vérifier à nouveau",
   "magpie.installGuide": "Obtenir Magpie",
+  "magpie.syncShort": "Synchro",
   "magpie.sync": "Synchronisation et sauvegarde",
+  "magpie.setupSync": "Configurer la synchronisation",
+  "magpie.manageSync": "Gérer la synchronisation",
+  "magpie.joinSync": "Avec quel hôte synchroniser {host} ?",
+  "magpie.joinHint":
+    "Choisissez un hôte déjà synchronisé. Magpie envoie la configuration chiffrée. Saisissez la même phrase secrète et vérifiez les changements avant d’activer la synchronisation.",
+  "magpie.manualSync": "Configurer à la main",
+  "magpie.useSetup": "Utiliser ces réglages",
+  "magpie.syncSourceNotReady":
+    "Démarrez Magpie sur l’hôte source et vérifiez que la synchronisation a réussi avant de réessayer.",
+  "magpie.syncDraft":
+    "Votre brouillon est intact. Fermez le formulaire ouvert dans Magpie avant d’importer les réglages de synchronisation.",
+  "magpie.syncUnavailable":
+    "Impossible d’ouvrir ou d’importer les réglages. Vérifiez la connexion ou continuez dans Magpie sous Réglages → Synchronisation et sauvegarde.",
+  "magpie.connectHint":
+    "La connexion donne à cet appareil le contrôle complet de l’autre hôte. Vous confirmerez la synchronisation séparément.",
+  "magpie.connectFailed": "Connexion non confirmée. Vérifiez les hôtes dans les réglages, puis réessayez.",
+  "magpie.loginGuide": "Lancez Magpie à la connexion pour continuer à synchroniser après avoir quitté cette page.",
+  "magpie.syncManualOnly":
+    "Synchronisation automatique désactivée. Pour la reprendre, choisissez un intervalle dans Synchronisation et sauvegarde.",
+  "magpie.loginEnable": "Lancer à la connexion",
+  "magpie.loginNext":
+    "Magpie démarrera à la prochaine connexion. Ouvrez l’application maintenant pour maintenir la synchronisation.",
+  "magpie.loginOn": "Magpie est configuré pour démarrer à la connexion.",
+  "magpie.loginApproval": "Autorisez Magpie dans Réglages Système → Général → Ouverture → Autoriser en arrière-plan.",
+  "magpie.loginUnknown": "Démarrage non confirmé. Vérifiez l’ouverture à la connexion dans Magpie.",
+  "magpie.serviceGuide":
+    "Pour utiliser le service, fermez cette page, attendez l’arrêt de la passerelle et exécutez la commande sur l’hôte. Choisissez un seul mode de démarrage.",
+  "magpie.serviceOn": "Le service Magpie fonctionne et démarre au démarrage ou à la connexion.",
+  "magpie.serviceStopped": "Le service est arrêté. Démarrez-le sur l’hôte une fois le port de la passerelle libéré.",
+  "magpie.serviceManual": "Le service fonctionne sans démarrage automatique. Vérifiez son état sur l’hôte.",
+  "magpie.serviceCheck": "Démarrage automatique du service activé. Vérifiez le processus de passerelle sur l’hôte.",
+  "magpie.syncBackground":
+    "Vos réglages sont enregistrés. Laissez l’application ou le service Magpie en marche pour que la synchronisation automatique continue après avoir quitté cette page.",
   "magpie.syncGuide":
     "Pour synchroniser vos paramètres, ouvrez Magpie sur chaque ordinateur et accédez à Paramètres → Synchronisation et sauvegarde.",
   "magpie.syncStatus.off": "Désactivée",
