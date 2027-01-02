@@ -324,3 +324,103 @@ it("keeps the store SSE cursor and revocations without exposing draft, publisher
     },
   ]);
 });
+
+it.each([false, true])("allows only validated Nightly shared panels, with remote views %s", async (remote) => {
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  vi.stubGlobal("__RAMULUS_REMOTE_PLUGINS__", remote);
+  const { createHostClient } = await import("./host-client.ts");
+  const panel = {
+    workspaceId: "ws",
+    installationId: "p-report",
+    generation: 1,
+    digest: "a".repeat(64),
+    title: "Report",
+    status: "active",
+    origin: "private",
+    entry: "script",
+    view: "open",
+    actions: ["open"],
+  };
+  const { result: _result, ...base } = run;
+  const shared = {
+    ...base,
+    installationId: panel.installationId,
+    frame: {
+      ...run.frame!,
+      root: {
+        kind: "panel",
+        title: "Report",
+        key: "root",
+        children: [{ kind: "text", key: "report", text: "Today" }],
+      },
+    },
+  };
+  let current: unknown = shared;
+  const commands: string[] = [];
+  const fetch = vi.fn(async (path: unknown, init?: RequestInit) => {
+    if (init?.body) {
+      const { commandId } = JSON.parse(String(init.body));
+      commands.push(commandId);
+      return Response.json({ commandId, status: "accepted", result: {}, error: null, at: 1 });
+    }
+    if (String(path).includes("/installations")) {
+      expect(String(path).includes("remoteViews=1")).toBe(remote);
+      return Response.json({
+        canManage: true,
+        items: [panel, { ...panel, installationId: "hidden", actions: ["open", "admin"] }],
+        cursor: null,
+        seq: 1,
+      });
+    }
+    if (String(path).includes("/changes"))
+      return Response.json({
+        seq: 2,
+        reset: false,
+        events: [
+          {
+            workspaceId: "ws",
+            seq: 2,
+            type: "plugin.access.changed",
+            resourceId: "workspace",
+            revision: 1,
+            status: "revoked",
+          },
+        ],
+      });
+    return Response.json(current);
+  });
+  const client = createHostClient({ baseUrl: "http://host.local", token: "fixture", fetch });
+  const api = client.plugins!;
+  const invoke = { installationId: panel.installationId, generation: 1, actionId: "open", resourceRefs: [], input: {} };
+  const send = () => api.command("ws", "plugin.invoke", invoke, undefined, "cmd-share");
+  await expect(send()).rejects.toThrow("unsupported_channel");
+  expect(await api.list("ws")).toEqual({ canManage: false, items: remote ? [panel] : [], cursor: null, seq: 1 });
+  if (!remote) {
+    await expect(send()).rejects.toThrow("unsupported_channel");
+    await expect(api.run("ws", "visible")).rejects.toThrow("unsupported_channel");
+    return;
+  }
+  await expect(send()).resolves.toMatchObject({ status: "accepted" });
+  await expect(client.command("plugin.invoke", { workspaceId: "ws", ...invoke }, "cmd-other")).resolves.toMatchObject({
+    status: "accepted",
+  });
+  for (const change of [
+    { generation: 2 },
+    { resourceRefs: ["file"] },
+    { input: { path: "a" } },
+    { installationId: "hidden" },
+  ])
+    await expect(api.command("ws", "plugin.invoke", { ...invoke, ...change })).rejects.toThrow("unsupported_channel");
+  await expect(api.run("ws", "visible")).resolves.toEqual(shared);
+  await expect(client.command("plugin.input", input, "cmd-fake")).rejects.toThrow("unsupported_channel");
+  current = { ...shared, frame: run.frame };
+  await expect(api.run("ws", "visible")).rejects.toThrow("unsupported_channel");
+  await api.changes("ws", 1);
+  await expect(send()).rejects.toThrow("unsupported_channel");
+  current = shared;
+  await expect(api.run("ws", "visible")).rejects.toThrow("unsupported_channel");
+  await api.list("ws");
+  api.clear();
+  await expect(send()).rejects.toThrow("unsupported_channel");
+  expect(commands).toEqual(["cmd-share", "cmd-other"]);
+});

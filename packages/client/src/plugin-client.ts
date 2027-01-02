@@ -63,6 +63,8 @@ import {
   presentPluginFrame,
   Receipt,
   Routes,
+  remotePluginBuild,
+  remotePluginInstallation,
   restrictedPluginBuild,
   storePluginSupport,
   storeRanking,
@@ -288,7 +290,10 @@ export function createPluginClient(
     restrictedPluginBuild
       ? Catalog.transform<Catalog>(({ retained: _retained, ...page }) => ({
           ...page,
-          items: page.items.filter((item) => storeRanking(item, workspaceId)),
+          items: page.items.filter(
+            (item) =>
+              storeRanking(item, workspaceId) || (remotePluginBuild && remotePluginInstallation(item, workspaceId)),
+          ),
           canManage: false,
           cursor: null,
         }))
@@ -569,9 +574,13 @@ export function createPluginClient(
     list(workspaceId: string, cursor?: string, signal?: AbortSignal) {
       const path = query(Routes.pluginInstallations, workspaceId, {
         ...(cursor ? { cursor } : {}),
+        ...(remotePluginBuild ? { remoteViews: "1" } : {}),
         ...availability,
       });
-      return read(catalog(workspaceId), path, { signal: signalOf(signal) });
+      return read(catalog(workspaceId), path, { signal: signalOf(signal) }).then((page) => {
+        if (remotePluginBuild && !cursor) store?.remember(workspaceId, page);
+        return page;
+      });
     },
     details: restrictedPluginBuild
       ? unavailable
@@ -580,6 +589,7 @@ export function createPluginClient(
             PluginDetails,
             query(Routes.pluginDetails(id), workspaceId, {
               ...availability,
+              remoteViews: "1",
             }),
             signal,
           );

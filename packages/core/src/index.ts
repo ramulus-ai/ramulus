@@ -72,6 +72,7 @@ export * from "./plugins/protocol.ts";
 export * from "./plugins/pulls.ts";
 export * from "./plugins/ranking.ts";
 export * from "./plugins/registry.ts";
+export * from "./plugins/remote-views.ts";
 export * from "./plugins/source-bundle.ts";
 export * from "./plugins/source-files.ts";
 export * from "./plugins/source-zip.ts";
