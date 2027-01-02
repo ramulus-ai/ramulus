@@ -2171,7 +2171,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "effort.ultra": "Ультра",
   "effort.persistent": "Постоянный",
   "draft.setupInstall": "После установки Ramulus проверит активные сеансы",
-  "draft.browseAgents": "Все агенты ({n})",
+  "draft.browseAgents":
+    "{n, plural, one {Показать # агента} few {Показать всех # агентов} many {Показать всех # агентов} other {Показать # агента}}",
   "draft.setupReuse": "Выберите существующий аккаунт только для этого чата",
   "draft.chooseAccount": "Выбрать аккаунт для {name}",
   "draft.accountFound": "Аккаунт найден",

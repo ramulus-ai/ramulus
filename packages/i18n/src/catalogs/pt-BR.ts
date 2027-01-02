@@ -2133,7 +2133,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "effort.ultra": "Ultra",
   "effort.persistent": "Persistente",
   "draft.setupInstall": "Após a instalação, o Ramulus verifica se há sessões ativas",
-  "draft.browseAgents": "Ver todos os {n} agentes",
+  "draft.browseAgents": "{n, plural, one {Ver # agente} other {Ver todos os # agentes}}",
   "draft.setupReuse": "Escolha uma conta existente só para esta conversa",
   "draft.chooseAccount": "Escolher conta de {name}",
   "draft.accountFound": "Conta encontrada",

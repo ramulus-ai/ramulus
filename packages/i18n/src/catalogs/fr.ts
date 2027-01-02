@@ -2151,7 +2151,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "effort.ultra": "Ultra",
   "effort.persistent": "Persistant",
   "draft.setupInstall": "Après l’installation, Ramulus recherche les sessions existantes",
-  "draft.browseAgents": "Voir les {n} agents",
+  "draft.browseAgents": "{n, plural, one {Voir # agent} other {Voir les # agents}}",
   "draft.setupReuse": "Choisissez un compte existant pour cette conversation uniquement",
   "draft.chooseAccount": "Choisir un compte {name}",
   "draft.accountFound": "Compte trouvé",

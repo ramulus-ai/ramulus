@@ -2146,7 +2146,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "effort.ultra": "Ultra",
   "effort.persistent": "Dauerhaft",
   "draft.setupInstall": "Nach der Installation prüft Ramulus vorhandene Anmeldungen",
-  "draft.browseAgents": "Alle {n} Agents anzeigen",
+  "draft.browseAgents": "{n, plural, one {# Agent anzeigen} other {Alle # Agents anzeigen}}",
   "draft.setupReuse": "Wähle ein vorhandenes Konto nur für diesen Chat",
   "draft.chooseAccount": "Konto für {name} wählen",
   "draft.accountFound": "Konto gefunden",
