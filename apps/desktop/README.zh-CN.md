@@ -2,7 +2,7 @@
 
 [English](README.md) · [发版与应用更新](../../docs/zh-CN/engineering/releases.md)
 
-发布包在 `Resources/legal/`（Windows 和 Linux 为 `resources/legal/`）保留许可和版权声明。安装包内含 uv、uvx、ripgrep（rg）和 jq。需要 Bun 或 Git 时，可使用已有安装，或通过运行时管理按需获取 Bun 和 Windows 版 MinGit。首次下载需要网络。
+发布包在 `Resources/legal/`（Windows 和 Linux 为 `resources/legal/`）保留许可和版权声明。安装包内含 uv、uvx、ripgrep（rg）和 jq。日常开发需要 Bun 或 Git 时，可使用已有安装，或通过运行时管理按需获取 Bun 和 Windows 版 MinGit。首次下载需要网络。
 
 原生媒体与附件 I/O（`src/main/file-io.ts`）仅向受信任主渲染进程暴露 `saveFile`、`copyFile`、`copyImage` 与 `revealPath` 桥接：下载默认以原子方式去重写入系统「下载」目录（并附带可直接定位文件的提示条），同时支持原生「另存为…」弹窗；复制原图/原附件会写入系统文件剪贴板（`text/uri-list` → macOS `NSFilenamesPboardType` / Windows `CF_HDROP`），图片默认同时写入 PNG 位图与原文件引用；本机工作区文件经 `realpath` 边界校验后直接零拷贝落盘或入剪贴板，远端直连 Host 则仅允许从已配对源的 `/media-stream/` 签发票据流式写盘；「在文件管理器中显示」支持已注册本地工作区内的任意文件、Companion 工作区文件以及当前会话刚保存的下载文件，同时严防符号链接逃逸与未授权路径。
 
@@ -14,13 +14,15 @@
 
 Ramulus Desktop 基于 Electron 运行。
 
-桌面 Nightly 在主导航末尾提供实验性「插件」。随附的 Host 运行内置改动排行。需要在本机创作脚本时，请使用 [Nightly 独立 Host](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 的同源网页。正式版和 Beta 不显示这个入口。
+桌面 Nightly 在主导航末尾提供实验性「插件」。在[符合条件的 Apple 芯片 Mac](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 上，打开「插件」即可在桌面端创建、预览和安装 TypeScript 插件。正式版和 Beta 不显示这个入口。
 
-[Host 打包器](scripts/bundle-computer.ts)支持[独立插件 Host](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和显式选择的[本地 Mac 应用](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)。`package:local --private-plugins` 生成 **Ramulus Plugins.app**，使用单独的配置目录并随附带签名的 Node 和 Bun。普通打包流程拒绝混入私有运行时。单独安装受管 Bun 不会授予插件访问权。
+Host 由 Electron 管理。macOS ARM64 Nightly 随包提供 TypeScript、QuickJS/Wasm 和插件专用的 `host/plugin-runtime/{node,bun}`。首次需要脚本时才检查隔离环境。检查失败仍可使用内置改动排行。若只有 Bun 校验失败，普通脚本仍可使用。系统工具只使用随包 Bun，每个插件版本都需单独确认。
+
+[Host 打包器](scripts/bundle-computer.ts)也支持[独立插件 Host](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和单独的[本地 Mac 试用版](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)。`package:local --private-plugins` 生成 **Ramulus Plugins.app**，使用独立的配置目录并随附带签名的 Node 和 Bun。发行打包会拒绝私有试用版文件。
 
 试用版默认使用独立目录 `~/.ramulus-plugins`。如需另行试用，请将 `RAMULUS_PLUGINS_HOME` 设为新目录的绝对路径。应用在打开 Electron 存储或启动 Host 之前检查目录归属与链接。旧试用包已标记为 `official` 的目录请原样保留，另选新目录。
 
-[桌面集成验证](../../docs/zh-CN/engineering/plugin-distribution.md#本机验证桌面客户端)可让隔离的 Electron 开发客户端连接另行启用插件的 Node Host。只有本机操作员能浏览私有目录或确认精确版本的信任。普通桌面安装包不包含这个 Host 变体。
+[桌面集成验证](../../docs/zh-CN/engineering/plugin-distribution.md#本机验证桌面客户端)可让隔离的 Electron 开发客户端连接另行启用插件的 Node Host。只有本机操作员能浏览私有目录或确认精确版本的信任。
 
 ### 通行密钥登录
 

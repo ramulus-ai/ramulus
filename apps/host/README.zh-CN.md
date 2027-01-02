@@ -228,11 +228,13 @@ Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设
 
 macOS 上的 `computer.window` 可在隐私同步后测量用户已在观察的窗口。[协调器](src/computer/coordinator.ts)两次核对身份和焦点，只返回获准读取的一项尺寸。插件无法发起观察。
 
-[独立插件入口](src/standalone-plugins.ts)脱离工作树后沿用相同的诊断和启动检查。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。面向 Apple 芯片的 Nightly 独立 Host 也提供此入口。前台和受管启动均在首次通过隔离检查后默认开启创作。检查失败或使用 `serve --no-plugin-scripts` 启动时，保留内置功能和原草稿。受信 Bun 工具和外部连接器仍需显式配置。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
+[Apple 芯片 Mac 的桌面 Nightly](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 在随包 Host 和桌面端管理的配套独立 Host 补丁中自动选用插件加载器。Host 仍由 Electron 管理。首次需要脚本时，检查 Darwin 27.3.0、`host/plugin-runtime` 中的 Node 签名、系统沙箱、TypeScript 和 QuickJS/Wasm。加载器默认请求 `github`、`providers` 和 `bun`，并可读取 `~/.ramulus-nightly/plugin-directory.json`。启用连接器不会自动授权。加载器只校验该 Node 旁的 Bun，不下载，也不查询 Shell 或缓存。Bun 失败仅停用系统工具。脚本检查失败仍保留内置功能。
+
+[独立插件入口](src/standalone-plugins.ts)也能脱离桌面端运行。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。面向 Apple 芯片的 Nightly 独立 Host 也提供此入口。前台和受管启动均在首次通过隔离检查后默认开启创作。检查失败或使用 `serve --no-plugin-scripts` 启动时，保留内置功能和原草稿。独立部署时，Bun 和外部连接器仍需显式配置。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
 
 [本地桌面入口](src/desktop-plugins.ts)复用相同的隔离检查，校验随包 Node 旁的 Bun，不查询 Shell 或运行时缓存。可用[试用配置目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)里的 `plugin-directory.json` 指定只读私有来源。缺少 Bun 时仍可使用隔离动作。沙箱校验失败时，核心 Host 和内置功能仍然可用。
 
-用 `pnpm --filter @ramulus/host plugins:bun` 查看固定的 macOS ARM64 Bun 1.4.2 缓存。加 `--download` 或 `--import=/absolute/path` 显式安装或修复。[安装器](src/plugins/bun-install.ts)校验程序摘要和签名身份。启动时可用匹配的 `~/.bun/bin/bun` 初始化缺失的缓存，不会自动下载。组内受信工具共享系统账号与[进程](src/plugins/bun-runtime.ts)，普通动作保持隔离。可选参数 `--plugin-operations=/absolute/operations.json`、授权与服务期限见[受信宿主工具](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
+自管源码 Host 可用 `pnpm --filter @ramulus/host plugins:bun` 查看固定的 macOS ARM64 Bun 1.4.2 缓存。加 `--download` 或 `--import=/absolute/path` 显式安装或修复。[安装器](src/plugins/bun-install.ts)校验程序摘要和签名身份。启动时可用匹配的 `~/.bun/bin/bun` 初始化缺失的缓存，不会自动下载。组内受信工具共享系统账号与[进程](src/plugins/bun-runtime.ts)，普通动作保持隔离。可选参数 `--plugin-operations=/absolute/operations.json`、授权与服务期限见[受信宿主工具](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
 
 当明确启用的 Bun 准备失败时，[目录](src/application/plugins/catalog.ts)仅向直接连接的本机操作者提供已安装工具的修复方法。未启用可选连接器、处于安全模式或安装数据锁定时不会触发此提示。重启 Host 后重新检查。查看提示不会启动进程或下载文件。
 

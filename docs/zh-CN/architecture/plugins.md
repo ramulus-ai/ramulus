@@ -2,7 +2,7 @@
 
 # Ramulus 的 TypeScript 插件设计
 
-**Nightly 实验功能。** 桌面和平板从主导航末尾进入「插件」，手机从「更多」进入。[符合条件的独立 Host](../engineering/plugin-distribution.md#nightly-实验功能) 在通过隔离检查后默认开启 TypeScript 创作。其他 Nightly Host 提供内置改动排行。Stable、Beta 和商店包不显示这个入口。资源库里的原生 Agent 插件继续独立管理。
+**Nightly 实验功能。** 桌面和平板从主导航末尾进入「插件」，手机从「更多」进入。[符合条件的桌面和独立 Host](../engineering/plugin-distribution.md#nightly-实验功能) 在通过隔离检查后默认开启 TypeScript 创作。其他 Nightly Host 提供内置改动排行。Stable、Beta 和商店包不显示这个入口。资源库里的原生 Agent 插件继续独立管理。
 
 **先在本地使用。** 可以让 Agent 写一个工具，也可以直接写一个 TypeScript 文件。面板用 TSX。Host 构建私人草稿并显示样例，出错时保留最近可用的预览。安装时确认目标 Host、修订和动作。即使 Host 无法运行第三方代码，也能使用内置改动排行。
 
@@ -113,7 +113,9 @@ Provider 发现和模型审查的网络边界比普通 Host 连接器更窄。�
 
 自管源码 Host 先执行 `pnpm --filter @ramulus/host plugins:doctor`，依次检查平台、程序签名、沙箱、固定版本的 TypeScript 编译器和完整脚本执行。JSON 报告列出首个失败阶段和连接器状态，不打开 Host 数据库。使用独立的 Host 主目录，执行 `pnpm --filter @ramulus/host start:private` 启用私人脚本。默认关闭全部外部连接器。两个命令都可将 `--plugin-connectors=github,magpie,pi,bun` 或子集作为第一个选项。Pi 依赖 Magpie。检查不会授权请求或验证账号。缺少连接器只停用依赖它的动作。停止该进程并启动普通 Host 可收回脚本执行能力。
 
-执行 `pnpm accept:env up --name plugin-check --plugin-scripts` 可在独立数据环境中用同一入口请求可选的审查连接器。它要求 Darwin 27.3.0、arm64、独立 Node 24.22.2 和系统沙箱。每次执行使用新进程运行固定版本的 QuickJS/Wasm，线性内存上限 64 MiB，脚本堆上限 40 MiB，另有中断预算和十秒看门狗。峰值常驻内存检查无法强制执行系统级内存硬上限。签名辅助程序打包、进程强约束和跨平台验收仍待完成。普通发行包使用独立的 Host 入口。显式启用的[本地独立目录](../engineering/plugin-distribution.md#本地独立-host)可以脱离工作树运行同样的检查和脚本。执行 `pnpm accept:env down --name plugin-check` 可停止环境。
+执行 `pnpm accept:env up --name plugin-check --plugin-scripts` 可在独立数据环境中用同一入口请求可选的审查连接器。它要求 Darwin 27.3.0、arm64、独立 Node 24.22.2 和系统沙箱。每次执行使用新进程运行固定版本的 QuickJS/Wasm，线性内存上限 64 MiB，脚本堆上限 40 MiB，另有中断预算和十秒看门狗。峰值常驻内存检查无法强制执行系统级内存硬上限。进程强约束和跨平台验收仍待完成。显式启用的[本地独立目录](../engineering/plugin-distribution.md#本地独立-host)可以脱离工作树运行同样的检查和脚本。执行 `pnpm accept:env down --name plugin-check` 可停止环境。
+
+在 macOS ARM64 桌面 Nightly 中，Host 由 Electron 管理。随包 Host 和桌面端管理的配套补丁自动使用已签名的 `host/plugin-runtime/node` 隔离编译和执行脚本，按需加载 TypeScript 和 QuickJS/Wasm。系统工具只使用该 Node 旁固定版本的 `bun`。Host 核对摘要和签名，不下载或改用其他本机副本。若只有 Bun 校验失败，隔离动作仍可使用。
 
 首次使用时，Host 检查 Node 签名，核实操作系统可以独立阻止文件元数据访问、创建子进程及监听回环端口，最后运行固定的 SDK 样例。检查不读取草稿和用户凭据。运行时检查失败时，源码 Host 保留内置改动排行。指定 `--plugin-scripts` 的验收环境会报告未达标。每个编译进程限制 V8 老生代为 384 MiB，接收结果前按 512 MiB 上限检查常驻内存峰值。超限时丢弃结果并回收进程，峰值检查不能阻止瞬时分配。
 
