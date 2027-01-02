@@ -11,6 +11,7 @@ export interface BillingPlanPanelProps {
   cloud: CloudClient;
   ensureAccessToken: () => Promise<string | null>;
   initialPlan: CloudPlan;
+  onStatus?: (status: CloudBillingStatus) => void;
 }
 
 function meterColor(ratio: number): string {
@@ -19,7 +20,7 @@ function meterColor(ratio: number): string {
   return "var(--brand-accent)";
 }
 
-export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan }: BillingPlanPanelProps) {
+export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan, onStatus }: BillingPlanPanelProps) {
   const locale = useLocale();
   const t = useT();
   const [market, setMarket] = useState<"cn" | "global" | null>(null);
@@ -41,7 +42,10 @@ export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan }: Bill
         ensureAccessToken().then((token) => (token ? cloud.getBillingStatus(token) : null)),
       ]);
       if (plansRes.status === "fulfilled") setCatalog(plansRes.value);
-      if (statusRes.status === "fulfilled") setStatus(statusRes.value);
+      if (statusRes.status === "fulfilled") {
+        setStatus(statusRes.value);
+        if (statusRes.value) onStatus?.(statusRes.value);
+      }
       if (plansRes.status === "rejected") throw plansRes.reason;
       if (statusRes.status === "rejected") throw statusRes.reason;
     } catch (err) {
@@ -50,7 +54,7 @@ export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan }: Bill
       loadingRef.current = false;
       setLoading(false);
     }
-  }, [cloud, ensureAccessToken]);
+  }, [cloud, ensureAccessToken, onStatus]);
 
   useEffect(() => {
     if (open && !status && !catalog && !error) {
@@ -60,6 +64,22 @@ export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan }: Bill
 
   const currentPlan = status?.subscription.plan ?? initialPlan;
   const subStatus = status?.subscription.status ?? (currentPlan === "free" ? "free" : "active");
+  const reserved = status?.lifetimeMax === "reserved";
+  function subscriptionLabel() {
+    if (subStatus === "past_due") return t("cloudBilling.statusPastDue");
+    if (subStatus === "trialing") return t("cloudBilling.statusTrialing");
+    if (status?.subscription.cancelAtPeriodEnd && status.subscription.currentPeriodEnd) {
+      return t("cloudBilling.statusCancelsOn", {
+        date: new Date(status.subscription.currentPeriodEnd).toLocaleDateString(),
+      });
+    }
+    if (currentPlan === "max" && subStatus === "active" && status?.lifetimeMax === "active") {
+      return t("cloudBilling.statusLifetime");
+    }
+    if (currentPlan !== "free") return t("cloudBilling.statusReady");
+    return reserved ? null : t("cloudBilling.comingSoonBadge");
+  }
+  const label = subscriptionLabel();
   const ent = status?.entitlements;
   const usage = status?.usage;
   const meters =
@@ -115,19 +135,8 @@ export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan }: Bill
             <span className={`rm-acct-badge ${currentPlan !== "free" ? "is-live" : ""}`}>
               {t(`cloudBilling.plan.${currentPlan}`)}
             </span>
-            <span className="rm-acct-sub">
-              {subStatus === "past_due"
-                ? t("cloudBilling.statusPastDue")
-                : subStatus === "trialing"
-                  ? t("cloudBilling.statusTrialing")
-                  : status?.subscription.cancelAtPeriodEnd && status.subscription.currentPeriodEnd
-                    ? t("cloudBilling.statusCancelsOn", {
-                        date: new Date(status.subscription.currentPeriodEnd).toLocaleDateString(),
-                      })
-                    : currentPlan !== "free"
-                      ? t("cloudBilling.statusReady")
-                      : t("cloudBilling.comingSoonBadge")}
-            </span>
+            {label ? <span className="rm-acct-sub">{label}</span> : null}
+            {reserved ? <span className="rm-acct-sub">{t("cloudBilling.lifetimeMaxReserved")}</span> : null}
           </div>
           <div className="rm-acct-acts">
             <button
@@ -209,7 +218,8 @@ export function BillingPlanPanel({ cloud, ensureAccessToken, initialPlan }: Bill
             {tier.plan === "team" && (
               <p className="rm-acct-sub">{t(cn ? "cloudBilling.cnMinimum" : "cloudBilling.minimum")}</p>
             )}
-            {tier.plan === currentPlan && (!hasMainland || currentPlan === "free") ? (
+            {tier.plan === currentPlan &&
+            (!hasMainland || currentPlan === "free" || status?.lifetimeMax === "active") ? (
               <span className="rm-acct-badge is-live">{t("cloudBilling.currentPlan")}</span>
             ) : (
               tier.plan !== "free" && <span className="rm-acct-badge">{t("cloudBilling.nextReleaseBadge")}</span>

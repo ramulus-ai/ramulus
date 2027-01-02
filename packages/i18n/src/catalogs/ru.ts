@@ -12629,6 +12629,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "$0",
   "cloudBilling.monthly": "Ежемесячно",
   "cloudBilling.yearly": "Ежегодно",
+  "cloudBilling.statusLifetime": "Бессрочная подписка",
+  "cloudBilling.lifetimeMaxReserved": "Бессрочная подписка Max зарезервирована, но ещё не активна",
   "cloudBilling.statusReady": "Подписка активна",
   "cloudBilling.statusTrialing": "Пробный период",
   "cloudBilling.statusPastDue": "Оплата просрочена (льготный период)",

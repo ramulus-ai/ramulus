@@ -787,6 +787,8 @@
 
 .rm-bill-head-meta {
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
@@ -794,7 +796,7 @@
 
 .rm-bill-meters {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
   gap: 8px;
 }
 
@@ -810,6 +812,7 @@
 
 .rm-bill-meter-row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
   gap: 8px;
@@ -818,6 +821,10 @@
 
 .rm-bill-meter-lbl {
   color: var(--secondary);
+}
+
+.rm-bill-meter-row .num {
+  white-space: nowrap;
 }
 
 .rm-bill-meter-track {

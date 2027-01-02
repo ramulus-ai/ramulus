@@ -12865,6 +12865,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "$0",
   "cloudBilling.monthly": "Mensual",
   "cloudBilling.yearly": "Anual",
+  "cloudBilling.statusLifetime": "Acceso de por vida",
+  "cloudBilling.lifetimeMaxReserved": "Max de por vida reservado · Aún sin activar",
   "cloudBilling.statusReady": "Suscripción activa",
   "cloudBilling.statusTrialing": "Prueba activa",
   "cloudBilling.statusPastDue": "Pago pendiente (periodo de gracia)",

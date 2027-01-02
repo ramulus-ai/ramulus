@@ -12793,6 +12793,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "$0",
   "cloudBilling.monthly": "Monthly",
   "cloudBilling.yearly": "Yearly",
+  "cloudBilling.statusLifetime": "Lifetime access",
+  "cloudBilling.lifetimeMaxReserved": "Lifetime Max reserved · Not active yet",
   "cloudBilling.statusReady": "Subscription active",
   "cloudBilling.statusTrialing": "Trial active",
   "cloudBilling.statusPastDue": "Payment past due (grace active)",

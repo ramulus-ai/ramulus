@@ -12758,6 +12758,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "$0",
   "cloudBilling.monthly": "Mensal",
   "cloudBilling.yearly": "Anual",
+  "cloudBilling.statusLifetime": "Acesso vitalício",
+  "cloudBilling.lifetimeMaxReserved": "Max vitalício reservado · Ainda não ativado",
   "cloudBilling.statusReady": "Assinatura ativa",
   "cloudBilling.statusTrialing": "Teste ativo",
   "cloudBilling.statusPastDue": "Pagamento pendente (carência ativa)",

@@ -1,4 +1,5 @@
 import type { CloudClient } from "@ramulus/client";
+import { CloudBillingStatus } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -147,6 +148,53 @@ function renderPanel(cloud: CloudClient) {
 }
 
 describe("BillingPlanPanel", () => {
+  it("shows reservations separately from effective limits and requires explicit lifetime status", async () => {
+    const cloud = makeMockCloud(false);
+    const base = await cloud.getBillingStatus("fixture");
+    const max = {
+      ...base,
+      subscription: { ...base.subscription, plan: "max", status: "active" },
+      entitlements: { ...base.entitlements, plan: "max", maxOnlineHosts: 25 },
+    };
+    vi.mocked(cloud.getBillingStatus)
+      .mockResolvedValueOnce(CloudBillingStatus.parse({ ...base, lifetimeMax: "reserved" }))
+      .mockResolvedValueOnce(CloudBillingStatus.parse({ ...max, lifetimeMax: "active" }))
+      .mockResolvedValueOnce(CloudBillingStatus.parse(max));
+    renderPanel(cloud);
+    fireEvent.click(screen.getByText(/Plan, Quotas & Subscription/i));
+    expect(await screen.findByText(/Lifetime Max reserved/)).toBeTruthy();
+    expect(screen.getByText("1 / 2")).toBeTruthy();
+    const refresh = screen.getByRole("button", { name: "Refresh plan & usage" });
+    fireEvent.click(refresh);
+    expect(await screen.findByText("Lifetime access")).toBeTruthy();
+    expect(screen.queryByText(/Lifetime Max reserved/)).toBeNull();
+    expect(screen.getByText("1 / 25")).toBeTruthy();
+    fireEvent.click(refresh);
+    expect(await screen.findByText("Subscription active")).toBeTruthy();
+    expect(screen.queryByText("Lifetime access")).toBeNull();
+    expect(cloud.createBillingCheckout).not.toHaveBeenCalled();
+  });
+
+  it("preserves the current renewal notice while lifetime Max is reserved", async () => {
+    const cloud = makeMockCloud(false);
+    const base = await cloud.getBillingStatus("fixture");
+    vi.mocked(cloud.getBillingStatus).mockResolvedValueOnce({
+      ...base,
+      lifetimeMax: "reserved",
+      subscription: {
+        ...base.subscription,
+        plan: "pro",
+        status: "active",
+        cancelAtPeriodEnd: true,
+        currentPeriodEnd: Date.now() + 86400000,
+      },
+    });
+    renderPanel(cloud);
+    fireEvent.click(screen.getByText(/Plan, Quotas & Subscription/i));
+    expect(await screen.findByText(/Lifetime Max reserved/)).toBeTruthy();
+    expect(screen.getByText(/Cancels on/)).toBeTruthy();
+  });
+
   it("shows live usage, monthly estimates and custom pricing without a sales action", async () => {
     const cloud = makeMockCloud(false);
     renderPanel(cloud);

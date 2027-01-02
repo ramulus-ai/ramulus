@@ -16,6 +16,7 @@ import {
   withCloudStorageWrite,
 } from "@ramulus/client";
 import {
+  type CloudBillingStatus,
   type CloudBindingGuard,
   type CloudBindingStatus,
   type CloudHostDirectoryEntry,
@@ -240,6 +241,28 @@ export function publishCloudLogin(prior: string | null, session: StoredCloudSess
     if (prior !== cloudLoginKey(loadStoredCloudSession())) return false;
     broadcastCloudAuthUpdated({ session });
     return true;
+  });
+}
+
+/** Update the badge and quotas without rotating tokens or triggering a new Host binding. */
+export function applyCloudBillingPlan(
+  login: string,
+  { entitlements, entitlementsJwt }: Pick<CloudBillingStatus, "entitlements" | "entitlementsJwt">,
+) {
+  return withCloudStorageWrite("ramulus.cloud.login", () => {
+    const current = loadStoredCloudSession();
+    if (
+      !current ||
+      cloudLoginKey(current) !== login ||
+      current.user.id !== entitlements.accountId ||
+      current.entitlements.issuedAt > entitlements.issuedAt ||
+      current.user.plan === entitlements.plan
+    )
+      return;
+    broadcastCloudAuthUpdated({
+      session: { ...current, user: { ...current.user, plan: entitlements.plan }, entitlements, entitlementsJwt },
+      silentEvent: true,
+    });
   });
 }
 

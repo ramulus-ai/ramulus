@@ -12396,6 +12396,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "$0",
   "cloudBilling.monthly": "월간",
   "cloudBilling.yearly": "연간",
+  "cloudBilling.statusLifetime": "평생 이용",
+  "cloudBilling.lifetimeMaxReserved": "Max 평생 이용권 예약됨 · 아직 활성화되지 않음",
   "cloudBilling.statusReady": "구독 활성",
   "cloudBilling.statusTrialing": "체험 중",
   "cloudBilling.statusPastDue": "결제 연체(유예 기간)",
