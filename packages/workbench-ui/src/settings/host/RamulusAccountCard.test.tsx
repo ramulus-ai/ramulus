@@ -7,7 +7,12 @@ import {
   loadStoredCloudSession,
   saveStoredCloudSession,
 } from "@ramulus/client";
-import type { CloudBindingStatus, CloudHostDirectoryEntry, CloudSessionTokens } from "@ramulus/core";
+import type {
+  CloudBillingStatus,
+  CloudBindingStatus,
+  CloudHostDirectoryEntry,
+  CloudSessionTokens,
+} from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
@@ -15,7 +20,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/index.ts";
 import { HostProvider } from "../../host.tsx";
 import { I18nProvider } from "../../i18n.tsx";
-import { resetCloudAccountStateForTest, setCloudDirectoryHostsSnapshot } from "../../model/use-cloud-account.ts";
+import {
+  applyCloudBillingPlan,
+  getCloudAccountSnapshot,
+  resetCloudAccountStateForTest,
+  setCloudDirectoryHostsSnapshot,
+} from "../../model/use-cloud-account.ts";
 import { type WorkbenchPlatform, webPlatform } from "../../platform.ts";
 import { createShellApi, type ShellApi } from "../../shell/api.ts";
 import { ShellContext, TabVisibilityContext } from "../../shell/context.ts";
@@ -162,6 +172,101 @@ describe("RamulusAccountCard", () => {
     );
     expect(await screen.findByText(translate(testI18n, "auth.expiredTitle"))).toBeTruthy();
     expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it("updates plan badges only for the observed login and preserves a concurrent token rotation", async () => {
+    const session = { ...makeSession(), loginId: "first", controlPlaneUrl: "https://example.invalid" };
+    saveStoredCloudSession(session);
+    resetCloudAccountStateForTest();
+    const login = cloudLoginKey(loadStoredCloudSession())!;
+    const status = {
+      entitlements: { ...session.entitlements, plan: "max" as const, issuedAt: session.entitlements.issuedAt + 1 },
+      entitlementsJwt: "updated-entitlements-fixture",
+    };
+    const rotated = { ...session, refreshRevision: 1, refreshToken: "rotated-refresh-fixture" };
+    saveStoredCloudSession(rotated);
+    await applyCloudBillingPlan(login, status);
+    expect(getCloudAccountSnapshot().session?.user.plan).toBe("max");
+    expect(loadStoredCloudSession()).toMatchObject({
+      ...status,
+      refreshRevision: 1,
+      refreshToken: rotated.refreshToken,
+      user: { plan: "max" },
+    });
+    await applyCloudBillingPlan(login, session);
+    expect(loadStoredCloudSession()?.user.plan).toBe("max");
+    saveStoredCloudSession({ ...session, loginId: "replacement" });
+    await applyCloudBillingPlan(login, status);
+    expect(loadStoredCloudSession()?.user.plan).toBe("pro");
+  });
+
+  it("keeps the account badge and billing limits together across a failed refresh, retry and revocation", async () => {
+    const session = { ...makeSession(), controlPlaneUrl: "https://example.invalid" };
+    saveStoredCloudSession(session);
+    resetCloudAccountStateForTest();
+    const cloud = createCloudClient({
+      controlPlaneUrl: session.controlPlaneUrl,
+      fetch: async () => Response.json({ hosts: [] }),
+    });
+    vi.spyOn(cloud, "getBillingPlans").mockResolvedValue({
+      billingLive: false,
+      currency: "USD",
+      provider: null,
+      plans: [],
+    });
+    const base: CloudBillingStatus = {
+      billingLive: false,
+      provider: null,
+      checkoutAvailable: false,
+      portalAvailable: false,
+      entitlements: session.entitlements,
+      entitlementsJwt: session.entitlementsJwt,
+      subscription: {
+        plan: "pro",
+        status: "active",
+        provider: null,
+        billingInterval: null,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        trialEndsAt: null,
+      },
+      usage: { boundHosts: 1, syncRecords: 0, syncBytes: 0, activeShares: 0 },
+    };
+    const issuedAt = session.entitlements.issuedAt;
+    const status = vi
+      .spyOn(cloud, "getBillingStatus")
+      .mockResolvedValueOnce({ ...base, lifetimeMax: "reserved" })
+      .mockRejectedValueOnce(new Error("Billing unavailable"))
+      .mockResolvedValueOnce({
+        ...base,
+        lifetimeMax: "active",
+        subscription: { ...base.subscription, plan: "max" },
+        entitlements: { ...base.entitlements, issuedAt: issuedAt + 1, plan: "max", maxOnlineHosts: 25 },
+      })
+      .mockResolvedValueOnce({ ...base, entitlements: { ...base.entitlements, issuedAt: issuedAt + 2 } });
+    const { container } = render(
+      <Harness platform={webPlatform()}>
+        <RamulusAccountCard mode="account" cloudClient={cloud} />
+      </Harness>,
+    );
+    const badge = () => container.querySelector(".rm-acct-title-row .rm-acct-badge")?.textContent;
+    fireEvent.click(await screen.findByText("Plan, Quotas & Subscription · Pro"));
+    await screen.findByText(/Lifetime Max reserved/);
+    const refresh = screen.getByRole("button", { name: "Refresh plan & usage" });
+    fireEvent.click(refresh);
+    await screen.findByText(/Billing unavailable/);
+    expect(badge()).toBe("Pro");
+    expect(screen.getByText(/Lifetime Max reserved/)).toBeTruthy();
+    fireEvent.click(refresh);
+    await screen.findByText("Lifetime access");
+    await waitFor(() => expect(badge()).toBe("Max"));
+    expect(screen.queryByText(/Billing unavailable/)).toBeNull();
+    expect(screen.getByText("1 / 25")).toBeTruthy();
+    fireEvent.click(refresh);
+    await waitFor(() => expect(badge()).toBe("Pro"));
+    expect(screen.queryByText("Lifetime access")).toBeNull();
+    expect(screen.getByText("1 / 10")).toBeTruthy();
+    expect(status).toHaveBeenCalledTimes(4);
   });
 
   it("shows an empty directory only after the first successful response", async () => {

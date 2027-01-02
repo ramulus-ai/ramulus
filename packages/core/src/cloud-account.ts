@@ -567,6 +567,8 @@ export const CloudBillingStatus = z.object({
   checkoutAvailable: z.boolean(),
   portalAvailable: z.boolean(),
   subscription: CloudSubscriptionView,
+  /** Display only. A reservation never changes the current plan or its signed limits. */
+  lifetimeMax: z.enum(["reserved", "active"]).optional(),
   entitlements: CloudEntitlements,
   entitlementsJwt: z.string().min(16),
   usage: CloudUsageSnapshot,

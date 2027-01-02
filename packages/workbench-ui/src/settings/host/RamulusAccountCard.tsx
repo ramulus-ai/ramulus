@@ -5,6 +5,7 @@
 import "./ramulus-account.css";
 import { type CloudClient, cloudLoginKey, createCloudClient, loadStoredCloudSession } from "@ramulus/client";
 import {
+  type CloudBillingStatus,
   type CloudDeviceFlowStart,
   type CloudHostDirectoryEntry,
   type CloudOAuthProvider,
@@ -33,6 +34,7 @@ import { Icon } from "../../icons.tsx";
 import { cloudDistribution, isCurrentCloudLogin, useStoredCloudLogin } from "../../model/cloud-scope.ts";
 import {
   activeCloudUser,
+  applyCloudBillingPlan,
   bindLocalHostToCloudOnce,
   type CloudActionResult,
   captureCloudTarget,
@@ -302,6 +304,12 @@ export function RamulusAccountCard({
     async (): Promise<string | null> => (await ensureValidSession())?.accessToken ?? null,
     [ensureValidSession],
   );
+  const onBillingStatus = useCallback(
+    (status: CloudBillingStatus) => {
+      if (loginKey) void applyCloudBillingPlan(loginKey, status).catch(() => {});
+    },
+    [loginKey],
+  );
   const resolvedProviderFlags = useMemo(
     () => providers?.providers ?? { github: true, google: true, email: true },
     [providers?.providers],
@@ -406,7 +414,8 @@ export function RamulusAccountCard({
   }, [api.host.client, hasHostBindingApi]);
 
   const activeUser = session?.user ?? hostStatus?.user ?? null;
-  const activePlan = activeUser?.plan ?? "free";
+  const activePlan =
+    (loginKey && loginKey === cloudLoginKey(acct.session) ? acct.session?.user.plan : activeUser?.plan) ?? "free";
   const isSignedIn = Boolean(activeUser);
   const sourceByHostId = useMemo(() => {
     const map = new Map<string, NonNullable<typeof sources>[number]>();
@@ -1585,7 +1594,8 @@ export function RamulusAccountCard({
               key={`billing:${loginKey}`}
               cloud={cloud}
               ensureAccessToken={ensureValidAccessToken}
-              initialPlan={session.user.plan}
+              initialPlan={activePlan}
+              onStatus={onBillingStatus}
             />
           ) : null}
 

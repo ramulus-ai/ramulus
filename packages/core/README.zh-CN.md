@@ -240,6 +240,8 @@ Library 预览可携带条目 ID 与修订号。原生交付状态可包含已�
 
 Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Routes.events`，对应响应头 `RELAY_INITIAL_PROOF` 以无填充 base64url 编码 `HostProof` 的 UTF-8 JSON。旧 Host 返回独立的身份响应，旧客户端不发送该请求头。
 
+可选字段 `CloudBillingStatus.lifetimeMax` 表示永久 Max 已预留（`reserved`）或已生效（`active`），供客户端在当前套餐旁显示。配额仍以签名权益为准。旧版服务会省略此字段。
+
 `CloudBindingStatus.heartbeatFailure` 可区分需要重新登录、临时网络故障和目录更新被拒绝。`CloudAccountRoutes.localAccess` 接受本机操作端的 `CloudLocalSessionRequest`，返回不含刷新令牌的 `CloudLocalAccess`，独立会话则返回 `null`。
 
 `TailscaleDiscovery.serveIssue` 和 `previousHostPort` 为可选字段，兼容旧版 Host。提供配对链接时应使用 `configuredTailscaleOrigin(status)`。处理转发故障时，仍可编辑保存的地址。

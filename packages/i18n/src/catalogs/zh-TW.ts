@@ -11985,6 +11985,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "免費",
   "cloudBilling.monthly": "按月",
   "cloudBilling.yearly": "按年省 20%",
+  "cloudBilling.statusLifetime": "永久有效",
+  "cloudBilling.lifetimeMaxReserved": "已預留永久 Max，尚未生效",
   "cloudBilling.statusReady": "訂閱生效中",
   "cloudBilling.statusTrialing": "試用期內",
   "cloudBilling.statusPastDue": "扣款逾期（寬限期內仍可用）",

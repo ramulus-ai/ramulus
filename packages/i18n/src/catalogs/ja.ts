@@ -12598,6 +12598,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "cloudBilling.priceFree": "$0",
   "cloudBilling.monthly": "月額",
   "cloudBilling.yearly": "年額",
+  "cloudBilling.statusLifetime": "無期限",
+  "cloudBilling.lifetimeMaxReserved": "無期限の Max を予約済み（未適用）",
   "cloudBilling.statusReady": "有効",
   "cloudBilling.statusTrialing": "トライアル中",
   "cloudBilling.statusPastDue": "お支払い遅延（猶予期間中）",
