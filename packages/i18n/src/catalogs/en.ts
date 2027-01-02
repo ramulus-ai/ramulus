@@ -13736,6 +13736,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "plugins.deviceScope":
     "Paired devices can open this read-only panel for {workspace}. It runs on the Host. Share again after updating.",
   "plugins.deviceConfirm": "Share {title} with {device}?",
+  "plugins.deviceShareAction": "Share",
   "plugins.sharedPanel": "Shared · Read-only · {workspace}",
   "plugins.noSharedPanels": "No panels shared for {workspace} yet. Share one from Plugins on your computer.",
   "plugins.workspace": "Plugins on this Host",

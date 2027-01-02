@@ -133,7 +133,7 @@ export function InstallationDetails({
         !(await overlays.confirm({
           title: t("plugins.deviceConfirm", { title: item.title, device: name }),
           body: shareScope,
-          ok: t("host.invite.share"),
+          ok: t("plugins.deviceShareAction"),
           focusCancel: true,
           signal: target.session,
         }))

@@ -642,6 +642,27 @@ describe("Workspace plugin sessions", () => {
     ).toBe(200);
   }, 35_000);
 
+  it("refreshes sharing choices only for the local operator after pairing and unpairing", async () => {
+    const { f, workspaceId, operator, device } = await site();
+    const api = operator.plugins!;
+    const seq = (await api.list(workspaceId)).seq;
+    const stream = api.events(workspaceId, seq, AbortSignal.timeout(10000));
+    const expired = [{ type: "plugin.access.changed", status: "expired", resourceId: "devices", workspaceId }];
+    try {
+      expect((await stream.next()).value?.events).toEqual([]);
+      const first = stream.next();
+      const reader = (await device()).client;
+      expect((await first).value?.events).toMatchObject(expired);
+      const second = await device();
+      expect((await stream.next()).value?.events).toMatchObject(expired);
+      expect(f.host.devices.revoke(second.grant.id)).toBe(true);
+      expect((await stream.next()).value?.events).toMatchObject(expired);
+      expect((await reader.plugins!.changes(workspaceId, seq)).events).toEqual([]);
+    } finally {
+      await stream.return(undefined);
+    }
+  }, 15000);
+
   it("shares one inert panel with a paired reader until the operator revokes or retires that version", async () => {
     const { f, workspaceId, operator, add, pluginScripts } = await site();
     const other = await add("other");

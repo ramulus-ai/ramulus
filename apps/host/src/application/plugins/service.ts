@@ -544,6 +544,22 @@ export class PluginService {
   subscribe(listener: (workspace: string) => void) {
     return this.#ctx.subscribe(listener);
   }
+  /** Invalidate the operator's sharing choices without exposing the device roster or revoking any panel. */
+  panelDevicesChanged() {
+    this.#ctx.repo.write(() =>
+      this.#ctx.notify(
+        "local-operator",
+        {
+          workspaceId: PLUGIN_HOME,
+          type: "plugin.access.changed",
+          resourceId: "devices",
+          status: "expired",
+          revision: 0,
+        },
+        true,
+      ),
+    );
+  }
   watchSource(actorId: string, workspace: string, stop: () => void) {
     const actor = this.#ctx.actor(actorId, workspace, "builtin");
     return this.#ctx.watchSource(actor, workspace, stop);

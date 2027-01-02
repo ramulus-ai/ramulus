@@ -14183,6 +14183,7 @@ export const zhCN = {
   "plugins.deviceShare": "共享给设备",
   "plugins.deviceScope": "配对设备可查看「{workspace}」的只读面板。插件在 Host 上运行，更新后需重新共享。",
   "plugins.deviceConfirm": "将「{title}」共享给「{device}」？",
+  "plugins.deviceShareAction": "确认共享",
   "plugins.sharedPanel": "已共享 · 只读 · {workspace}",
   "plugins.noSharedPanels": "「{workspace}」还没有共享面板。可在电脑上的「插件」中开启共享。",
   "plugins.workspace": "此 Host 上的插件",

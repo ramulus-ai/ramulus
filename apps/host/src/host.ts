@@ -2006,8 +2006,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     };
   }
   const pluginService = new PluginService(pluginOptions);
-  if (pluginPreview) pluginService.recover();
   if (pluginPreview) {
+    pluginService.recover();
+    devices.onGrantListChanged = () =>
+      health.runIsolated("plugins", "panel_devices_changed", () => pluginService.panelDevicesChanged());
     runtime.attachPluginActionHints((agent, promptText) => {
       try {
         return formatPluginActionHints(

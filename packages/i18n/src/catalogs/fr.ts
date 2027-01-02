@@ -13956,6 +13956,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "plugins.deviceScope":
     "Les appareils associés peuvent consulter ce panneau en lecture seule pour {workspace}. Il s’exécute sur le Host. Partagez-le à nouveau après une mise à jour.",
   "plugins.deviceConfirm": "Partager {title} avec {device} ?",
+  "plugins.deviceShareAction": "Partager",
   "plugins.sharedPanel": "Partagé · Lecture seule · {workspace}",
   "plugins.noSharedPanels": "Aucun panneau partagé pour {workspace}. Partagez-en un dans Plugins sur votre ordinateur.",
   "plugins.workspace": "Plugins de cet Host",
