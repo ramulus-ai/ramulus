@@ -7,6 +7,17 @@ const { parse } = createRequire(new URL("../../apps/desktop/package.json", impor
 const workflow = parse(readFileSync(new URL("../../.github/workflows/release-policy.yml", import.meta.url), "utf8"));
 const { validate, publish } = workflow.jobs;
 
+test("post-release gates distribution on a read-only policy check from the workflow revision", () => {
+  const { policy, distribute } = parse(
+    readFileSync(new URL("../../.github/workflows/post-release.yml", import.meta.url), "utf8"),
+  ).jobs;
+  assert.equal(distribute.needs, "policy");
+  assert.deepEqual(policy.permissions, { contents: "read" });
+  assert.equal(policy.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(policy), /secrets\.|inputs\.tag/);
+  assert.equal(policy.steps.at(-1).run, "node scripts/release-policy.mjs preflight");
+});
+
 test("policy validation and scheduled checks stay read-only and cannot sign a PR", () => {
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.deepEqual(validate.permissions, { contents: "read", actions: "read" });
