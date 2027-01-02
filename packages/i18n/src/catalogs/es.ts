@@ -13864,7 +13864,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "plugins.workspace": "Plugins de este Host",
   "plugins.fromTemplate": "Usar una plantilla",
   "plugins.withAgent": "Crear un plugin con un agente",
-  "plugins.idea": "Por ejemplo, resumir los cambios de esta semana en un informe",
+  "plugins.idea": "Resume los cambios de la semana",
   "plugins.toAgent": "Continuar en una conversación nueva",
   "plugins.creationInvalid": "Vuelve al espacio de trabajo original o quita la solicitud de plugin.",
   "plugins.detachCreation": "Quitar solicitud de plugin",

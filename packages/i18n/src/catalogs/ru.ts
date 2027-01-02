@@ -13634,7 +13634,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.workspace": "Плагины на этом Host",
   "plugins.fromTemplate": "Использовать шаблон",
   "plugins.withAgent": "Создать плагин вместе с агентом",
-  "plugins.idea": "Например, собрать изменения за неделю в отчёт",
+  "plugins.idea": "Составь отчёт за неделю",
   "plugins.toAgent": "Продолжить в новом чате",
   "plugins.creationInvalid": "Вернитесь в исходную рабочую область или удалите запрос на создание плагина.",
   "plugins.detachCreation": "Удалить запрос на создание плагина",

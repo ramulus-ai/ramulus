@@ -13749,7 +13749,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.workspace": "Plugins deste Host",
   "plugins.fromTemplate": "Usar um modelo",
   "plugins.withAgent": "Criar um plugin com um agente",
-  "plugins.idea": "Por exemplo, reunir as alterações desta semana em um relatório",
+  "plugins.idea": "Resuma as mudanças da semana",
   "plugins.toAgent": "Continuar em uma nova conversa",
   "plugins.creationInvalid": "Volte ao espaço de trabalho original ou remova a solicitação do plugin.",
   "plugins.detachCreation": "Remover solicitação do plugin",

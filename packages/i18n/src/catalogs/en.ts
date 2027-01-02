@@ -13734,7 +13734,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "plugins.workspace": "Plugins on this Host",
   "plugins.fromTemplate": "Use a template",
   "plugins.withAgent": "Create a plugin with an Agent",
-  "plugins.idea": "For example, turn this week’s changes into a report",
+  "plugins.idea": "Summarize this week’s changes",
   "plugins.toAgent": "Continue in a new conversation",
   "plugins.creationInvalid": "Return to the original workspace or remove the plugin request.",
   "plugins.detachCreation": "Remove plugin request",

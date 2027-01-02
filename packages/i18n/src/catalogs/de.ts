@@ -13888,7 +13888,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.workspace": "Plugins auf diesem Host",
   "plugins.fromTemplate": "Vorlage verwenden",
   "plugins.withAgent": "Plugin mit einem Agenten erstellen",
-  "plugins.idea": "Zum Beispiel die Änderungen dieser Woche in einem Bericht zusammenfassen",
+  "plugins.idea": "Wochenbericht erstellen",
   "plugins.toAgent": "In einem neuen Chat fortfahren",
   "plugins.creationInvalid": "Wechsle zum ursprünglichen Arbeitsbereich oder entferne die Plugin-Anfrage.",
   "plugins.detachCreation": "Plugin-Anfrage entfernen",

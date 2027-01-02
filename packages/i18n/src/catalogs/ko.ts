@@ -13369,7 +13369,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "plugins.workspace": "이 Host의 플러그인",
   "plugins.fromTemplate": "템플릿으로 만들기",
   "plugins.withAgent": "Agent와 함께 플러그인 만들기",
-  "plugins.idea": "예를 들어 이번 주 변경 사항을 주간 보고서로 정리해 주세요",
+  "plugins.idea": "이번 주 변경 사항을 요약해 주세요",
   "plugins.toAgent": "새 대화에서 계속하기",
   "plugins.creationInvalid": "원래 작업 공간으로 돌아가거나 플러그인 생성 요청을 삭제하세요.",
   "plugins.detachCreation": "플러그인 생성 요청 삭제",

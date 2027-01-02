@@ -125,6 +125,9 @@
 .plugin-hub-prompt:focus {
   outline: none;
 }
+.plugin-hub-prompt:placeholder-shown {
+  text-overflow: ellipsis;
+}
 .plugin-hub-prompt::placeholder {
   color: var(--secondary);
 }
