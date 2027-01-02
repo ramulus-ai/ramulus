@@ -1,4 +1,4 @@
-import { type ChildProcessByStdio, spawn } from "node:child_process";
+import { type ChildProcessByStdio, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
   type TrustedModule,
 } from "../application/plugins/trusted-runtime.ts";
 import { BunReply, bunProtocol } from "./bun-reply.ts";
+import { systemDirectory, systemRoot } from "./bun-windows.ts";
 import { bunWorker, trustedSdk } from "./bun-worker.ts";
 import { readScriptArtifact } from "./portable-builder.ts";
 
@@ -57,6 +58,28 @@ export interface BunConfig {
   root: string;
 }
 const write = (file: string, source: string) => writeFileSync(file, source, { mode: 0o600, flag: "wx" });
+export function bunEnvironment(directory: string): NodeJS.ProcessEnv {
+  return {
+    ...(process.platform === "win32"
+      ? {
+          SystemRoot: systemRoot,
+          PATH: systemDirectory,
+          USERPROFILE: directory,
+          APPDATA: directory,
+          LOCALAPPDATA: directory,
+          TMP: directory,
+          TEMP: directory,
+        }
+      : { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }),
+    HOME: directory,
+    TMPDIR: directory,
+    // Node otherwise propagates the Host's coverage directory even with a custom env.
+    NODE_V8_COVERAGE: undefined,
+    BUN_INSTALL_AUTO: "disable",
+    // Never leave a second copy of plugin code in the user's transpiler cache.
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+  };
+}
 function directoryId(path: string) {
   const st = lstatSync(path, { bigint: true });
   if (!st.isDirectory()) throw Error("isolation_unavailable");
@@ -93,16 +116,9 @@ export class BunProcess {
         ["--no-install", "--no-env-file", `--config=${settings}`, file, this.#owner],
         {
           cwd: this.#dir,
-          detached: true,
+          detached: process.platform !== "win32",
           windowsHide: true,
-          env: {
-            PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-            HOME: this.#dir,
-            TMPDIR: this.#dir,
-            BUN_INSTALL_AUTO: "disable",
-            // A private, single-use worker must not leave a second copy of plugin code in its cache.
-            BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-          },
+          env: bunEnvironment(this.#dir),
           stdio: ["pipe", "pipe", "ignore"],
         },
       );
@@ -428,35 +444,43 @@ export class BunProcess {
     clearInterval(this.#heartbeat);
     this.#onStop();
     for (const request of this.#pending.values()) request.settle(undefined, true);
-    if (this.#process.pid) {
-      if (process.platform === "win32") {
-        // Windows has no portable negative-PID process-group kill. `taskkill`
-        // with `/T` is the supported way to reclaim descendants when a Bun
-        // worker ignores the protocol shutdown or dies during a service lease.
-        try {
-          const killer = spawn("taskkill", ["/PID", String(this.#process.pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-          });
-          killer.unref();
-        } catch {
-          // Fall back to the direct child below when taskkill is unavailable.
-        }
-      } else {
-        try {
-          process.kill(-this.#process.pid, "SIGKILL");
-        } catch {
-          // The group leader may have exited. The direct-child fallback below
-          // still closes the pipe and settles all pending requests.
-        }
-      }
+    const child = this.#process;
+    const finish = () => {
       try {
-        this.#process.kill("SIGKILL");
+        if (child.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       } catch {
         /* The child may have exited between the tree kill and this fallback. */
       }
+      child.stdin.destroy();
+      child.stdout.destroy();
+    };
+    if (child.pid && process.platform === "win32") {
+      // Keep the leader and its pipes alive until taskkill has found the
+      // descendants. Closing stdin or killing Bun first loses the tree.
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          execFile(
+            join(systemDirectory, "taskkill.exe"),
+            ["/PID", String(child.pid), "/T", "/F"],
+            {
+              env: { SystemRoot: systemRoot },
+              timeout: 2000,
+              windowsHide: true,
+            },
+            finish,
+          );
+          return;
+        } catch {
+          // Fall back to the direct child if the system utility is unavailable.
+        }
+      }
+    } else if (child.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        /* The group may have exited. */
+      }
     }
-    this.#process.stdin.destroy();
-    this.#process.stdout.destroy();
+    finish();
   }
 }

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acceptsPluginValue } from "@ramulus/core";
 import {
@@ -13,9 +12,8 @@ import {
   type TrustedSwap,
   type TrustedUpdate,
 } from "../application/plugins/trusted-runtime.ts";
-import { localBun, release, resolveBun, verify } from "./bun-install.ts";
+import { bundledBun, bunPrincipal, localBun, release, resolveBun, verify } from "./bun-install.ts";
 import { BunProcess } from "./bun-process.ts";
-import { pluginNode } from "./darwin-sandbox.ts";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 type Waiting = {
@@ -50,14 +48,12 @@ export async function prepareBun(mode?: "start" | "doctor" | "desktop" | "nightl
   if (mode === "start" || mode === "doctor") {
     binary = await resolveBun(mode);
   } else {
-    // Desktop builds only trust the Bun shipped beside their signed Node.
-    // Nightly's plugin Node is separate from the process running the Host.
-    const node = mode === "nightly" ? pluginNode() : process.execPath;
-    binary = mode ? join(dirname(node), "bun") : localBun();
+    // Nightly ships a dedicated plugin Node on both Desktop and standalone.
+    binary = mode === "nightly" ? bundledBun() : mode === "desktop" ? bundledBun(process.execPath) : localBun();
     await verify(binary);
   }
   const bytes = release.bytes;
-  const principal = String(userInfo().uid);
+  const principal = String(await bunPrincipal());
   const identity = { version: release.version, digest: release.digest, bytes, principal };
   return (options: Options): TrustedRuntime => new SharedBun(options, binary, identity);
 }

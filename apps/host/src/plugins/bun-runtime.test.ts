@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -8,7 +8,10 @@ import { BunReply } from "./bun-reply.ts";
 import { prepareBun } from "./bun-runtime.ts";
 import { pluginNode } from "./darwin-sandbox.ts";
 import { createPortableBuilder, readScriptArtifact } from "./portable-builder.ts";
-import { supportsDarwinRuntime } from "./quickjs-runner.ts";
+
+const installed =
+  !!installer.release.digest &&
+  statSync(installer.localBun(), { throwIfNoEntry: false })?.size === installer.release.bytes;
 
 vi.mock(import("./darwin-sandbox.ts"), async (original) => ({
   ...(await original()),
@@ -17,18 +20,18 @@ vi.mock(import("./darwin-sandbox.ts"), async (original) => ({
 
 it("verifies only the bundled Bun next to each Desktop's Node and never falls back on failure", async () => {
   const directory = join(tmpdir(), "Nightly Runtime");
-  vi.mocked(pluginNode).mockReturnValue(join(directory, "node"));
+  vi.mocked(pluginNode).mockReturnValue(join(directory, process.platform === "win32" ? "node.exe" : "node"));
   const verify = vi.spyOn(installer, "verify").mockResolvedValue(installer.release.bytes);
   const resolve = vi.spyOn(installer, "resolveBun").mockResolvedValue("cache");
   const local = vi.spyOn(installer, "localBun").mockReturnValue("local");
   try {
     await prepareBun("nightly");
-    expect(verify).toHaveBeenCalledExactlyOnceWith(join(directory, "bun"));
+    expect(verify).toHaveBeenCalledExactlyOnceWith(join(directory, installer.release.binary));
     verify.mockRejectedValueOnce(Error("digest_mismatch"));
     await expect(prepareBun("nightly")).rejects.toThrow("digest_mismatch");
-    expect(verify).toHaveBeenNthCalledWith(2, join(directory, "bun"));
+    expect(verify).toHaveBeenNthCalledWith(2, join(directory, installer.release.binary));
     await prepareBun("desktop");
-    expect(verify).toHaveBeenNthCalledWith(3, join(dirname(process.execPath), "bun"));
+    expect(verify).toHaveBeenNthCalledWith(3, join(dirname(process.execPath), installer.release.binary));
     expect(resolve).not.toHaveBeenCalled();
     expect(local).not.toHaveBeenCalled();
   } finally {
@@ -137,7 +140,7 @@ export const echo=defineAction({id:"echo",uses:[],input:schema.string(),output:s
   }
 }, 30000);
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "reuses Bun within a trust group, isolates workspaces and cancels only the affected call",
   async () => {
     const builder = createPortableBuilder("quickjs-wasm-v1");
@@ -218,7 +221,7 @@ it("bounds the durable five-minute group restart budget even across clock rollba
   expect(() => restartDelay([], Number.NaN)).toThrow("isolation_unavailable");
 });
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "lets a caller cancel and a workspace retire during the five-second restart delay",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "bun-restart-"));
@@ -267,7 +270,7 @@ it.runIf(supportsDarwinRuntime())(
   30000,
 );
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "enters safe mode when the durable trusted-runtime budget cannot be read",
   async () => {
     const builder = createPortableBuilder("quickjs-wasm-v1");
@@ -312,7 +315,7 @@ it.runIf(supportsDarwinRuntime())(
   30000,
 );
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "keeps ten installations on one worker when a new module loses permission before dispatch",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "bun-admission-"));
@@ -365,7 +368,7 @@ it.runIf(supportsDarwinRuntime())(
   30000,
 );
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "keeps a live group on a failed or discarded upgrade and drains a peer across commit",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "bun-group-"));
@@ -498,7 +501,7 @@ it.runIf(supportsDarwinRuntime())(
   30000,
 );
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "loads two distinct trusted plugins in one Bun process and recovers the peer after one crashes",
   async () => {
     const builder = createPortableBuilder("quickjs-wasm-v1");
@@ -597,7 +600,7 @@ export const host=defineHost({tools:{${action}:{input:schema.string(),output:sch
   30000,
 );
 
-it.runIf(supportsDarwinRuntime()).each(["alone", "shared", "unresponsive"])(
+it.runIf(installed).each(["alone", "shared", "unresponsive"])(
   "stops a service during factory initialization (%s)",
   async (scenario) => {
     const source = `import {defineHost,schema} from "ramulus";
@@ -608,7 +611,7 @@ export const host=defineHost({tools:{
 }},async({dataDirectory,signal})=>{
   await Bun.write(dataDirectory+".entered","yes");
   while(!signal.aborted && !await Bun.file(dataDirectory+".ready").exists())await Bun.sleep(10);
-  if(signal.aborted && dataDirectory.endsWith("/unresponsive"))await Bun.sleep(15000);
+  if(signal.aborted && dataDirectory.endsWith("unresponsive"))await Bun.sleep(15000);
   return {
     async dispose(){await Bun.write(dataDirectory+".disposed","yes")},
     tools:{
@@ -697,7 +700,7 @@ export const host=defineHost({tools:{
   30000,
 );
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "releases an expired service lease before admitting the next service",
   async () => {
     const source = `import {defineHost,schema} from "ramulus";
@@ -754,7 +757,7 @@ it("rejects incomplete and reordered chunks instead of returning partial data", 
   expect(reply.receive({ result: null, chunks: 1 })).toMatchObject({ done: true, value: ["a"] });
 });
 
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "returns ordered Bun streams and large results while sharing a bounded pipe",
   async () => {
     const source = `import {defineHost,schema} from "ramulus";
@@ -812,7 +815,7 @@ export const host=defineHost({tools:{
   },
   30000,
 );
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "does not dispatch a trusted call when its signal aborts during admission",
   async () => {
     const { existsSync, mkdirSync } = await import("node:fs");
@@ -861,7 +864,7 @@ export const host=defineHost({tools:{touch:{input:schema.boolean(),output:schema
   },
   30000,
 );
-it.runIf(supportsDarwinRuntime())(
+it.runIf(installed)(
   "runs an approved account tool with external file, loopback and process access only at invocation",
   async () => {
     const { createServer } = await import("node:http");
@@ -890,7 +893,11 @@ it.runIf(supportsDarwinRuntime())(
     const reply=await fetch(input,{signal:ctx.signal});
     const text=await reply.text();
     writeFileSync(path,text);
-    return [readFileSync(path,"utf8"),await run("/usr/bin/printf",["one"]),await run("/bin/echo",["two"]),await run("/bin/sh",["-c","printf shell"])].join("-");
+    return [readFileSync(path,"utf8"),${
+      process.platform === "win32"
+        ? `await run("cmd.exe",["/d","/c","echo one-two-shell"])`
+        : `await run("/usr/bin/printf",["one"]),await run("/bin/echo",["two"]),await run("/bin/sh",["-c","printf shell"])`
+    }].join("-");
    }}};
   });`;
       const built = await builder(new Map([["plugin.ts", src]]), AbortSignal.timeout(12000));

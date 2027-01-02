@@ -1,22 +1,31 @@
-import { userInfo } from "node:os";
 import { isAbsolute } from "node:path";
-import { cachedBun, cacheRoot, installBun, release } from "./plugins/bun-install.ts";
+import { bundledBun, bunPrincipal, cachedBun, cacheRoot, installBun, release, verify } from "./plugins/bun-install.ts";
 
+declare const __RAMULUS_BUNDLED_PLUGIN_RUNTIME__: boolean;
+const bundled = typeof __RAMULUS_BUNDLED_PLUGIN_RUNTIME__ !== "undefined" && __RAMULUS_BUNDLED_PLUGIN_RUNTIME__;
 const args = process.argv.slice(2);
 const option = args[0];
 const source = option === "--download" ? "download" : option?.startsWith("--import=") ? option.slice(9) : undefined;
-const summary = { ...release, principal: userInfo().uid };
 if (args.length === 0) {
-  const ready = await cachedBun(cacheRoot()).then(
-    () => true,
-    () => false,
-  );
-  console.log(JSON.stringify({ ...summary, ready, options: ["--download", "--import=/absolute/path"] }));
-} else if (args.length !== 1 || !source || (option !== "--download" && !isAbsolute(source))) {
+  const principal = await bunPrincipal().catch(() => null);
+  let ready = false;
+  try {
+    if (bundled) await verify(bundledBun());
+    else await cachedBun(cacheRoot());
+    ready = principal !== null;
+  } catch {
+    // Inspection is read-only, including when the runtime needs repair.
+  }
+  const options = bundled ? [] : ["--download", "--import=/absolute/path"];
+  console.log(JSON.stringify({ ...release, principal, ready, options }));
+} else if (bundled || args.length !== 1 || !source || (option !== "--download" && !isAbsolute(source))) {
   console.error(JSON.stringify({ error: "invalid_plugin_options" }));
   process.exitCode = 2;
 } else {
+  const principal = await bunPrincipal().catch(() => null);
+  const summary = { ...release, principal };
   try {
+    if (principal === null) throw Error("isolation_unavailable");
     await installBun(cacheRoot(), source);
     console.log(JSON.stringify({ ...summary, ready: true }));
   } catch {

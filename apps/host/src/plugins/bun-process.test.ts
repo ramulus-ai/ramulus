@@ -2,7 +2,32 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { BunProcess } from "./bun-process.ts";
+import { BunProcess, bunEnvironment } from "./bun-process.ts";
+import { systemDirectory, systemRoot } from "./bun-windows.ts";
+
+it("keeps worker data, temporary files and the tool search path separate from the Host", () => {
+  const directory = join(tmpdir(), "worker with spaces");
+  const env = bunEnvironment(directory);
+  expect(env).toMatchObject({
+    HOME: directory,
+    TMPDIR: directory,
+    BUN_INSTALL_AUTO: "disable",
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+  });
+  expect(env.NODE_V8_COVERAGE).toBeUndefined();
+  expect(env.NODE_OPTIONS).toBeUndefined();
+  if (process.platform === "win32") {
+    expect(env).toMatchObject({
+      SystemRoot: systemRoot,
+      PATH: systemDirectory,
+      USERPROFILE: directory,
+      APPDATA: directory,
+      LOCALAPPDATA: directory,
+      TMP: directory,
+      TEMP: directory,
+    });
+  } else expect(env.PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin");
+});
 
 it("settles the init request when stdin reports an asynchronous pipe error", async () => {
   const root = mkdtempSync(join(tmpdir(), "bun-process-pipe-"));

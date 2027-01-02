@@ -9,6 +9,7 @@ export const schema=Object.freeze(Object.fromEntries(
 ));
 `;
 export const bunWorker = String.raw`
+import {spawnSync} from "node:child_process";
 import {lstatSync,rmdirSync,unlinkSync} from "node:fs";
 import {basename,dirname,join} from "node:path";
 import {createInterface} from "node:readline";
@@ -170,14 +171,18 @@ lines.on("line",line=>{
   if(Buffer.byteLength(line)>size)process.exit(2);
   void receive(JSON.parse(line)).catch(()=>process.exit(2));
 });
-// The Host starts this worker as the leader of a dedicated process group.
-// If it dies first, nobody else can reap our ordinary descendants. Never
-// signal the caller's group (0), and never consult a persisted PID.
+// Reap ordinary descendants on pipe loss. Use only our live PID and the
+// system tool selected before any module ran. Never signal the Host's group.
+const taskkill=process.platform==="win32" ? join(process.env.SystemRoot,"System32","taskkill.exe") : null;
 const group = -process.pid;
 const signalGroup = process.kill.bind(process);
 const lostParent = () => {
+  if(taskkill)try{process.chdir(dirname(scratch))}catch{}
   try { releaseStages(); } catch { /* Cleanup must not prevent group teardown. */ }
-  try { if(group < -1) signalGroup(group,"SIGKILL"); }
+  try {
+    if(taskkill)spawnSync(taskkill,["/PID",String(-group),"/T","/F"],{stdio:"ignore",windowsHide:true,timeout:2000});
+    else if(group < -1)signalGroup(group,"SIGKILL");
+  }
   catch { /* no group on an unsupported launcher */ }
   process.exit(0);
 };
