@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 1,
+  "revision": 3,
   "ttlHours": 168,
   "rules": [],
   "disabled": []
