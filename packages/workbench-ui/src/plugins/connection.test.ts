@@ -1,4 +1,4 @@
-import { HostRequestError } from "@ramulus/client";
+import { HostRequestError, observePlugins } from "@ramulus/client";
 import type { PluginCatalog, PluginChanges, PluginInstallation } from "@ramulus/core";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -225,6 +225,46 @@ it.each([true, false])("only continues restricted catalogs on opted-in Nightly (
   } finally {
     optedIn.mockRestore();
     store.mockRestore();
+    scope.mockRestore();
+  }
+});
+
+it.each(["reset", "revoked"])("rechecks an opening panel behind the hub cursor, then retires on %s", async (kind) => {
+  const { target, notify, catalog, list, deliver, scope } = pendingCatalog();
+  const retire = vi.fn();
+  // The hub received a newer event while the dialog was loading its catalog.
+  const release = observePlugins(target.api, "w", 2, vi.fn());
+  try {
+    const { result } = renderHook(() => usePluginList("w", undefined, retire));
+    await act(async () => {});
+    expect(retire).not.toHaveBeenCalled();
+    expect(result.current.data).toBeNull();
+    expect(list).toHaveBeenCalledTimes(2);
+    await act(async () => deliver({ ...catalog, seq: 2 }));
+    expect(result.current.data?.seq).toBe(2);
+    await act(async () =>
+      notify({
+        seq: 3,
+        reset: kind === "reset",
+        events:
+          kind === "reset"
+            ? []
+            : [
+                {
+                  seq: 3,
+                  type: "plugin.access.changed",
+                  workspaceId: "w",
+                  resourceId: "workspace",
+                  revision: 1,
+                  status: "revoked",
+                },
+              ],
+      }),
+    );
+    expect(retire).toHaveBeenCalledOnce();
+    expect(result.current.data).toBeNull();
+  } finally {
+    release();
     scope.mockRestore();
   }
 });

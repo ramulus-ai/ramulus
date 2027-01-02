@@ -210,10 +210,9 @@ export function usePluginProjection<T extends Snapshot>(
         const snapshot = await load(signal);
         if (signal.aborted || started !== epoch) return;
         if (pendingThrough <= snapshot.seq) pendingThrough = 0;
-        value = snapshot;
-        setData({ session: target.session, key, value });
-        if (!streamInterrupted) setInterruption(null);
-        clearTimeout(retry);
+        // Joining a stream with a newer cursor synchronously resets this read.
+        // Subscribe before exposing the snapshot so a new panel can catch up
+        // without retiring a view that has never been shown.
         if (!unsubscribe && listen)
           unsubscribe = observePlugins(target.api, target.workspaceId, snapshot.seq, (updates, ended) => {
             if (signal.aborted) return;
@@ -270,6 +269,11 @@ export function usePluginProjection<T extends Snapshot>(
             } else if (!value || (inFlight && invalidated)) void read();
             else if (action) void read(invalidated ? Infinity : updates.seq);
           });
+        if (signal.aborted || started !== epoch) return;
+        value = snapshot;
+        setData({ session: target.session, key, value });
+        if (!streamInterrupted) setInterruption(null);
+        clearTimeout(retry);
       } catch (error) {
         if (signal.aborted || started !== epoch) return;
         const status = error instanceof Error && "status" in error ? Number(error.status) : 0;
