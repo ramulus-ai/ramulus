@@ -478,7 +478,7 @@ describe("stageManagedRuntimes", () => {
     expect(() => verifyPackagedResources(resDir, { ...target, desktopVersion: "0.1.7" })).toThrow(
       /versions must match/,
     );
-    for (const mismatch of [{ arch: "x64" }, { platform: "linux" }])
+    for (const mismatch of [{ arch: "x64" }, { platform: "linux" }] as const)
       expect(() => verifyPackagedResources(resDir, { ...target, ...mismatch })).toThrow(/Private plugin runtimes/);
     expect(() => verifyPackagedResources(resDir, target)).toThrow(/Missing Nightly plugin input/);
     const modules = join(host, "node_modules");
