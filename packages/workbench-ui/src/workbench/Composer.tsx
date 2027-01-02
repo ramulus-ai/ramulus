@@ -275,8 +275,8 @@ export interface ComposerProps {
   defaultForExecutorPick?: (executor: ExecutorInfo) => string | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
-  /** The welcome card already offers sign-in for this executor. */
-  loginActionVisible?: boolean;
+  /** The setup card already offers installation or sign-in for this executor. */
+  setupShortcut?: ExecutorInfo | undefined;
   reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
   reviewAccountSend?: SubmitMeta["reviewAccountSend"];
   onCompact?: (instructions?: string) => Promise<void> | void;
@@ -588,7 +588,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     !sendReady &&
     !!exec &&
     (!probing || showProbe) &&
-    !(p.loginActionVisible && exec.readiness.status === "needs-login");
+    !(p.setupShortcut?.id === exec.id && p.setupShortcut.readiness.status === exec.readiness.status);
   // Preserve the stored selection (including native nulls). Catalog values are presentation only.
   const selection = p.current ?? prefs;
   const model = resolveModel(exec, selection.model, selection.effort);

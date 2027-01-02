@@ -12941,20 +12941,82 @@ button.switch-divider-pill:active {
 }
 .zero-agent-card {
   container: agent-setup / inline-size;
-  width: min(100%, 540px);
-  margin: 8px auto 16px;
-  padding: 12px;
-  border-radius: var(--radius-card);
-  border: 1px solid color-mix(in oklab, var(--brand-accent) 24%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+  width: min(100%, calc(var(--new-measure, 600px) - 32px));
+  margin: 24px auto 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  text-align: center;
 }
-.zero-agent-card b {
-  font-size: var(--text-control);
+.zero-agent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.zero-agent-card h3 {
+  color: var(--secondary);
+  font-size: var(--text-meta);
+  font-weight: var(--weight-medium);
+  line-height: 1.5;
+  text-wrap: balance;
+}
+.zero-agent-head .zero-agent-all.btn {
+  flex: none;
+  min-height: 36px;
+  padding: 5px 10px;
+  gap: 6px;
+  font-size: var(--text-meta);
+  font-weight: var(--weight-medium);
+}
+.zero-agent-preview {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-end: 2px;
+}
+.zero-agent-preview .logo {
+  width: 24px;
+  height: 24px;
+  padding: 3px;
+  border-radius: var(--radius-round);
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.zero-agent-preview .logo + .logo {
+  margin-inline-start: -4px;
+}
+.zero-agent-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 244px), 1fr));
+  gap: 10px;
+}
+.zero-agent-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--elevation-raised);
+}
+.zero-agent-row > .logo {
+  width: 30px;
+  height: 30px;
+}
+.zero-agent-name {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.zero-agent-name strong {
   color: var(--text);
+  font-size: var(--text-control);
+  font-weight: 600;
 }
 .zero-agent-logins,
 .zero-agent-acts {
@@ -12965,40 +13027,57 @@ button.switch-divider-pill:active {
 }
 .zero-agent-card .btn {
   position: relative;
-  min-width: 0;
   max-width: 100%;
+  height: auto;
+  min-height: var(--ctl-h-sm, 28px);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.zero-agent-logins .set-logo {
-  flex: none;
-  width: 18px;
-  height: 18px;
+.zero-agent-logins .btn {
+  min-height: 40px;
+  gap: 8px;
+  padding: 6px 10px;
+}
+.zero-agent-logins .logo {
+  width: 22px;
+  height: 22px;
+}
+.zero-agent-row .btn {
+  max-width: 50%;
+  padding: 5px 14px;
+  background: var(--inset);
+  box-shadow: none;
+  border-color: transparent;
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+.zero-agent-acts .btn {
+  color: var(--secondary);
+}
+/* Stack the heading and browser when the two 244px shortcuts no longer fit. */
+@container agent-setup (width < 498px) {
+  .zero-agent-head {
+    flex-direction: column;
+    gap: 8px;
+    text-align: center;
+  }
 }
 @container agent-setup (width < 420px) {
   .zero-agent-logins .btn {
     width: 100%;
   }
+  .zero-agent-choices {
+    gap: 8px;
+  }
+  .zero-agent-row {
+    padding-block: 9px;
+  }
   .zero-agent-acts .btn {
     padding-inline: 6px;
   }
 }
-.zero-agent-quick {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.zero-agent-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
-  background: var(--raised);
-  border: 1px solid var(--hairline);
-}
-.zero-agent-row > .ell {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--text-meta);
-  font-weight: 500;
-  color: var(--text);
+@media (pointer: coarse) {
+  .zero-agent-head .zero-agent-all.btn {
+    min-height: 44px;
+  }
 }
