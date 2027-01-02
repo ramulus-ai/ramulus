@@ -24,6 +24,8 @@ function checkProjectLinks(dir, license = "computer-LICENSE.md") {
   assert.ok(revision);
   assert.ok(policy.includes(`](${repo}/tree/${revision}/design/assets/brand)`));
   assert.ok(policy.includes(`](${repo}/blob/${revision}/docs/en/engineering/publication.md)`));
+  const notices = readFileSync(join(dir, "THIRD_PARTY_NOTICES.md"), "utf8");
+  assert.ok(notices.includes(`](${repo}/blob/${revision}/scripts/licenses/bun-1.4.2.txt)`));
 }
 
 test("npm bundles include only the chosen workspaces' closure and verify both license copies", (t) => {

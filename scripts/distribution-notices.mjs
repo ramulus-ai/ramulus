@@ -230,6 +230,7 @@ function projectNotices(driverLicense) {
     Buffer.from(
       readFileSync(join(root, name), "utf8")
         .replaceAll("](native/computer/LICENSE.md)", `](${driverLicense})`)
+        .replaceAll(/\]\((scripts\/licenses\/[\w.-]+\.txt)\)/g, `](${repo}/blob/${revision}/$1)`)
         .replaceAll("](design/assets/brand/)", `](${repo}/tree/${revision}/design/assets/brand)`)
         .replaceAll(`](${guide})`, `](${repo}/blob/${revision}/${guide})`),
     );
