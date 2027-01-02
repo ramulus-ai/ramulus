@@ -1,9 +1,24 @@
+import "./agent-store.css";
 import type { AgentSoftwareStatus } from "@ramulus/core";
 import { formatNumber } from "@ramulus/i18n/runtime";
 import { Fragment, type ReactNode } from "react";
-import { useLocale, useT } from "../../i18n.tsx";
+import { type T, useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import type { Overlays } from "../../ui/overlays.tsx";
 import { softwareBusy, type summarizeUpdateBatch } from "./use-agent-software.ts";
+
+export function confirmExternalInstaller(overlays: Overlays, t: T, name: string, status: AgentSoftwareStatus) {
+  return overlays.confirm({
+    title: t("agents.store.confirmExternalInstallerTitle", { name }),
+    body: (
+      <>
+        <p>{t("agents.store.confirmExternalInstallerBody", { name })}</p>
+        {status.installSummary ? <pre className="ag-log-box">{status.installSummary}</pre> : null}
+      </>
+    ),
+    ok: t("agents.store.confirmExternalInstallerConfirm"),
+  });
+}
 
 export function AgentUpdateAll({
   batch,

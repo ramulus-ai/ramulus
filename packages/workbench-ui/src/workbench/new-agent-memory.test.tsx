@@ -116,6 +116,239 @@ function closeDraftSession(session: ReturnType<typeof createStudyDraft>) {
 }
 
 describe("New Agent memory, draft persistence, and recovery", () => {
+  it.each(["ready", "partial", "workspace-login", "loading"] as const)(
+    "keeps setup out of a working or unresolved draft (%s)",
+    async (scenario) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await client.snapshot();
+      const codex = snapshot.executors.find((e) => e.id === "codex")!;
+      for (const e of snapshot.executors) e.readiness.status = "not-installed";
+      codex.readiness.status = scenario === "ready" || scenario === "partial" ? scenario : "needs-login";
+      codex.accountLifecycle = { ...codex.accountLifecycle, pooledReadiness: true };
+      snapshot.deferredSlices = scenario === "loading";
+      if (scenario === "workspace-login") {
+        snapshot.executorBindings = [
+          {
+            id: "workspace-codex",
+            executor: codex.id,
+            scope: { kind: "workspace", workspaceId: "w-main" },
+            target: { kind: "isolated_profile", profileId: snapshot.agentProfiles![0]!.id },
+            envOverrides: {},
+            customBinary: null,
+            updatedAt: 1,
+          },
+        ];
+      }
+      const getStepUpStatus = vi.fn(async () => ({ elevated: true, expiresAt: null, loopback: true }));
+      const discover = vi.spyOn(client.profiles!, "discover");
+      const store = createHostStore(
+        {
+          ...client,
+          baseUrl: "http://127.0.0.1:12345",
+          getStepUpStatus,
+          snapshot: async () => snapshot,
+          refreshExecutor: async (id) => snapshot.executors.find((e) => e.id === id) ?? null,
+        },
+        { treeCacheKey: null },
+      );
+      if (scenario === "loading")
+        vi.spyOn(store, "ensureDeferredSnapshot").mockReturnValue(new Promise<void>(() => {}));
+      const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      // Catch a setup card that mounts and disappears before the first assertion.
+      let flashed = false;
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of [...record.addedNodes, ...record.removedNodes]) {
+            if (node instanceof Element && (node.matches(".zero-agent-card") || node.querySelector(".zero-agent-card")))
+              flashed = true;
+          }
+        }
+      });
+      observer.observe(view.container, { childList: true, subtree: true });
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        await openNewAgentTab();
+        const draft = activeNewWrap()!;
+        await waitFor(() => expect(draft.querySelector(".chip.prof")?.textContent).toContain("Codex"));
+        if (scenario === "loading")
+          await waitFor(() => expect(store.ensureDeferredSnapshot).toHaveBeenCalledWith(undefined, ["accounts"]));
+        expect(draft.querySelector(".zero-agent-card, .blocked-note")).toBeNull();
+        fireEvent(draft.querySelector(".ProseMirror")!, new CustomEvent("ramulus:set-value", { detail: "Hello" }));
+        if (scenario !== "loading")
+          await waitFor(() => expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(false));
+        expect(draft.querySelector(".zero-agent-card, .blocked-note")).toBeNull();
+        expect(flashed).toBe(false);
+        expect(getStepUpStatus).not.toHaveBeenCalled();
+        expect(discover).not.toHaveBeenCalled();
+      } finally {
+        observer.disconnect();
+        view.unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
+  it.each([
+    "catalog",
+    "extensions",
+    "other-login",
+    "known",
+    "install",
+    "restricted",
+    "failure",
+    "mixed",
+    "signed-in",
+    "confirm",
+    "decline",
+  ])("offers the next setup action below the draft without losing input (%s)", async (scenario) => {
+    await Promise.all([preloadSettings(), import("../settings/agents/AgentsPage.tsx")]);
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const profile = snapshot.agentProfiles![0]!;
+    snapshot.agentProfiles = scenario === "known" ? [{ ...profile, executor: "gemini" }] : [];
+    snapshot.vaultCredentials = [];
+    if (scenario === "extensions") snapshot.executors = snapshot.executors.slice(0, 2);
+    for (const e of snapshot.executors) {
+      const installed =
+        (scenario === "mixed" && e.id === "claude") || (scenario === "other-login" && e.id === "gemini");
+      if (e.id === "claude" || e.id === "gemini") e.accountLifecycle = { ...e.accountLifecycle, targetedLogin: true };
+      e.readiness.status = installed ? "needs-login" : "not-installed";
+      e.readiness.message = installed ? "Sign-in required" : "Missing binary on PATH";
+    }
+    const request = vi.spyOn(client.agentSoftware!, "request");
+    const confirm = scenario === "confirm" || scenario === "decline";
+    if (confirm) {
+      const claude = (await client.agentSoftware!.list()).find((item) => item.executor === "claude")!;
+      vi.spyOn(client.agentSoftware!, "list").mockResolvedValue([
+        { ...claude, requiresInstallConfirmation: true, installSummary: "vendor installer" },
+      ]);
+    }
+    if (scenario === "failure") request.mockRejectedValueOnce(new Error("Installation unavailable"));
+    if (scenario === "install") {
+      const claude = (await client.agentSoftware!.list()).find((item) => item.executor === "claude")!;
+      const operation = { ...claude, operation: "install" as const, operationId: "draft-setup" };
+      request.mockResolvedValueOnce({ ...operation, phase: "installing" });
+      vi.spyOn(client.agentSoftware!, "list").mockResolvedValue([{ ...operation, phase: "complete" }]);
+    }
+    const restricted = scenario === "restricted";
+    const store = createHostStore(
+      {
+        ...client,
+        ...(restricted && { baseUrl: "http://127.0.0.1:12345" }),
+        snapshot: async () => snapshot,
+        refreshExecutor: async (id) => {
+          const exec = snapshot.executors.find((e) => e.id === id);
+          if (exec?.id !== "claude" || (scenario !== "install" && scenario !== "signed-in" && !confirm))
+            return exec ?? null;
+          const status: "ready" | "needs-login" = scenario === "signed-in" ? "ready" : "needs-login";
+          return { ...exec, readiness: { ...exec.readiness, status } };
+        },
+      },
+      { treeCacheKey: null },
+    );
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      const draft = activeNewWrap()!;
+      const card = draft.querySelector<HTMLElement>(".zero-agent-card")!;
+      expect(draft.querySelector(".new-composer-tray")?.nextElementSibling).toBe(card);
+      expect(draft.textContent).not.toContain("Missing binary on PATH");
+      const editor = draft.querySelector(".ProseMirror")!;
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Keep this draft" }));
+      expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(true);
+      expect(request).not.toHaveBeenCalled();
+      if (scenario === "extensions") {
+        fireEvent.click(within(card).getByRole("button", { name: "扩展更多 Agent" }));
+        await waitFor(() => expect(document.activeElement?.matches(".ag-more-section")).toBe(true), { timeout: 5000 });
+        expect(screen.getByRole("button", { name: /^官方 ACP 注册表/ })).toBeTruthy();
+        expect(screen.getByRole("button", { name: /^自定义 ACP Agent/ })).toBeTruthy();
+        expect(request).not.toHaveBeenCalled();
+        expect(editor.textContent).toBe("Keep this draft");
+        return;
+      }
+      const all = within(card).getByRole("button", { name: `查看全部 ${snapshot.executors.length} 个 Agent` });
+      if (scenario === "catalog") {
+        expect(all.querySelectorAll(".logo").length).toBeGreaterThan(0);
+        fireEvent.click(all);
+        await waitFor(() => expect(document.querySelector(".ag-page .ag-search input")).not.toBeNull(), {
+          timeout: 5000,
+        });
+        const page = document.querySelector(".ag-page")!;
+        expect(page.querySelectorAll("[data-setting^='agents.']")).toHaveLength(snapshot.executors.length);
+        fireEvent.change(page.querySelector(".ag-search input")!, { target: { value: "gemini" } });
+        expect(page.querySelector('[data-setting="agents.gemini"]')).not.toBeNull();
+        expect(page.querySelector('[data-setting="agents.codex"]')).toBeNull();
+        expect(request).not.toHaveBeenCalled();
+        expect(editor.textContent).toBe("Keep this draft");
+        return;
+      }
+      if (scenario === "other-login" || scenario === "known") {
+        const action = scenario === "known" ? "安装 Gemini CLI" : "登录 Gemini CLI";
+        expect(within(card).getByRole("button", { name: action })).toBeTruthy();
+        if (scenario === "known") expect(within(card).getByText("已找到可用账号")).toBeTruthy();
+        return;
+      }
+      if (scenario === "mixed") {
+        expect(within(card).getByRole("button", { name: "登录 Claude Code" })).toBe(
+          card.querySelector(".zero-agent-logins button"),
+        );
+        expect(within(card).getByRole("button", { name: "安装 Codex" })).toBeTruthy();
+        expect(editor.textContent).toBe("Keep this draft");
+        return;
+      }
+      expect(within(card).getByText("ChatGPT 账号")).toBeTruthy();
+      expect(within(card).getByText("Claude.ai 账号")).toBeTruthy();
+      const action = within(card).getByRole("button", {
+        name: restricted ? "打开 Claude Code 的设置" : "安装 Claude Code",
+      });
+      fireEvent.click(action);
+      if (restricted) {
+        expect(request).not.toHaveBeenCalled();
+      } else {
+        expect(action.getAttribute("aria-busy")).toBe("true");
+        expect(action.hasAttribute("disabled")).toBe(true);
+        fireEvent.click(action);
+        if (confirm) {
+          const summary = await screen.findByText("vendor installer");
+          const dialog = within(summary.closest('[role="dialog"],[role="alertdialog"]') as HTMLElement);
+          expect(request).not.toHaveBeenCalled();
+          fireEvent.click(dialog.getByRole("button", { name: scenario === "decline" ? "取消" : "确认运行安装" }));
+          if (scenario === "decline") {
+            await waitFor(() => expect(action.hasAttribute("disabled")).toBe(false));
+            expect(request).not.toHaveBeenCalled();
+            expect(editor.textContent).toBe("Keep this draft");
+            expect(document.querySelector(".set-veil")).toBeNull();
+            return;
+          }
+        }
+        await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+        expect(request).toHaveBeenCalledWith("claude", {
+          action: "install",
+          ...(confirm && { strategy: "native_default", confirmedExternalInstaller: true }),
+        });
+      }
+      if (scenario === "signed-in") {
+        await waitFor(() => expect(draft.querySelector(".chip.prof")?.textContent).toContain("Claude Code"));
+        expect(draft.querySelector(".zero-agent-card")).toBeNull();
+        expect(document.querySelector(".set-veil")).toBeNull();
+        expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(false);
+      } else if (scenario === "install" || confirm) {
+        expect(await within(card).findByRole("button", { name: "登录 Claude Code" })).toBeTruthy();
+        expect(document.querySelector(".set-veil")).toBeNull();
+      } else {
+        await waitFor(() => expect(document.querySelector(".set-veil .ag-page")).not.toBeNull(), { timeout: 5000 });
+      }
+      if (scenario === "failure") expect(action.hasAttribute("disabled")).toBe(false);
+      expect(editor.textContent).toBe("Keep this draft");
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it.each(["needs-login", "locked", "missing-profile", "error"] as const)(
     "keeps the selected sign-in on the welcome card and preserves unrelated failures (%s)",
     async (status) => {
@@ -177,9 +410,14 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Keep this draft" }));
         const card = draft.querySelector<HTMLElement>(".zero-agent-card")!;
         expect(card).not.toBeNull();
+        expect(
+          within(card).getByRole("button", { name: `查看全部 ${snapshot.executors.length} 个 Agent` }),
+        ).toBeTruthy();
+        const label = status === "needs-login" ? "登录 Codex" : "账号与模型";
         if (status !== "error") {
-          const first = card.querySelector(".zero-agent-logins button");
-          expect(within(card).getByRole("button", { name: "登录 Codex" })).toBe(first);
+          const action = await within(card).findByRole("button", { name: label });
+          await waitFor(() => expect(card.querySelector(".zero-agent-logins button")).toBe(action));
+          if (status !== "needs-login") expect(within(card).queryByText("登录 Codex")).toBeNull();
           expect(draft.querySelector(".blocked-note")).toBeNull();
           expect(draft.textContent).not.toContain("codex login");
         } else {
@@ -189,7 +427,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(true);
         if (status !== "error") {
           await waitFor(() => expect(getStepUpStatus).toHaveBeenCalledTimes(1));
-          fireEvent.click(within(card).getByRole("button", { name: "登录 Codex" }));
+          fireEvent.click(within(card).getByRole("button", { name: label }));
           if (status === "needs-login") {
             const dialog = await screen.findByRole("dialog");
             expect(await within(dialog).findByText("选择登录方式")).toBeTruthy();
@@ -207,6 +445,129 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       }
     },
   );
+
+  it.each([
+    "existing",
+    "alternate",
+    "native",
+    "expired",
+    "limited",
+    "unconfirmed",
+    "scoped",
+    "recheck",
+    "retry",
+  ] as const)("offers verified logins without changing defaults or starting sign-in (%s)", async (scenario) => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const profile = snapshot.agentProfiles![0]!;
+    const alternate = scenario === "alternate";
+    const agent = alternate ? "claude" : "codex";
+    profile.executor = agent;
+    profile.name = "Team account";
+    profile.lastAccountSummary!.provider = alternate ? "anthropic" : "openai";
+    if (scenario === "expired") profile.lastAccountSummary!.expiresAt = Date.now() - 1000;
+    if (scenario === "limited") profile.lastAccountSummary!.status = "rate_limited";
+    if (scenario === "unconfirmed") profile.loginUnconfirmed = true;
+    if (scenario === "recheck" || scenario === "retry" || scenario === "native") snapshot.agentProfiles = [];
+    snapshot.vaultCredentials = [];
+    snapshot.executorBindings =
+      scenario === "scoped"
+        ? [
+            {
+              id: "workspace-rule",
+              executor: "codex",
+              scope: { kind: "workspace", workspaceId: "w-main" },
+              target: { kind: "isolated_profile", profileId: "missing" },
+              envOverrides: {},
+              customBinary: null,
+              updatedAt: 1,
+            },
+          ]
+        : [];
+    for (const e of snapshot.executors) {
+      e.readiness.status = e.id === agent ? "needs-login" : "not-installed";
+      e.accountLifecycle = { ...e.accountLifecycle, targetedLogin: true, pooledReadiness: true };
+      if (scenario === "native" && e.id === agent) {
+        const auth = e.auth!;
+        auth.state = "authenticated";
+        auth.canPinAccount = true;
+        Object.assign(auth.accounts[0]!, {
+          displayName: "Team account",
+          stableIdentity: true,
+          orgOrWorkspace: null,
+          organizationId: null,
+          workspaceAccountId: null,
+        });
+        continue;
+      }
+      if (e.auth) {
+        e.auth.state = "unauthenticated";
+        e.auth.accounts = [];
+        e.auth.activeAccountId = null;
+      }
+    }
+    const start = vi.spyOn(client.agentAuth!, "start");
+    const discover = vi.spyOn(client.profiles!, "discover");
+    const add = vi.spyOn(client.profiles!, "import");
+    if (scenario === "retry") discover.mockRejectedValueOnce(new Error("offline"));
+    let signedIn = false;
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => snapshot,
+        refreshExecutor: async (id) => {
+          const e = snapshot.executors.find((entry) => entry.id === id)!;
+          return signedIn && id === agent ? { ...e, readiness: { ...e.readiness, status: "ready" as const } } : e;
+        },
+      },
+      { treeCacheKey: null },
+    );
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      const draft = activeNewWrap()!;
+      await waitFor(() => expect(draft.querySelector(".chip.prof")?.textContent).toContain("Codex"));
+      const card = draft.querySelector<HTMLElement>(".zero-agent-card")!;
+      const editor = draft.querySelector(".ProseMirror")!;
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Keep my work" }));
+      expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(true);
+      expect(discover).not.toHaveBeenCalled();
+      if (scenario === "existing" || alternate || scenario === "native") {
+        const name = alternate ? "选择 Claude Code 账号" : "选择 Codex 账号";
+        const button = within(card).getByRole("button", { name });
+        expect(card.querySelector(".zero-agent-logins button")).toBe(button);
+        fireEvent.click(button);
+        const menu = await screen.findByRole("menu");
+        fireEvent.click(within(menu).getByText("Team account"));
+        await waitFor(() => expect(draft.querySelector(".zero-agent-card")).toBeNull());
+        expect(draft.querySelector(".chip.prof")?.textContent).toContain(alternate ? "Claude Code" : "Codex");
+        expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(false);
+        expect(store.getState().executorBindings).toHaveLength(0);
+        await checkAccount(/Team account/);
+      } else if (scenario === "recheck" || scenario === "retry") {
+        if (scenario === "retry") {
+          fireEvent.click(within(card).getByText("查找已有账号"));
+          expect(await screen.findByText("未能在主机上查找账号，请重试。")).toBeTruthy();
+        }
+        signedIn = true;
+        fireEvent.click(within(card).getByText("查找已有账号"));
+        await waitFor(() => expect(draft.querySelector(".zero-agent-card")).toBeNull());
+        expect(discover).toHaveBeenCalledTimes(scenario === "retry" ? 2 : 1);
+        expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(false);
+      } else {
+        expect(within(card).queryByText("选择 Codex 账号")).toBeNull();
+        expect(within(card).getByText(scenario === "scoped" ? "账号与模型" : "登录 Codex")).toBeTruthy();
+      }
+      expect(add).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(editor.textContent).toBe("Keep my work");
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
 
   it.each(["workspace", "executor", "scoped", "delayed", "failed"] as const)(
     "keeps a plain native draft quiet after an explicit pick, except for a configured destination (%s)",
