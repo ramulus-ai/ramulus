@@ -325,22 +325,23 @@ it("keeps the store SSE cursor and revocations without exposing draft, publisher
   ]);
 });
 
+const panel = {
+  workspaceId: "ws",
+  installationId: "p-report",
+  generation: 1,
+  digest: "a".repeat(64),
+  title: "Report",
+  status: "active",
+  origin: "private",
+  entry: "script",
+  view: "open",
+  actions: ["open"],
+};
+
 it.each([false, true])("allows only validated Nightly shared panels, with remote views %s", async (remote) => {
   vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
   vi.stubGlobal("__RAMULUS_REMOTE_PLUGINS__", remote);
   const { createHostClient } = await import("./host-client.ts");
-  const panel = {
-    workspaceId: "ws",
-    installationId: "p-report",
-    generation: 1,
-    digest: "a".repeat(64),
-    title: "Report",
-    status: "active",
-    origin: "private",
-    entry: "script",
-    view: "open",
-    actions: ["open"],
-  };
   const { result: _result, ...base } = run;
   const shared = {
     ...base,
@@ -368,7 +369,7 @@ it.each([false, true])("allows only validated Nightly shared panels, with remote
       return Response.json({
         canManage: true,
         items: [panel, { ...panel, installationId: "hidden", actions: ["open", "admin"] }],
-        cursor: null,
+        cursor: "p-report",
         seq: 1,
       });
     }
@@ -394,7 +395,12 @@ it.each([false, true])("allows only validated Nightly shared panels, with remote
   const invoke = { installationId: panel.installationId, generation: 1, actionId: "open", resourceRefs: [], input: {} };
   const send = () => api.command("ws", "plugin.invoke", invoke, undefined, "cmd-share");
   await expect(send()).rejects.toThrow("unsupported_channel");
-  expect(await api.list("ws")).toEqual({ canManage: false, items: remote ? [panel] : [], cursor: null, seq: 1 });
+  expect(await api.list("ws")).toEqual({
+    canManage: false,
+    items: remote ? [panel] : [],
+    cursor: remote ? "p-report" : null,
+    seq: 1,
+  });
   if (!remote) {
     await expect(send()).rejects.toThrow("unsupported_channel");
     await expect(api.run("ws", "visible")).rejects.toThrow("unsupported_channel");
@@ -423,4 +429,58 @@ it.each([false, true])("allows only validated Nightly shared panels, with remote
   api.clear();
   await expect(send()).rejects.toThrow("unsupported_channel");
   expect(commands).toEqual(["cmd-share", "cmd-other"]);
+});
+
+it("keeps verified Nightly panels across catalog pages and drops late continuations after a reset", async () => {
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  vi.stubGlobal("__RAMULUS_REMOTE_PLUGINS__", true);
+  const { createHostClient } = await import("./host-client.ts");
+  const first = Array.from({ length: 50 }, (_, i) => ({ ...panel, installationId: `p-${i + 10}` }));
+  const last = { ...panel, installationId: "p-60", generation: 2 };
+  let seq = 1;
+  let pending: Promise<void> | undefined;
+  const fetch = vi.fn(async (path: unknown, init?: RequestInit) => {
+    if (init?.body) {
+      const { commandId } = JSON.parse(String(init.body));
+      return Response.json({ commandId, status: "accepted", result: {}, error: null, at: 1 });
+    }
+    if (String(path).includes("/changes")) return Response.json({ seq: 3, reset: true, events: [] });
+    const params = new URL(String(path)).searchParams;
+    expect(params.get("remoteViews")).toBe("1");
+    if (!params.has("cursor")) return Response.json({ canManage: false, items: first, cursor: "p-59", seq });
+    expect(params.get("cursor")).toBe("p-59");
+    await pending;
+    return Response.json({
+      canManage: false,
+      items: [last, { ...last, installationId: "p-61", pinned: true }],
+      cursor: null,
+      seq,
+    });
+  });
+  const api = createHostClient({ baseUrl: "http://host.local", token: "fixture", fetch }).plugins!;
+  const send = (installationId: string, generation: number) =>
+    api.command("ws", "plugin.invoke", { installationId, generation, actionId: "open", resourceRefs: [], input: {} });
+  const page = await api.list("ws");
+  expect(page.items).toHaveLength(50);
+  expect(page.cursor).toBe("p-59");
+  await expect(send("p-60", 2)).rejects.toThrow("unsupported_channel");
+  expect((await api.list("ws", page.cursor!)).items).toEqual([last]);
+  await expect(send("p-10", 1)).resolves.toMatchObject({ status: "accepted" });
+  await expect(send("p-60", 2)).resolves.toMatchObject({ status: "accepted" });
+  await expect(send("p-61", 2)).rejects.toThrow("unsupported_channel");
+  await api.list("ws");
+  await expect(send("p-60", 2)).resolves.toMatchObject({ status: "accepted" });
+  seq++;
+  await api.list("ws");
+  await expect(send("p-60", 2)).rejects.toThrow("unsupported_channel");
+  let complete!: () => void;
+  pending = new Promise<void>((resolve) => {
+    complete = resolve;
+  });
+  const late = api.list("ws", page.cursor!);
+  await api.changes("ws", seq);
+  complete();
+  await late;
+  await expect(send("p-10", 1)).rejects.toThrow("unsupported_channel");
+  await expect(send("p-60", 2)).rejects.toThrow("unsupported_channel");
 });

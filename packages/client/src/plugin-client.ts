@@ -295,7 +295,7 @@ export function createPluginClient(
               storeRanking(item, workspaceId) || (remotePluginBuild && remotePluginInstallation(item, workspaceId)),
           ),
           canManage: false,
-          cursor: null,
+          cursor: remotePluginBuild ? page.cursor : null,
         }))
       : Catalog;
   return {
@@ -577,10 +577,8 @@ export function createPluginClient(
         ...(remotePluginBuild ? { remoteViews: "1" } : {}),
         ...availability,
       });
-      return read(catalog(workspaceId), path, { signal: signalOf(signal) }).then((page) => {
-        if (remotePluginBuild && !cursor) store?.remember(workspaceId, page);
-        return page;
-      });
+      const remember = remotePluginBuild ? store?.catalogReader(workspaceId, cursor) : undefined;
+      return read(catalog(workspaceId), path, { signal: signalOf(signal) }).then(remember);
     },
     details: restrictedPluginBuild
       ? unavailable

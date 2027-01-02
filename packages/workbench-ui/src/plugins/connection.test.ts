@@ -2,6 +2,7 @@ import { HostRequestError } from "@ramulus/client";
 import type { PluginCatalog, PluginChanges, PluginInstallation } from "@ramulus/core";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as channel from "./channel.ts";
 import * as connection from "./connection.ts";
 import { type PluginTarget, usePluginProjection } from "./connection.ts";
 import { textActions } from "./text-actions.ts";
@@ -204,6 +205,26 @@ it("reads past 500 installations and continues in bounded batches from the last 
     expect(result.current.data?.items[0]?.generation).toBe(2);
     expect(result.current.data?.items.at(-1)?.generation).toBe(2);
   } finally {
+    scope.mockRestore();
+  }
+});
+
+it.each([true, false])("only continues restricted catalogs on opted-in Nightly (remote %s)", async (remote) => {
+  const { first, second, catalog, list, scope } = pendingCatalog();
+  const store = vi.spyOn(channel, "storeBuild", "get").mockReturnValue(true);
+  const optedIn = vi.spyOn(channel, "remotePluginBuild", "get").mockReturnValue(remote);
+  list
+    .mockReset()
+    .mockResolvedValueOnce({ ...catalog, canManage: false, items: [first], cursor: "first" })
+    .mockResolvedValueOnce({ ...catalog, canManage: false, items: [second] });
+  try {
+    const { result } = renderHook(() => usePluginList("w"));
+    await act(async () => {});
+    expect(list.mock.calls.map((call) => call[1])).toEqual(remote ? [undefined, "first"] : [undefined]);
+    expect(result.current.data?.items).toEqual(remote ? [first, second] : [first]);
+  } finally {
+    optedIn.mockRestore();
+    store.mockRestore();
     scope.mockRestore();
   }
 });

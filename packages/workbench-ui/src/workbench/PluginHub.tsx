@@ -651,7 +651,7 @@ export function PluginHub({
                 );
               })}
             </div>
-            {!storeBuild && data.cursor ? (
+            {(!storeBuild || remotePluginBuild) && data.cursor ? (
               <button type="button" className="btn sm" disabled={loadingMore || offline || busy} onClick={loadMore}>
                 {t(loadingMore ? "common.loading" : "library.market.loadMore")}
               </button>

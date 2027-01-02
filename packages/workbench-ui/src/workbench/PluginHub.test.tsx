@@ -190,7 +190,9 @@ it("opens a paired panel once, drops it on access changes and never exposes auth
   });
   expect(view.queryByText("Shared result")).toBeNull();
   expect(view.getByText("This shared view has expired.")).toBeTruthy();
-  fireEvent.click(view.getByRole("button", { name: "Back to plugins" }));
+  const back = view.getByRole("button", { name: "Back to plugins" });
+  expect(back.closest(".plugin-dialog > .plugin-line")).toBeTruthy();
+  fireEvent.click(back);
   expect(view.queryByText("This shared view has expired.")).toBeNull();
   expect(command).toHaveBeenLastCalledWith(
     "plugin.view.release",
@@ -228,11 +230,25 @@ it("only offers projected shared panels for real workspaces and rejects inputs b
 it("keeps an ordinary store build on the built-in catalog even if a private panel is returned", async () => {
   const { view, data, redraw, target, command } = setup({ store: true, operator: false });
   data.items = [panel];
+  data.cursor = "panel";
   redraw();
   expect(view.queryByText("Weekly")).toBeNull();
+  expect(view.queryByRole("button", { name: "Load more" })).toBeNull();
   expect(view.getByText("Only built-in plugins are available here.")).toBeTruthy();
   await expect(invoke(target, panel)).rejects.toThrow("unsupported_channel");
   expect(command).not.toHaveBeenCalled();
+});
+
+it("lets a paired Nightly reader request another batch without exposing authoring", () => {
+  const { view, data, redraw } = setup({ store: true, remote: true, operator: false });
+  data.items = [panel];
+  data.canManage = false;
+  data.cursor = "panel";
+  redraw();
+  const more = view.getByRole("button", { name: "Load more" });
+  fireEvent.click(more);
+  expect(more.hasAttribute("disabled")).toBe(true);
+  expect(view.queryByRole("switch")).toBeNull();
 });
 
 it("keeps the next batch reachable when a search has no loaded matches", () => {

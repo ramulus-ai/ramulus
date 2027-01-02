@@ -6,7 +6,7 @@ Use `readSkillMarketPage` to read from the active primary Host. It prefers `libr
 
 The inspector reuses the session slash command catalog and invalidates the Agent context when Skill evidence arrives. The optional `agentSkill` read routes to the Agent’s own Host and fetches the adopted guide on demand.
 
-Only the direct Android Nightly client asks for `remoteViews=1` on `plugins.list`. The [restricted projection](src/store-plugin-views.ts) retains approved panel IDs and generations for up to 32 workspaces in the authenticated session. Access or installation changes, a reset and a client change invalidate the corresponding entries. With an older plugin-capable Host, the device keeps the built-in ranking. Older clients that omit this query receive no shared panels.
+Only the direct Android Nightly client asks for `remoteViews=1` on `plugins.list`. The [restricted projection](src/store-plugin-views.ts) retains approved panel IDs and generations for up to 32 workspaces in the authenticated session. It follows the Host cursor and keeps verified identities across pages until a fresh first page changes the sequence or ends the list. Store clients keep a single filtered page. Access or installation changes, a reset and a client change invalidate the corresponding entries. With an older plugin-capable Host, the device keeps the built-in ranking. Older clients that omit this query receive no shared panels.
 
 The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
 

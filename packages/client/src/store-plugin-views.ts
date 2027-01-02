@@ -25,23 +25,34 @@ export class StorePluginViews {
   #views = new Map<string, RestrictedView>();
   // Only remember installation identities from this authenticated client's
   // filtered catalog. A share never supplies arbitrary input or callbacks.
-  #panels = new Map<string, Map<string, number>>();
+  #panels = new Map<string, { seq: number; ids: Map<string, number> }>();
   clear() {
     this.#views.clear();
     this.#panels.clear();
   }
 
-  remember(workspace: string, page: PluginCatalog) {
-    this.#panels.delete(workspace);
-    const panels = new Map(
-      page.items.filter((item) => item.origin === "private").map((item) => [item.installationId, item.generation]),
-    );
-    if (!panels.size) return;
-    if (this.#panels.size >= 32) {
-      const oldest = this.#panels.keys().next();
-      if (!oldest.done) this.#panels.delete(oldest.value);
-    }
-    this.#panels.set(workspace, panels);
+  catalogReader(workspace: string, cursor?: string) {
+    const previous = this.#panels.get(workspace);
+    return (page: PluginCatalog) => {
+      // A late continuation cannot repopulate a revoked or replaced catalog.
+      if (this.#panels.get(workspace) !== previous || (cursor && !previous)) return page;
+      // Load more rechecks page one before reusing a prefix at the same sequence.
+      const panels =
+        previous && (cursor || (page.cursor && previous.seq === page.seq))
+          ? previous
+          : { seq: page.seq, ids: new Map<string, number>() };
+      for (const item of page.items) {
+        if (item.origin === "private") panels.ids.set(item.installationId, item.generation);
+      }
+      this.#panels.delete(workspace);
+      if (!panels.ids.size && !page.cursor) return page;
+      if (this.#panels.size >= 32) {
+        const oldest = this.#panels.keys().next();
+        if (!oldest.done) this.#panels.delete(oldest.value);
+      }
+      this.#panels.set(workspace, panels);
+      return page;
+    };
   }
 
   // Keep the sequence and revision floor when a response cannot be trusted.
@@ -58,7 +69,7 @@ export class StorePluginViews {
       !(
         remotePluginBuild &&
         remotePluginRun(run, workspace, id) &&
-        this.#panels.get(workspace)?.get(run.installationId) === run.generation
+        this.#panels.get(workspace)?.ids.get(run.installationId) === run.generation
       )
     ) {
       this.invalidate(workspace, id);
@@ -106,7 +117,7 @@ export class StorePluginViews {
         installationId: string;
         generation: number;
       };
-      return this.#panels.get(workspaceId)?.get(installationId) === generation;
+      return this.#panels.get(workspaceId)?.ids.get(installationId) === generation;
     }
     if (!storePluginCommand(type, input)) return false;
     if (type === "plugin.input") {

@@ -65,8 +65,7 @@ export function UnavailablePlugin({
   );
 }
 
-// Bound automatic reads on every surface. An operator can explicitly extend
-// the management list without turning an endless cursor into an endless fetch.
+// Load another batch only on request, even when a Host keeps returning cursors.
 const catalogBatch = 16;
 
 export function usePluginList(workspaceId: string | null, selectionTool?: string, retirePanel?: () => void) {
@@ -79,7 +78,7 @@ export function usePluginList(workspaceId: string | null, selectionTool?: string
       if (!target) return empty;
       const { api, workspaceId } = target;
       const page = await api.list(workspaceId, undefined, signal);
-      if (storeBuild || !page.cursor) return page;
+      if ((storeBuild && !remotePluginBuild) || !page.cursor) return page;
       // Revalidate the event sequence before continuing a previous batch.
       const prefix = more?.previous.seq === page.seq ? more.previous : undefined;
       const items = [...(prefix ?? page).items];
@@ -340,7 +339,7 @@ function PluginDialog({
   const overlays = useOverlays();
   const shared = remotePluginBuild && plugin.origin === "private";
   const [retired, setRetired] = useState(false);
-  const { target, data, offline, readFailure, refresh } = usePluginList(
+  const { target, data, offline, readFailure, refresh, loadMore, loadingMore } = usePluginList(
     workspaceId,
     text?.replace ? plugin.installationId : undefined,
     shared ? () => setRetired(true) : undefined,
@@ -375,6 +374,9 @@ function PluginDialog({
       p.workspaceId === plugin.workspaceId && p.installationId === plugin.installationId && p.origin === plugin.origin,
   );
   const changedScope = !target || !samePluginEditor(target, origin);
+  // The dialog independently revalidates a selection from the hub. A later
+  // batch can still contain it, so don't treat an incomplete list as withdrawal.
+  const laterPage = shared && !current && data?.cursor && plugin.installationId > data.cursor;
   const expired =
     shared &&
     (retired ||
@@ -382,6 +384,7 @@ function PluginDialog({
       offline ||
       target.session !== origin.session ||
       (data &&
+        !laterPage &&
         (!current ||
           !remotePluginInstallation(current, target.workspaceId) ||
           current.generation !== plugin.generation ||
@@ -394,14 +397,24 @@ function PluginDialog({
   }, [expired, owner]);
   if (expired && !offline)
     return (
-      <div className="plugin-line" role="status">
-        <span className="plugin-grow">{t("plugins.sharedPanelExpired")}</span>
-        <button type="button" className="btn sm" onClick={close}>
-          {t("plugins.backToList")}
-        </button>
+      <div className="plugin-stack plugin-dialog">
+        <div className="plugin-line" role="status">
+          <span className="plugin-grow">{t("plugins.sharedPanelExpired")}</span>
+          <button type="button" className="btn sm" onClick={close}>
+            {t("plugins.backToList")}
+          </button>
+        </div>
       </div>
     );
   if (changedScope || expired) return <PluginProblem reason={offline ? (readFailure ?? "offline") : "scope_changed"} />;
+  if (laterPage && loadMore)
+    return (
+      <div className="plugin-stack plugin-dialog">
+        <button type="button" className="btn sm" disabled={loadingMore} onClick={loadMore}>
+          {t(loadingMore ? "common.loading" : "library.market.loadMore")}
+        </button>
+      </div>
+    );
   // Keep the open ranking mounted only for a transient disconnect. A denied
   // read, a different session or a new installation cannot inherit its rows.
   if (offline && (readFailure || !data || view.session !== target.session || !storeRanking(plugin, target.workspaceId)))
