@@ -741,36 +741,42 @@ function CompanionHeroCard({
   );
 }
 
-function MatterReadState({ state }: { state: ReturnType<typeof useCompanionMatters> }) {
+function ReadFailure({ message, retry }: { message: string; retry: () => void }) {
   const t = useT();
-  if (state.error) {
-    return (
-      <div className="notice err" role="alert">
-        {t("companion.matters.loadFailed")}
-        <button type="button" className="btn xs" onClick={() => void state.refresh()}>
-          {t("common.retry")}
-        </button>
-      </div>
-    );
-  }
-  return state.hasData ? null : <SurfacePending variant="lines" labelKey="common.loading" />;
+  return (
+    <div className="notice err" role="alert">
+      <span>{message}</span>
+      <button type="button" className="btn xs" onClick={retry}>
+        {t("common.retry")}
+      </button>
+    </div>
+  );
 }
 
-function DelegationReadState({ state }: { state: ReturnType<typeof useCompanionDelegations> }) {
+function WorkReadFailures({
+  matters,
+  workers,
+  delegations,
+}: {
+  matters: ReturnType<typeof useCompanionMatters>;
+  workers: ReturnType<typeof useCompanionWorkers>;
+  delegations: ReturnType<typeof useCompanionDelegations>;
+}) {
   const t = useT();
-  if (state.error) {
-    return (
-      <div className="notice err" role="alert">
-        <span>
-          {t("companion.inspector.delegations")} · {state.error}
-        </span>
-        <button className="btn xs" type="button" onClick={() => void state.refresh()}>
-          {t("common.retry")}
-        </button>
-      </div>
-    );
-  }
-  return state.hasData ? null : <SurfacePending variant="lines" labelKey="common.loading" />;
+  return (
+    <>
+      {matters.error ? <ReadFailure message={t("companion.matters.loadFailed")} retry={matters.refresh} /> : null}
+      {delegations.error ? (
+        <ReadFailure
+          message={`${t("companion.inspector.delegations")} · ${delegations.error}`}
+          retry={delegations.refresh}
+        />
+      ) : null}
+      {workers.error ? (
+        <ReadFailure message={`${t("companion.worker.title")} · ${workers.error}`} retry={workers.refresh} />
+      ) : null}
+    </>
+  );
 }
 
 function OverviewWorkSection({
@@ -836,7 +842,8 @@ function ActivityOverview({
   const { openPanel, peekRun, openFile } = useCompanionActions();
   const { hostGroups } = useCompanionsDirectory();
   const { turns, activeTurn, cancelTurn } = turnState;
-  const { workers, activeWorkers: liveWorkers, stopWorker } = useCompanionWorkers(companion.companionId);
+  const workerState = useCompanionWorkers(companion.companionId);
+  const { workers, activeWorkers: liveWorkers, stopWorker } = workerState;
   const workerWorkspaces = useWorkerWorkspaces(companion);
   const reportFailure = useCompanionWorkFeedback();
   const { delegations, targets, replyDelegation, cancelDelegation } = delegationState;
@@ -864,6 +871,9 @@ function ActivityOverview({
   const blocked = matterState.matters.filter((m) => m.status === "blocked");
   const needsCount = permissions.length + questions.length + waiting.length + blocked.length;
   const progressCount = (activeTurn ? 1 : 0) + background.length + liveWorkers.length + liveDelegations.length;
+  const hasWork = needsCount + progressCount + pastWorkers.length + pastDelegations.length > 0;
+  const waitingForWork =
+    !hasWork && [matterState, workerState, delegationState].some((state) => !state.hasData && !state.error);
 
   const openGraph = (coordinationId: string | null) => {
     if (coordinationId) api.openTab(graphKey(coordinationId), { dest: "companion", beside: true });
@@ -1062,8 +1072,7 @@ function ActivityOverview({
           </section>
         ) : null}
 
-        <MatterReadState state={matterState} />
-        <DelegationReadState state={delegationState} />
+        <WorkReadFailures matters={matterState} workers={workerState} delegations={delegationState} />
         <OverviewWorkSection
           title={t("companion.inspector.recentWorkers")}
           count={pastWorkers.length}
@@ -1104,10 +1113,15 @@ function ActivityOverview({
         </OverviewWorkSection>
 
         <section className="companion-panel-card companion-turns-card" aria-label={t("companion.panel.history")}>
+          {turnState.error ? <ReadFailure message={turnState.error} retry={() => void turnState.refresh()} /> : null}
           {recentTurns.length === 0 ? (
             <div className="companion-panel-card-head">
               <span className="companion-panel-card-title">{t("companion.panel.history")}</span>
-              <span>{turns.length === 0 ? t("companion.panel.noTurnsYet") : t("companion.panel.noRecentTurns")}</span>
+              {turnState.loading || (waitingForWork && !turnState.error) ? (
+                <SurfacePending variant="inline" />
+              ) : !turnState.error ? (
+                <span>{turns.length === 0 ? t("companion.panel.noTurnsYet") : t("companion.panel.noRecentTurns")}</span>
+              ) : null}
             </div>
           ) : (
             <>
@@ -1424,18 +1438,7 @@ function CompanionWorkPane({ companion }: { companion: CompanionSummary }) {
             <Icon name="list" cls="sm" />
           </CompanionTabButton>
         </div>
-        {matterState.error ? <MatterReadState state={matterState} /> : null}
-        {delegationState.error ? <DelegationReadState state={delegationState} /> : null}
-        {workerState.error ? (
-          <div className="notice err" role="alert">
-            <span>
-              {t("companion.worker.title")} · {workerState.error}
-            </span>
-            <button className="btn xs" type="button" onClick={() => void workerState.refresh()}>
-              {t("common.retry")}
-            </button>
-          </div>
-        ) : null}
+        <WorkReadFailures matters={matterState} workers={workerState} delegations={delegationState} />
         {pending && !items.length ? <SurfacePending variant="lines" labelKey="common.loading" /> : null}
         {empty ? <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p> : null}
         <ul className="companion-work-list" aria-label={t("companion.panel.work")}>
@@ -1577,14 +1580,16 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
   const t = useT();
   const locale = useLocale();
   const { setView, openFile } = useCompanionActions();
-  const { files, loading, error, refresh } = useCompanionMemory(companion);
+  const { overview, files, loading, error, refresh } = useCompanionMemory(companion);
   const current = files.filter((file) => file.tier !== "archive");
   const {
     triggers,
+    loading: triggersLoading,
+    readError,
     enableTrigger,
     testTrigger,
     refresh: refreshTriggers,
-  } = useCompanionTriggers(companion.companionId);
+  } = useCompanionTriggers(companion.companionId, "rules");
   useEnsureDeferredSnapshot(
     triggers.some((rule) => rule.source.type === "schedule"),
     "activity",
@@ -1612,7 +1617,7 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
                 </button>
               </div>
             ) : null}
-            {current.length === 0 && loading ? (
+            {!overview && loading ? (
               <SurfacePending variant="lines" labelKey="file.loading" />
             ) : current.length === 0 && !error ? (
               <p className="companion-quiet-note">{t("companion.memory.emptyTitle")}</p>
@@ -1666,7 +1671,10 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
           <p className="companion-plans-boundary-note">{t("companion.triggers.plansBoundary")}</p>
 
           <div className="companion-sec-body">
-            {triggers.length === 0 ? (
+            {readError ? <ReadFailure message={readError} retry={refreshTriggers} /> : null}
+            {triggersLoading ? (
+              <SurfacePending variant="inline" />
+            ) : !triggers.length && !readError ? (
               <p className="companion-quiet-note">{t("companion.trigger.empty")}</p>
             ) : (
               triggers.map((tr) => {
@@ -1757,7 +1765,11 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
             className="companion-sec-more"
             onClick={() => setView("triggers", { companionId: companion.companionId })}
           >
-            <span>{t("companion.panel.allTriggers", { n: triggers.length })}</span>
+            <span>
+              {triggersLoading || (readError && !triggers.length)
+                ? t("companion.view.triggers")
+                : t("companion.panel.allTriggers", { n: triggers.length })}
+            </span>
             <Icon name="chev" cls="xs" />
           </CompanionTabButton>
         </section>
@@ -1791,9 +1803,9 @@ function CompanionCapabilityPane({ companion }: { companion: CompanionSummary })
       <span className="companion-composio-copy">
         <strong>
           {t("library.connectors.composioTitle")}
-          {reason ? <span>{t(reason)}</span> : null}
+          {reason && reason !== "common.loading" ? <span>{t(reason)}</span> : null}
         </strong>
-        <span>{connectorStatus}</span>
+        <span>{reason === "common.loading" ? <SurfacePending variant="value" /> : connectorStatus}</span>
       </span>
     </>
   );
@@ -1839,8 +1851,10 @@ function CompanionCapabilityPane({ companion }: { companion: CompanionSummary })
               {t("common.retry")}
             </button>
           </div>
+        ) : config ? (
+          <span role="status">{t("ws.unavailableTag")}</span>
         ) : (
-          <span role="status">{t(config ? "ws.unavailableTag" : "common.loading")}</span>
+          <SurfacePending variant="lines" />
         )}
         {composio ? (
           <CompanionTabButton
@@ -1884,7 +1898,10 @@ function CompanionFilesView({
   const { setView, openStudio } = useCompanionActions();
   const {
     artifacts,
+    hasData,
+    error: artifactsError,
     loading: artifactsLoading,
+    refreshing,
     refresh: refreshArtifacts,
   } = useCompanionArtifacts(companion.companionId);
   const [subTab, setSubTab] = useState<"files" | "artifacts">("files");
@@ -1973,7 +1990,7 @@ function CompanionFilesView({
         onSelectFiles={() => setSubTab("files")}
         onSelectArtifacts={() => {
           setSubTab("artifacts");
-          void refreshArtifacts();
+          if (!artifactsLoading && !refreshing) void refreshArtifacts();
         }}
       />
 
@@ -2011,21 +2028,25 @@ function CompanionFilesView({
             render: () => (
               <div className="companion-activity-body">
                 <div className="companion-artifacts-toolbar">
-                  <span className="muted num">{t("companion.panel.artifactsCount", { n: artifacts.length })}</span>
+                  <span className="muted num">
+                    {hasData ? t("companion.panel.artifactsCount", { n: artifacts.length }) : null}
+                  </span>
                   <button
                     type="button"
                     className="ibtn sm"
                     aria-label={t("companion.action.refresh")}
                     data-tip={t("companion.action.refresh")}
-                    disabled={artifactsLoading}
+                    disabled={artifactsLoading || refreshing}
+                    aria-busy={refreshing || undefined}
                     onClick={() => void refreshArtifacts()}
                   >
                     <Icon name="reload" cls="xs" />
                   </button>
                 </div>
-                {artifactsLoading && artifacts.length === 0 ? (
+                {artifactsError ? <ReadFailure message={artifactsError} retry={() => void refreshArtifacts()} /> : null}
+                {artifactsLoading ? (
                   <InspectorLoading label={t("conv.loading")} />
-                ) : artifacts.length === 0 ? (
+                ) : !hasData ? null : artifacts.length === 0 ? (
                   <EmptyState
                     surface="rail"
                     scene="companion"

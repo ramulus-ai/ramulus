@@ -48,6 +48,7 @@ import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
 import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
+import { CompanionTriggersView } from "./CompanionTriggersView.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { CompanionWorkspaceMemoryView } from "./CompanionWorkspaceMemoryView.tsx";
@@ -729,6 +730,171 @@ it("keeps the newly created Companion's own chat while its catalog event is pend
   const state = ctx.host.getState();
   expect(companionDestination.tabs?.seed(state, "just-created")).toEqual(["companion-talk:just-created"]);
   expect(companionDestination.tabs?.fill?.(state, "just-created")).toBe("companion-talk:just-created");
+});
+
+describe("Companion first reads", () => {
+  function deferredEmptyList() {
+    let finish!: () => void;
+    const pending = new Promise<never[]>((resolve) => {
+      finish = () => resolve([]);
+    });
+    return { pending, finish };
+  }
+
+  it("waits for the saved matter before opening its conversation", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const directory = deferredEmptyList();
+    const { host, ui, fixture } = mountWithShell(
+      () => <CompanionTalkView />,
+      "en",
+      (fixture) => {
+        const api = fixture.companion!;
+        const matters = api.matters.bind(api);
+        vi.spyOn(api, "matters").mockImplementation(async (id) => {
+          await directory.pending;
+          return matters(id);
+        });
+      },
+    );
+    const messages = vi.spyOn(host, "loadCompanionMessages");
+    act(() =>
+      ui.getState().set(() => ({
+        dest: "companion",
+        companionView: "talk",
+        companionTalkTargets: { "companion-ramulus": "release-readiness" },
+      })),
+    );
+    await waitFor(() => expect(fixture.companion!.matters).toHaveBeenCalled());
+    expect(screen.queryByText("This matter is unavailable right now.")).toBeNull();
+    expect(messages).not.toHaveBeenCalled();
+    await act(async () => directory.finish());
+    await waitFor(() =>
+      expect(messages).toHaveBeenCalledWith("companion-ramulus", expect.objectContaining({ matterId: "mat-release" })),
+    );
+    expect(messages).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows one pending indicator in Overview and offers retry before declaring history empty", async () => {
+    const work = deferredEmptyList();
+    const { container } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        vi.spyOn(client, "matters").mockReturnValue(work.pending);
+        vi.spyOn(client, "delegations").mockReturnValue(work.pending);
+        vi.spyOn(client, "workers").mockReturnValue(work.pending);
+        vi.spyOn(client, "turns")
+          .mockImplementationOnce(async () => {
+            await work.pending;
+            throw new Error("offline");
+          })
+          .mockResolvedValue([]);
+      },
+    );
+    const history = within(await screen.findByRole("region", { name: "Turn history" }));
+    expect(history.queryByText("No turns yet.")).toBeNull();
+    expect(container.querySelectorAll(".surface-pending")).toHaveLength(1);
+    await act(async () => work.finish());
+    const retry = await history.findByRole("button", { name: "Retry" });
+    expect(history.queryByText("No turns yet.")).toBeNull();
+    fireEvent.click(retry);
+    await history.findByText("No turns yet.");
+    expect(history.queryByRole("alert")).toBeNull();
+  });
+
+  it("shares a pending reminder read across the sidebar and page and resolves history independently", async () => {
+    const rules = deferredEmptyList();
+    const runs = deferredEmptyList();
+    const { fixture } = mountWithShell(
+      () => (
+        <>
+          <CompanionPanel tab="memory" />
+          <CompanionTriggersView />
+        </>
+      ),
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "triggers").mockReturnValue(rules.pending);
+        vi.spyOn(fixture.companion!, "triggerRuns").mockReturnValue(runs.pending);
+      },
+    );
+    await screen.findByText("Reminder history");
+    expect(fixture.companion!.triggers).toHaveBeenCalledTimes(1);
+    expect(fixture.companion!.triggerRuns).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByText("No reminders yet")).toHaveLength(0);
+    expect(screen.queryByText("All 0 reminders")).toBeNull();
+    expect(screen.queryByText("No runs yet.")).toBeNull();
+    await act(async () => rules.finish());
+    await screen.findByText("All 0 reminders");
+    expect(screen.getAllByText("No reminders yet")).toHaveLength(2);
+    expect(screen.queryByText("No runs yet.")).toBeNull();
+    await act(async () => runs.finish());
+    await screen.findByText("No runs yet.");
+  });
+
+  it("clears a shared reminder error in the sidebar when the page successfully retries", async () => {
+    const first = deferredEmptyList();
+    const { container } = mountWithShell(
+      () => (
+        <>
+          <CompanionPanel tab="memory" />
+          <CompanionTriggersView />
+        </>
+      ),
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "triggers")
+          .mockImplementationOnce(async () => {
+            await first.pending;
+            throw new Error("offline");
+          })
+          .mockResolvedValue([]);
+      },
+    );
+    await screen.findByText("Reminder history");
+    await act(async () => first.finish());
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    const header = within(container.querySelector<HTMLElement>(".companion-doc .companion-page-head")!);
+    fireEvent.click(header.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("All 0 reminders");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("does not report zero artifacts on failure or discard a confirmed empty list during refresh", async () => {
+    const first = deferredEmptyList();
+    const next = deferredEmptyList();
+    const { container, fixture } = mountWithShell(
+      () => <CompanionPanel tab="files" />,
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "artifacts")
+          .mockImplementationOnce(async () => {
+            await first.pending;
+            throw new Error("offline");
+          })
+          .mockResolvedValueOnce([])
+          .mockReturnValue(next.pending);
+      },
+    );
+    const tab = await screen.findByRole("button", { name: "Artifacts" });
+    await waitFor(() => expect(fixture.companion!.artifacts).toHaveBeenCalled());
+    fireEvent.click(tab);
+    const pane = within(container.querySelector<HTMLElement>(".companion-artifacts-pane")!);
+    expect(pane.queryByText("No artifacts yet")).toBeNull();
+    expect(container.querySelector(".companion-artifacts-toolbar .num")?.textContent).toBe("");
+    await act(async () => first.finish());
+    const retry = await pane.findByRole("button", { name: "Retry" });
+    expect(pane.queryByText("No artifacts yet")).toBeNull();
+    fireEvent.click(retry);
+    await pane.findByText("No artifacts yet");
+    const refresh = pane.getByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(refresh.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(refresh);
+    await waitFor(() => expect(fixture.companion!.artifacts).toHaveBeenCalledTimes(3));
+    expect(pane.getByText("No artifacts yet")).toBeTruthy();
+    await act(async () => next.finish());
+  });
 });
 
 it("shares warm turn reads across Talk and Overview while retaining explicit refresh", async () => {
@@ -4147,14 +4313,16 @@ describe("Companion mode UX overhaul regressions", () => {
       const notice = () => ctx.container.querySelector(".companion-notice");
       const editor = ctx.container.querySelector<HTMLElement>(".composer-editor")!;
       const send = () => ctx.container.querySelector<HTMLButtonElement>(".composer .send.morph")!;
-      expect(notice()?.textContent).toContain("Loading");
-      expect(notice()?.querySelector("button")).toBeNull();
+      expect(notice()).toBeNull();
+      expect(ctx.container.querySelector(".companion-composer-notices progress")?.getAttribute("aria-label")).toContain(
+        "Loading",
+      );
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "test" }));
       expect(send().disabled).toBe(true);
       await advance(SILENT_RECONNECT_GRACE_MS);
       expect(notice()?.textContent).toContain("Waiting for the Host");
       fireEvent.click(within(notice() as HTMLElement).getByRole("button", { name: "Retry" }));
-      expect(notice()?.querySelector("button")).toBeNull();
+      expect(notice()).toBeNull();
       release();
       await advance(100);
       expect(ctx.fixture.companion!.get).toHaveBeenCalledTimes(2);

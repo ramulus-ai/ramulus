@@ -165,6 +165,26 @@ it("discards late reads and never toggles a globally muted rule for a different 
   expect(command).not.toHaveBeenCalled();
 });
 
+it("keeps the last notification setting visible and disabled while refreshing", async () => {
+  let finish!: (rules: CompanionNotificationRule[]) => void;
+  const pending = new Promise<CompanionNotificationRule[]>((resolve) => {
+    finish = resolve;
+  });
+  const rules = vi
+    .fn()
+    .mockResolvedValueOnce([policy("one", "silent_inbox")])
+    .mockReturnValue(pending);
+  mount({ rules });
+  await screen.findByText("仅此伙伴静默");
+  fireEvent.click(screen.getAllByRole("button", { name: t("companion.action.refresh") })[0]!);
+  await waitFor(() => expect(rules).toHaveBeenCalledTimes(2));
+  expect(switchFor("伙伴通知").getAttribute("aria-checked")).toBe("false");
+  expect(switchFor("伙伴通知").hasAttribute("disabled")).toBe(true);
+  await act(async () => finish([]));
+  await screen.findByText("跟随全局设置");
+  expect(switchFor("伙伴通知").hasAttribute("disabled")).toBe(false);
+});
+
 it("retries a failed notification read without presenting an enabled switch", async () => {
   const rules = vi
     .fn()

@@ -35,6 +35,7 @@ import { canAnimateStage } from "../shell/stage-motion.ts";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
 import { motionTime } from "../ui/gesture-motion.ts";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { computerKey } from "../workbench/keys.ts";
@@ -76,14 +77,14 @@ import {
 function CompanionConfigNotice({ error, retry }: { error: string | null; retry: () => void }) {
   const t = useT();
   const slow = useDelayedPending(!error, SILENT_RECONNECT_GRACE_MS);
-  if (!error && !slow) return t("common.loading");
+  if (!error && !slow) return <SurfacePending variant="inline" />;
   return (
-    <>
+    <div className="companion-notice" data-tone={error ? "error" : undefined} role={error ? "alert" : "status"}>
       <span>{error ?? t("conn.directStage.signaling")}</span>
       <button type="button" className="btn xs" onClick={retry}>
         {t("common.retry")}
       </button>
-    </>
+    </div>
   );
 }
 
@@ -136,7 +137,12 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const plugins = useCompanionPluginWorkspace(api, hidden || storeBuild ? null : companionId);
   const pluginWorkspace = plugins?.canAuthor ? plugins : null;
   const plugin = pluginWorkspace?.current;
-  const { activeMatters, matters, companionActiveMatterSlug } = useCompanionMatters(companionId);
+  const {
+    activeMatters,
+    matters,
+    companionActiveMatterSlug,
+    loading: loadingMatters,
+  } = useCompanionMatters(companionId);
 
   const prevCompanionIdRef = useRef(companionId);
   useEffect(() => {
@@ -173,7 +179,13 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     );
   }, [activeMatters, companionActiveMatterSlug, companionId]);
 
-  const stream = useCompanionStream(companionId, activeMatter?.matterId ?? null, { includeDraft: false });
+  // A saved matter slug can arrive before its directory. Don't open the
+  // unfiltered conversation or announce an unavailable matter while resolving it.
+  const missingMatter = !!companionActiveMatterSlug && !activeMatter;
+  const resolvingMatter = missingMatter && loadingMatters;
+  const stream = useCompanionStream(resolvingMatter ? null : companionId, activeMatter?.matterId ?? null, {
+    includeDraft: false,
+  });
   const target = `companion-main:${companionId}`;
   const localText = useUi((state) => state.drafts[target]);
   const isolated = !!api.platform.desktop?.windows;
@@ -212,7 +224,6 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     [activeMatterId, companionId, isolated, localText],
   );
   const clearLocalDraft = useCallback(async () => saveText(""), [saveText]);
-  const missingMatter = !!companionActiveMatterSlug && !activeMatter;
   const matterTitles = useMemo(() => new Map(matters.map((m) => [m.matterId, m.title])), [matters]);
   const currentTurn = turns.find(
     (turn) =>
@@ -257,7 +268,9 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     stream.outbox.length === 0 &&
     permissions.length === 0 &&
     !effectivePhase &&
-    stream.status !== "loading";
+    stream.status === "ready" &&
+    !stream.hasOlder &&
+    !stream.hasNewer;
 
   // Never let an unrelated Agent's screen controls cover another Companion's chat.
   const liveComputerSession = useMemo(() => {
@@ -591,7 +604,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
   // The device can lose Internet access while its loopback Host is still live.
   const deviceOffline = conn.phase === "device_offline";
-  const hasNotices = deviceOffline || isPaused || isWorkspaceUnavailable || missingMatter;
+  const showMissingMatter = missingMatter && !resolvingMatter;
+  const hasNotices = deviceOffline || isPaused || isWorkspaceUnavailable || showMissingMatter;
   const notices = useMemo(() => {
     if (!hasNotices || !resolvedCompanionId) return null;
     return (
@@ -599,7 +613,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         {deviceOffline ? (
           <CompanionOfflineBanner message={conn.tipText || conn.statusText || t("companion.hostOfflineBanner")} />
         ) : null}
-        {missingMatter ? (
+        {showMissingMatter ? (
           <div className="companion-notice" data-tone="attention" role="status">
             <span className="companion-notice-copy">{t("companion.matters.unavailable")}</span>
             <button type="button" className="btn xs" onClick={handleClearMatter}>
@@ -638,7 +652,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     conn.statusText,
     conn.tipText,
     hasNotices,
-    missingMatter,
+    showMissingMatter,
     handleClearMatter,
     isPaused,
     isWorkspaceUnavailable,
@@ -940,13 +954,11 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         disabled={isPaused || missingMatter}
         notices={
           isEmptyChat && !selectedConfig.config && !notices ? (
-            <div className="companion-notice" role="status">
-              <CompanionConfigNotice
-                key={selectedConfig.pendingRequest}
-                error={selectedConfig.error}
-                retry={() => void selectedConfig.refresh()}
-              />
-            </div>
+            <CompanionConfigNotice
+              key={selectedConfig.pendingRequest}
+              error={selectedConfig.error}
+              retry={() => void selectedConfig.refresh()}
+            />
           ) : (
             notices
           )
