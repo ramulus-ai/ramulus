@@ -908,7 +908,38 @@ export const en: Record<keyof typeof zhCN, string> = {
   "magpie.openFailed": "Couldn’t confirm the launch. Check Magpie on this Host.",
   "magpie.recheck": "Check again",
   "magpie.installGuide": "Get Magpie",
+  "magpie.syncShort": "Sync",
   "magpie.sync": "Sync and backup",
+  "magpie.setupSync": "Set up sync",
+  "magpie.manageSync": "Manage sync",
+  "magpie.joinSync": "Choose a sync source for {host}",
+  "magpie.joinHint":
+    "Magpie transfers the encrypted setup from a synced Host. Enter the same passphrase and preview changes before turning sync on.",
+  "magpie.manualSync": "Set up manually",
+  "magpie.useSetup": "Use setup",
+  "magpie.syncSourceNotReady":
+    "Start Magpie on the source Host and check that it has synced successfully, then try again.",
+  "magpie.syncDraft": "Your draft is unchanged. Close the open form in Magpie before importing sync settings.",
+  "magpie.syncUnavailable":
+    "Couldn’t open or import the setup. Check the connection or continue in Magpie under Settings → Sync and backup.",
+  "magpie.connectHint":
+    "Connecting gives this device full control of the other Host. You’ll review the sync setup separately.",
+  "magpie.connectFailed": "Couldn’t confirm the connection. Check Hosts in Settings and try again.",
+  "magpie.loginGuide": "Keep syncing after you leave by starting Magpie when you sign in.",
+  "magpie.syncManualOnly": "Automatic sync is off. Choose an interval in Sync and backup to resume it.",
+  "magpie.loginEnable": "Start at login",
+  "magpie.loginNext": "Magpie will start at login. Open it now to keep syncing.",
+  "magpie.loginOn": "Magpie is set to start at login.",
+  "magpie.loginApproval": "Allow Magpie in System Settings → General → Login Items → Allow in the Background.",
+  "magpie.loginUnknown": "Couldn’t confirm startup. Check Open at login in the Magpie app.",
+  "magpie.serviceGuide":
+    "For a background service, close this page, wait for the gateway to stop, then run this on the Host. Use only one startup method.",
+  "magpie.serviceOn": "The Magpie service is running and starts at boot or login.",
+  "magpie.serviceStopped": "The service is stopped. Once the gateway is free, start it on the Host.",
+  "magpie.serviceManual": "The service is running with automatic startup off. Check it on the Host.",
+  "magpie.serviceCheck": "The service is enabled. Check which process is running the gateway on the Host.",
+  "magpie.syncBackground":
+    "Your sync settings are saved. Keep the Magpie app or service running to sync automatically after you leave this page.",
   "magpie.syncGuide": "To sync settings, open Settings → Sync and backup in Magpie on each computer.",
   "magpie.syncStatus.off": "Off",
   "magpie.syncStatus.configured": "Waiting for first sync",

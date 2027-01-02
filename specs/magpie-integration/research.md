@@ -35,6 +35,14 @@ Native Sync is the right mechanism when several computers should share Magpie co
 
 A Ramulus Host can therefore observe a local Magpie whose providers, settings, model picks, groups or Library came from native Sync. Users configure Sync through Magpie's embedded forms. The authenticated transport carries the form data transiently. Agent launches consume the local gateway through the existing adapters.
 
+With Magpie `0.1.8283`, the installed Web UI offers **Copy setup**. Its `api/davsync/setup-text` response contains a passphrase-sealed envelope with the storage location, applicable storage credentials and sync choices. The user enters the same passphrase in the receiving editor. Some providers can require separate authorization. The Workbench passes the envelope to the editor's paste handler in memory and never reads or writes the system clipboard. These internal UI bindings can change across releases. Manual setup remains available in Magpie.
+
+Scheduled sync needs a running gateway. A Host-owned Web process can supply it temporarily, but the Host reclaims that process after two idle minutes or on shutdown. Keep the independent Magpie application or service running for unattended use. The Workbench does not register a daemon or change login settings.
+
+Magpie 0.1.8283 hides **Open at login** in its browser layout. Its native settings endpoint still handles the action and the read-only `magpie autostart` command reflects the OS record. macOS may require approval even when the record exists. `magpie daemon install` starts a user service on macOS or Linux and rejects a competing login item. A daemon status report can contain a private Web link. The Host retains only status labels.
+
+The Ramulus Account directory discovers owner Hosts. The platform already supports a separately confirmed device connection. Account preference sync has no Magpie setup namespace. Importing directly from a Host requires a reachable source. Routine sync subsequently uses Magpie's selected storage independently of Ramulus Account availability.
+
 ## Remote Magpie boundary
 
 When the other machine runs Magpie, add the shared gateway as its Remote Magpie provider. The receiving Magpie still owns that machine’s Agent wiring. Direct Ramulus connections are a separate option for compatible executors, including on Hosts without Magpie.

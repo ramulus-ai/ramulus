@@ -1,4 +1,4 @@
-import { type HostClient, HostRequestError } from "@ramulus/client";
+import { type HostClient, HostRequestError, type HostSourceSummary } from "@ramulus/client";
 import {
   type HostCredential,
   isLoopbackHostname,
@@ -6,6 +6,20 @@ import {
   magpieOrigin,
   remoteMagpieBaseUrl,
 } from "@ramulus/core";
+
+export function magpieScope(source: HostSourceSummary) {
+  return JSON.stringify([
+    source.key,
+    source.reference,
+    source.host?.id,
+    source.host?.dataEpoch,
+    source.publicKey,
+    source.authorization?.device,
+    source.authorization?.expiresAt,
+  ]);
+}
+
+export const magpieObservationPolicy = { staleTimeMs: 60_000, gcTimeMs: 120_000 };
 
 export async function readMagpieOverview(client: HostClient, signal: AbortSignal): Promise<MagpieObservation> {
   if (client.magpie) {

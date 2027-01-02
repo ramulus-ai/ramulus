@@ -774,7 +774,41 @@ export const de: Record<keyof typeof zhCN, string> = {
   "magpie.openFailed": "Der Start konnte nicht bestätigt werden. Prüfe Magpie auf diesem Host.",
   "magpie.recheck": "Erneut prüfen",
   "magpie.installGuide": "Magpie herunterladen",
+  "magpie.syncShort": "Sync",
   "magpie.sync": "Synchronisierung und Sicherung",
+  "magpie.setupSync": "Synchronisierung einrichten",
+  "magpie.manageSync": "Synchronisierung verwalten",
+  "magpie.joinSync": "Mit welchem Host soll sich {host} synchronisieren?",
+  "magpie.joinHint":
+    "Wähle einen bereits synchronisierten Host. Magpie sendet die verschlüsselten Einstellungen. Gib dieselbe Passphrase ein und prüfe die Änderungen vor dem Aktivieren.",
+  "magpie.manualSync": "Manuell einrichten",
+  "magpie.useSetup": "Übernehmen",
+  "magpie.syncSourceNotReady":
+    "Starte Magpie auf dem Quellhost und prüfe, ob die Synchronisierung erfolgreich war. Versuche es dann erneut.",
+  "magpie.syncDraft":
+    "Dein Entwurf bleibt erhalten. Schließe das offene Formular in Magpie, bevor du die Synchronisierungseinstellungen importierst.",
+  "magpie.syncUnavailable":
+    "Konfiguration konnte nicht geöffnet oder importiert werden. Prüfe die Verbindung oder fahre in Magpie unter Einstellungen → Synchronisierung und Sicherung fort.",
+  "magpie.connectHint":
+    "Beim Verbinden erhält dieses Gerät volle Kontrolle über den anderen Host. Die Synchronisierung bestätigst du separat.",
+  "magpie.connectFailed": "Verbindung nicht bestätigt. Prüfe die Hosts in den Einstellungen und versuche es erneut.",
+  "magpie.loginGuide": "Starte Magpie bei der Anmeldung, damit die Synchronisierung nach dem Schließen weiterläuft.",
+  "magpie.syncManualOnly":
+    "Die automatische Synchronisierung ist deaktiviert. Wähle unter „Synchronisierung und Sicherung“ ein Intervall.",
+  "magpie.loginEnable": "Bei Anmeldung öffnen",
+  "magpie.loginNext": "Magpie startet bei der nächsten Anmeldung. Öffne es jetzt, um weiter zu synchronisieren.",
+  "magpie.loginOn": "Magpie startet bei der Anmeldung.",
+  "magpie.loginApproval":
+    "Erlaube Magpie unter Systemeinstellungen → Allgemein → Anmeldeobjekte → Im Hintergrund erlauben.",
+  "magpie.loginUnknown": "Start nicht bestätigt. Prüfe in Magpie die Option zum Öffnen bei der Anmeldung.",
+  "magpie.serviceGuide":
+    "Für den Hintergrunddienst schließe diese Seite und warte, bis das Gateway beendet ist. Führe den Befehl auf dem Host aus. Nutze nur eine Startmethode.",
+  "magpie.serviceOn": "Der Magpie-Dienst läuft und startet beim Hochfahren oder Anmelden.",
+  "magpie.serviceStopped": "Der Dienst ist gestoppt. Starte ihn auf dem Host, sobald der Gateway-Port frei ist.",
+  "magpie.serviceManual": "Der Dienst läuft ohne Autostart. Prüfe ihn auf dem Host.",
+  "magpie.serviceCheck": "Der Dienst startet automatisch. Prüfe den Gateway-Prozess auf dem Host.",
+  "magpie.syncBackground":
+    "Deine Einstellungen sind gespeichert. Lass die Magpie-App oder den Dienst laufen, damit die Synchronisierung nach Verlassen dieser Seite automatisch fortgesetzt wird.",
   "magpie.syncGuide":
     "Um deine Einstellungen zu synchronisieren, öffne auf jedem Computer in Magpie „Einstellungen → Synchronisierung und Sicherung“.",
   "magpie.syncStatus.off": "Aus",

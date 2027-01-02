@@ -459,6 +459,8 @@ The operator-only `worktree.deps.install` adds `offline` and `ignoreScripts` fla
 
 The Magpie contract defines the Host observation, native desktop launch and the embedded Web session and request envelopes. The gateway address in an observation is a loopback origin. A direct connection accepts a remote HTTP(S) origin with an optional `/v1` and keeps authentication separate. Account selectors and native adapters share the local Magpie endpoint and anonymous key checks. The status projection omits Sync secrets and storage locations. Web payloads belong to the native page and must be treated as sensitive.
 
+The optional `sync.automatic` reflects a known native schedule. For automatic Sync, `background` can describe the gateway role, login item and service. Missing fields are compatible with older Hosts. Treat unknown values as inconclusive.
+
 The Host and native adapters share `hasModelIdSuffix` for model aliases. Provider prefixes may wrap a routing group. Matching a catalog entry must preserve the complete `auto/…` or `group/…` route even when the same catalog contains a bare model with that name.
 
 ## Video Studio

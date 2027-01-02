@@ -40,10 +40,10 @@ The destination provides the frame and the Host selector. Magpie renders its own
 The normal multi-machine flow is handled by Magpie.
 
 1. The user configures Magpie Sync in the native Magpie UI on one computer.
-2. The user configures the same native Sync backend and passphrase on other computers.
-3. Each Ramulus Host detects the Magpie installation on its own machine.
-4. Each Host uses the local Magpie setup already managed by Magpie.
-5. Ramulus keeps Host state and Agent bindings local to each Host.
+2. On a new computer, the user chooses a running, synced source in **Set up sync** or enters the storage settings manually.
+3. After an explicit choice, the Workbench passes Magpie's sealed setup to the selected installation's native editor. The user enters the same passphrase, checks the categories and previews the changes there.
+4. After the user saves, Magpie applies the setup and owns subsequent scheduled syncs.
+5. Each Ramulus Host uses its own Magpie installation and keeps its own Host state and Agent bindings.
 
 The shared storage, passphrase, conflict handling and selected sync categories remain inside Magpie.
 
