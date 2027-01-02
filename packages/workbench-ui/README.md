@@ -320,6 +320,8 @@ The active route and latency come from the device connection. A delayed director
 
 A device sign-in link prefills the code in **Settings → Ramulus Account**. Compare the codes on both devices before approving or denying the request. The page briefly refreshes the list after approval. An online, unpaired Host without a usable route shows **Setup needed**. After configuring remote access on that Host, choose **Check again** to refresh the list. Only **Connect** requests pairing. Bulk connection skips Hosts without usable routes.
 
+**Lifetime Max.** In Account settings, expand **Plan, Quotas & Subscription** to check a reservation. The current plan and limits stay in effect until activation. Refresh the panel to see lifetime access after activation. A missing renewal date alone never implies lifetime access.
+
 **Cloud account upgrades.** Each service, installed channel (Stable, Beta or Nightly) and user has separate local sync settings, keys, portable data and Host alias edits. The first login after an upgrade never adopts an unowned cache or a shared device alias. Sign out to review device-only labels. To sync a label, enter it under the intended account, unlock the vault and enable Host aliases and uploads. A switch clears open alias drafts and invalidates pending confirmations. Keep the original browser or app data during rollback.
 
 After interrupted Cloud pairing, choose **Connect** to check the original grant. A request that never reached dispatch or a verified refusal offers **End pairing**. Starting over requires a separate **Connect**. If access expired or was revoked, ask the Host owner for a new invitation. Upgrade the Host if account controls cannot verify the current binding.

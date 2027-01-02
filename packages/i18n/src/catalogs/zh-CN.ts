@@ -13295,6 +13295,8 @@ export const zhCN = {
   "cloudBilling.priceFree": "免费",
   "cloudBilling.monthly": "按月",
   "cloudBilling.yearly": "按年省 20%",
+  "cloudBilling.statusLifetime": "永久有效",
+  "cloudBilling.lifetimeMaxReserved": "已预留永久 Max，尚未生效",
   "cloudBilling.statusReady": "订阅生效中",
   "cloudBilling.statusTrialing": "试用期内",
   "cloudBilling.statusPastDue": "扣款逾期（宽限期内仍可用）",

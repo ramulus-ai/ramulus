@@ -240,6 +240,8 @@ A paired device can request `pathHints=1` on its Relay event subscription. `RELA
 
 On Relay, an identity request can specify `Routes.snapshot` or `Routes.events` in `RELAY_INITIAL_READ`. The response carries the UTF-8 JSON of `HostProof` as unpadded base64url in `RELAY_INITIAL_PROOF`. Older Hosts send a standalone proof. Older clients omit the request header.
 
+The optional `CloudBillingStatus.lifetimeMax` indicates a reservation (`reserved`) or lifetime access (`active`). Display it alongside the current plan. Quotas still come from the signed entitlements. Older services omit the field.
+
 `CloudBindingStatus.heartbeatFailure` optionally distinguishes a sign-in problem, a temporary network failure and a rejected directory update. `CloudAccountRoutes.localAccess` accepts a local operator’s `CloudLocalSessionRequest` and returns `CloudLocalAccess` without a refresh token, or `null` for a separate session.
 
 `TailscaleDiscovery.serveIssue` and `previousHostPort` are optional for older Hosts. Use `configuredTailscaleOrigin(status)` when offering pairing links. The stored address remains editable while a forwarding problem is being resolved.
