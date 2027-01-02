@@ -512,6 +512,21 @@ test("macOS ignores the artwork directory but rejects missing, duplicate or link
   }
 });
 
+test("Nightly on Apple silicon requires the upstream plugin tools inside signed archives", (t) => {
+  const { dir } = desktopArtifacts(t, "mac", "arm64", []);
+  const version = "1.2.3-nightly.4";
+  for (const ext of ["zip", "dmg"]) writeFileSync(join(dir, `Ramulus-Nightly-${version}-mac-arm64.${ext}`), "fixture");
+  const target = { dir, version, platform: "mac", arch: "arm64", teamId, mountRoot: dir };
+  assert.throws(
+    () =>
+      verifyReleaseSignatures(target, (command, args) => {
+        if (command === "/usr/bin/ditto") mkdirSync(join(args.at(-1), "Ramulus Nightly.app"), { recursive: true });
+        if (command === "/usr/bin/hdiutil") assert.fail("An incomplete ZIP should fail before mounting the DMG");
+      }),
+    /Nightly plugin runtimes/,
+  );
+});
+
 test("macOS checks the DMG signature, ticket and Gatekeeper before mounting, then both enclosed apps", (t) => {
   const target = { ...desktopArtifacts(t, "mac", "arm64", ["zip", "dmg"]), teamId: "ABCDE12345" };
   const dmg = join(target.dir, "Ramulus-1.2.3-beta.4-mac-arm64.dmg");

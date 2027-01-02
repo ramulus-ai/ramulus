@@ -26,6 +26,7 @@ export interface VerifySelfContainedJsBundleOptions {
 
 export interface VerifyPackagedResourcesOptions {
   platform?: NodeJS.Platform | undefined;
+  desktopVersion?: string | undefined;
   arch?: string | undefined;
   requireComputer?: boolean | undefined;
   requireRuntimes?: boolean | undefined;
@@ -52,10 +53,15 @@ export declare function verifySelfContainedJsBundle(
 ): void;
 export declare function verifySelfContainedElectronEntries(appOutRoot: string): void;
 export declare function verifyDesktopBuild(out: string): void;
+export declare function verifyNightlyPluginRuntime(hostDir: string): string[][];
 export declare function verifyPackagedResources(resourcesDir: string, options?: VerifyPackagedResourcesOptions): void;
 export declare function beforeBuild(context: { appDir: string }): false;
 export default function verifyPackagedHost(context: {
   appOutDir: string;
-  packager: { getResourcesDir(appOutDir: string): string; platform?: { nodeName?: NodeJS.Platform } };
+  packager: {
+    getResourcesDir(appOutDir: string): string;
+    appInfo: { version: string };
+    platform?: { nodeName?: NodeJS.Platform };
+  };
   arch?: number | string;
 }): void;

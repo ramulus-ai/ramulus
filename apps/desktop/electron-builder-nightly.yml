@@ -11,6 +11,9 @@ protocols:
 
 mac:
   icon: ../../design/assets/brand/ramulus-nightly.icns
+  # Preserve the exact upstream signatures checked by the sandbox launcher.
+  signIgnore:
+    - '(?:^|/)Contents/Resources/host/plugin-runtime/(?:node|bun)$'
   extendInfo:
     NSBonjourServices:
       - _ramulus-nightly._tcp

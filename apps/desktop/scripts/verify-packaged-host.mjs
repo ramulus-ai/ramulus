@@ -4,13 +4,14 @@ import {
   closeSync,
   constants,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
   statSync,
 } from "node:fs";
-import { builtinModules } from "node:module";
+import { builtinModules, createRequire } from "node:module";
 import { join, resolve } from "node:path";
 
 import { distributionNotices, toolVersions } from "../../../scripts/distribution-notices.mjs";
@@ -366,6 +367,60 @@ function assertExecutableBit(filePath, platform, label) {
   }
 }
 
+// The same two upstream binaries must survive staging, signing and extraction
+// from both archives. Resolve the pins only on this target. Other build and
+// release tools import this module without installing the Host dependencies.
+export function verifyNightlyPluginRuntime(hostDir) {
+  const runtime = join(hostDir, "plugin-runtime");
+  const files = lstatSync(runtime, { throwIfNoEntry: false })?.isDirectory() ? readdirSync(runtime) : [];
+  if (files.sort().join("/") !== "BUN-LICENSE/NODE-LICENSE/bun/node")
+    throw new Error("Expected only the Nightly plugin runtimes and their licenses");
+  for (const file of files) {
+    const info = lstatSync(join(runtime, file));
+    if (!info.isFile() || !info.size || info.mode & 0o022)
+      throw new Error(`Invalid Nightly plugin runtime file: ${file}`);
+  }
+  const load = createRequire(import.meta.url);
+  const { pluginNodeRelease } = load("../../host/src/plugins/node-release.ts");
+  const { release: bun } = load("../../host/src/plugins/bun-install.ts");
+  const pins = [
+    ["node", pluginNodeRelease.digest, pluginNodeRelease.requirement],
+    ["bun", bun.digest, `=anchor apple generic and identifier "bun" and certificate leaf[subject.OU] = "${bun.team}"`],
+  ];
+  return pins.map(([name, digest, requirement]) => {
+    const path = join(runtime, name);
+    assertExecutableBit(path, "darwin", name);
+    const binary = validateNativeBinaryForTarget(path, "darwin", "arm64");
+    if (!binary.ok) throw new Error(`Invalid Nightly plugin runtime ${name}: ${binary.reason}`);
+    if (sha256File(path) !== digest) throw new Error(`Nightly plugin runtime SHA-256 mismatch: ${name}`);
+    return ["--verify", "--strict", "-R", requirement, path];
+  });
+}
+
+const pluginModules = {
+  typescript: ["lib/typescript.js", "lib/lib.es2022.d.ts"],
+  "quickjs-emscripten-core": ["dist/index.js"],
+  "@jitl/quickjs-ffi-types": ["dist/index.js"],
+  "@jitl/quickjs-wasmfile-release-sync": [
+    "dist/index.js",
+    "dist/ffi.mjs",
+    "dist/emscripten-module.mjs",
+    "dist/emscripten-module.wasm",
+  ],
+  "@types/node": ["index.d.ts"],
+  "bun-types": ["index.d.ts"],
+  "undici-types": ["index.d.ts"],
+};
+
+function verifyPluginModules(modules) {
+  for (const [name, files] of Object.entries(pluginModules)) {
+    for (const file of ["package.json", ...files]) {
+      const info = lstatSync(join(modules, name, file), { throwIfNoEntry: false });
+      if (!info?.isFile() || !info.size) throw new Error(`Missing Nightly plugin input: ${name}/${file}`);
+    }
+  }
+}
+
 /**
  * Verifies the integrity of a packaged Desktop `Resources/` directory across both
  * `electron-builder` (`afterPack`) and local macOS `.app` packaging (`package:local`).
@@ -467,11 +522,23 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
   // The standalone builder verifies its fresh npm stage before adding the
   // compiler and guest files. Only the matching entry marker belongs here.
   const standaloneStage = options.standalonePluginStage === true;
+  const nightly =
+    typeof hostBuild.releaseVersion === "string" && /^\d+\.\d+\.\d+-nightly\.[1-9]\d*$/.test(hostBuild.releaseVersion);
   const experimental =
     hostBuild.experimentalPlugins === true &&
     hostBuild.privatePlugins === undefined &&
-    /^\d+\.\d+\.\d+-nightly\.\d+$/.test(hostBuild.releaseVersion) &&
+    nightly &&
+    typeof hostBuild.buildSha === "string" &&
     /^[a-f0-9]{40}$/.test(hostBuild.buildSha);
+  const nightlyDesktop = platform === "darwin" && arch === "arm64" && hostBuild.distribution === "desktop" && nightly;
+  const embedded = join(hostDir, "plugin-runtime");
+  const present = (path) => Boolean(lstatSync(path, { throwIfNoEntry: false }));
+  if (
+    options.desktopVersion &&
+    (nightly || options.desktopVersion.includes("-nightly.")) &&
+    (hostBuild.distribution !== "desktop" || hostBuild.releaseVersion !== options.desktopVersion)
+  )
+    throw new Error("Desktop and packaged Host versions must match");
   if (
     standaloneStage &&
     (options.localPluginPreview ||
@@ -481,7 +548,20 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
       (!experimental && (hostBuild.privatePlugins !== true || hostBuild.experimentalPlugins !== undefined)))
   )
     throw new Error("Expected a script-capable macOS ARM64 standalone Host stage");
-  if (options.localPluginPreview) {
+  if (!nightlyDesktop && present(embedded))
+    throw new Error("Private plugin runtimes cannot be included in this package");
+  if (nightlyDesktop) {
+    if (
+      options.localPluginPreview ||
+      !experimental ||
+      hostBuild.schemaVersion !== 1 ||
+      present(pluginRuntime) ||
+      present(join(hostDir, "plugin-registry"))
+    )
+      throw new Error("Expected a script-capable macOS ARM64 Nightly Desktop Host");
+    verifyPluginModules(hostModules);
+    verifyNightlyPluginRuntime(hostDir);
+  } else if (options.localPluginPreview) {
     if (
       platform !== "darwin" ||
       arch !== "arm64" ||
@@ -496,9 +576,10 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
     }
   } else if (
     (!standaloneStage && (hostBuild.privatePlugins !== undefined || hostBuild.experimentalPlugins !== undefined)) ||
-    existsSync(pluginRuntime) ||
-    existsSync(join(hostDir, "plugin-registry")) ||
-    existsSync(join(hostModules, "@jitl"))
+    present(pluginRuntime) ||
+    present(join(hostDir, "plugin-registry")) ||
+    present(join(hostModules, "@jitl")) ||
+    Object.keys(pluginModules).some((name) => present(join(hostModules, name)))
   ) {
     throw new Error("Private plugin runtimes cannot be included in this package");
   }
@@ -679,6 +760,7 @@ export default function verifyPackagedHost({ appOutDir, packager, arch }) {
   const platform = packager?.platform?.nodeName ?? process.platform;
   const resolvedArch = typeof arch === "number" ? ELECTRON_BUILDER_ARCH_NAMES[arch] : arch;
   verifyPackagedResources(resourcesDir, {
+    desktopVersion: packager.appInfo.version,
     platform,
     arch: resolvedArch,
     requireComputer: true,

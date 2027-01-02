@@ -14,6 +14,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse } from "yaml";
+import { stagePluginFiles } from "../../../../scripts/npm/host/plugin-files.mjs";
 import {
   rebrandMacAppBundle,
   recordSignedRuntimes,
@@ -27,6 +29,7 @@ import {
   inspectNativeExecutable,
   RAMULUS_RUNTIME_SHIM_MARKER,
   validateNativeBinaryForTarget,
+  verifyNightlyPluginRuntime,
   verifyPackagedResources,
 } from "../../scripts/verify-packaged-host.mjs";
 
@@ -78,6 +81,40 @@ function makeFakePeBuf(arch: "arm64" | "x64"): Buffer {
 }
 
 describe("stageManagedRuntimes", () => {
+  it("keeps the upstream signatures only for the two dedicated Nightly plugin executables", () => {
+    const config = (suffix: string) =>
+      parse(readFileSync(join(import.meta.dirname, `../../electron-builder${suffix}.yml`), "utf8"));
+    expect(config("").mac.signIgnore).toBeUndefined();
+    const rules = config("-nightly").mac.signIgnore.map((pattern: string) => new RegExp(pattern));
+    const skipped = (file: string) =>
+      rules.some((rule: RegExp) => rule.test(`/Applications/Ramulus Nightly.app/Contents/Resources/${file}`));
+    expect(skipped("host/plugin-runtime/node")).toBe(true);
+    expect(skipped("host/plugin-runtime/bun")).toBe(true);
+    for (const path of [
+      "plugin-runtime/node",
+      "host/plugin-runtime/node2",
+      "host/plugin-runtime/bun/other",
+      "runtimes/bin/bun",
+    ])
+      expect(skipped(path)).toBe(false);
+  });
+
+  it("rejects missing licenses, unexpected tools and replacement Nightly binaries before signing", () => {
+    if (process.platform === "win32") return;
+    const host = makeTempDir("ramulus-plugin-host-");
+    const runtime = join(host, "plugin-runtime");
+    mkdirSync(runtime);
+    for (const name of ["node", "bun"]) writeFileSync(join(runtime, name), makeFakeMachOBuf("arm64"), { mode: 0o755 });
+    const check = () => verifyNightlyPluginRuntime(host);
+    expect(check).toThrow(/licenses/);
+    for (const name of ["NODE-LICENSE", "BUN-LICENSE"]) writeFileSync(join(runtime, name), "license");
+    expect(check).toThrow(/SHA-256 mismatch: node/);
+    writeFileSync(join(runtime, "node"), makeFakeMachOBuf("x64"));
+    expect(check).toThrow(/architecture mismatch/);
+    writeFileSync(join(runtime, "other"), "unexpected");
+    expect(check).toThrow(/Expected only/);
+  });
+
   it("stages POSIX binaries, writes SHA-256 manifest, and generates uvx and excludes Bun aliases", () => {
     if (process.platform === "win32") return;
     const srcDir = makeTempDir("ramulus-rt-src-");
@@ -297,7 +334,7 @@ describe("stageManagedRuntimes", () => {
       }),
     ).toThrow(/RAMULUS_REQUIRE_BUNDLED_RUNTIMES=1/);
   });
-  it("verifies packaged Resources integrity and rejects self-looping shims, SHA mismatches, and wrong-arch binaries", () => {
+  it("verifies packaged Resources integrity and rejects self-looping shims, SHA mismatches, and wrong-arch binaries", async () => {
     if (process.platform === "win32") return;
     const resDir = makeTempDir("ramulus-verify-res-");
     const srcDir = makeTempDir("ramulus-verify-src-");
@@ -407,7 +444,12 @@ describe("stageManagedRuntimes", () => {
     expect(() => verifyPackagedResources(resDir, { ...standalone, platform: "linux" })).toThrow(/standalone Host/);
     expect(() => verifyPackagedResources(resDir, { ...standalone, arch: "x64" })).toThrow(/standalone Host/);
     const host = join(resDir, "host");
-    for (const extra of [runtime, join(host, "plugin-registry"), join(host, "node_modules", "@jitl")]) {
+    for (const extra of [
+      runtime,
+      join(host, "plugin-runtime"),
+      join(host, "plugin-registry"),
+      join(host, "node_modules", "@jitl"),
+    ]) {
       mkdirSync(extra);
       expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/Private plugin runtimes/);
       rmSync(extra, { recursive: true });
@@ -425,6 +467,28 @@ describe("stageManagedRuntimes", () => {
     writeFileSync(build, '{"schemaVersion":1}\n');
     expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
     rmSync(runtime, { recursive: true });
+
+    const nightly = { ...experiment, distribution: "desktop" };
+    for (const mismatch of [{ experimentalPlugins: undefined }, { privatePlugins: true }, { buildSha: "short" }]) {
+      writeFileSync(build, JSON.stringify({ ...nightly, ...mismatch }));
+      expect(() => verifyPackagedResources(resDir, target)).toThrow(/Nightly Desktop Host/);
+    }
+    writeFileSync(build, JSON.stringify(nightly));
+    expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/standalone Host/);
+    expect(() => verifyPackagedResources(resDir, { ...target, desktopVersion: "0.1.7" })).toThrow(
+      /versions must match/,
+    );
+    for (const mismatch of [{ arch: "x64" }, { platform: "linux" }])
+      expect(() => verifyPackagedResources(resDir, { ...target, ...mismatch })).toThrow(/Private plugin runtimes/);
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Missing Nightly plugin input/);
+    const modules = join(host, "node_modules");
+    const native = new Set(readdirSync(modules));
+    await stagePluginFiles(join(import.meta.dirname, "../../../.."), resDir, { includeSnapshot: false });
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/licenses/);
+    rmSync(join(modules, "@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm"));
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Missing Nightly plugin input.*wasm/);
+    for (const name of readdirSync(modules)) if (!native.has(name)) rmSync(join(modules, name), { recursive: true });
+    writeFileSync(build, '{"schemaVersion":1}\n');
 
     // Arch mismatch fails loudly (e.g. packaging arm64 binaries for x64)
     expect(() =>
