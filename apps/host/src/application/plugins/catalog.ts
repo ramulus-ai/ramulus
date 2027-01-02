@@ -34,6 +34,7 @@ import {
   pluginSupportForActor,
   reject,
 } from "./context.ts";
+import { deviceAccess, panelInstallation, sharedPanel } from "./device-panels.ts";
 import { readPreferences } from "./preferences.ts";
 import {
   canShareState,
@@ -175,6 +176,7 @@ export function canAutomate(pkg: PluginPackage, action: PluginAction) {
 /** Only clients opting in to availability hints can receive a partial catalog.
  * Node kinds narrow presentation alone, never authorization. */
 export type ActionAvailability = {
+  remoteViews?: boolean;
   actionDocs?: boolean;
   extensions?: boolean;
   textActions?: boolean;
@@ -323,6 +325,7 @@ export class PluginCatalogService {
     const { compiledFeatures } = pluginSessionPolicy(actor);
     if (origin === "builtin")
       return pkg.builtin === ranking && !pkg.script && storeRanking(pkg.installation, workspaceId);
+    if (actor.kind === "device") return sharedPanel(this.#ctx, actor, pkg);
     return origin === "private" && !!pkg.script && compiledFeatures.includes("private-script");
   }
 
@@ -351,6 +354,12 @@ export class PluginCatalogService {
 
   /** A tool grant never makes the recipient an author or an installation owner. */
   lookupAction(actor: PluginActor, workspace: string, id: string, action: string) {
+    if (actor.kind === "device" && id !== builtinRankingId) {
+      const pkg = this.#ctx.repo.plugins.record(workspace, "installation", id)?.data as PluginPackage | undefined;
+      if (action !== "open" || !pkg || pkg.installation.installationId !== id || !sharedPanel(this.#ctx, actor, pkg))
+        reject("not_found");
+      return pkg;
+    }
     if (actor.kind !== "agent") return this.lookup(actor, workspace, id);
     const pkg = this.#ctx.repo.plugins.record(workspace, "installation", id)?.data as PluginPackage | undefined;
     if (!pkg) return this.lookup(actor, workspace, id);
@@ -562,11 +571,32 @@ export class PluginCatalogService {
     for (const key of [...items.keys()].sort()) {
       const pkg = items.get(key);
       if (!pkg) continue;
-      if (!this.#canRead(actor, pkg) && (actor.kind !== "agent" || !pkg.script || !this.acceptsEntry(actor, pkg)))
+      const remote = actor.kind === "device" && key !== builtinRankingId;
+      if (remote) {
+        if (
+          !availability?.remoteViews ||
+          pkg.installation.installationId !== key ||
+          !sharedPanel(this.#ctx, actor, pkg)
+        )
+          continue;
+        try {
+          this.guard(actor, pkg);
+        } catch (error) {
+          if (!(error instanceof CommandError)) throw error;
+          continue;
+        }
+      } else if (
+        !this.#canRead(actor, pkg) &&
+        (actor.kind !== "agent" || !pkg.script || !this.acceptsEntry(actor, pkg))
+      )
         continue;
       const removed = pkg.installation.status === "removed";
       const storedBytes = removed ? this.#ctx.repo.plugins.totalDataBytes(pkg.installation.installationId) : 0;
-      const discovered = removed ? undefined : this.discover(actor, pkg, availability);
+      const discovered = removed
+        ? undefined
+        : remote
+          ? panelInstallation(pkg.installation)
+          : this.discover(actor, pkg, availability);
       if (!discovered && !storedBytes) continue;
       if (visible.length + retained.length === 50) {
         next = last;
@@ -866,6 +896,7 @@ export class PluginCatalogService {
       !locked && hasPrivateState(pkg) ? inspectInstallationState(pkg, actor.id, this.#ctx.repo.plugins) : undefined;
     const authoring = availability?.recoveryInfo && !locked ? this.authoring(actor, pkg) : undefined;
     const automation = availability?.recoveryInfo ? this.#automation(actor, pkg) : undefined;
+    const panels = availability?.remoteViews && !locked ? deviceAccess(this.#ctx, actor, pkg) : undefined;
     const reviewable =
       availability?.recoveryInfo &&
       !locked &&
@@ -918,6 +949,7 @@ export class PluginCatalogService {
       seq: this.#ctx.changesFor(actor, workspace, -1).seq,
       ...(authoring ? { authoring } : {}),
       ...(automation ? { automation } : {}),
+      ...(panels ? { deviceAccess: panels } : {}),
       ...(actionAccess ? { actionAccess } : {}),
       ...(retainedCredit ? { retainedCredit } : {}),
       source: programSource(pkg, pkg.installation.actions),

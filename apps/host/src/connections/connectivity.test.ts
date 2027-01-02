@@ -59,7 +59,7 @@ function makeConfig(overrides: Partial<HostConfig> = {}): HostConfig {
 async function startFixture(
   options: {
     config?: HostConfig;
-    pluginReview?: boolean;
+    pluginScripts?: ReturnType<typeof reviewRuntime>;
     env?: NodeJS.ProcessEnv;
     routes?: Array<
       | { kind: "lan" | "tailscale"; origin: string }
@@ -89,7 +89,7 @@ async function startFixture(
   const adapter = options.adapter ?? createControlledAdapter("codex");
   const env = { PATH: "", HOME: cfg.home, ...options.env };
   const host = createHost(cfg, {
-    ...(options.pluginReview ? { pluginScripts: reviewRuntime() } : {}),
+    ...(options.pluginScripts ? { pluginScripts: options.pluginScripts } : {}),
     adapters: [adapter],
     probeOnStart: false,
     env,
@@ -213,7 +213,8 @@ async function pairBrowser(
 describe("Workspace plugin sessions", () => {
   async function site() {
     // This path exercises a real Git status read. The connectivity fixture otherwise disables subprocess discovery.
-    const f = await startFixture({ pluginReview: true, env: { PATH: process.env.PATH ?? "" } });
+    const pluginScripts = reviewRuntime();
+    const f = await startFixture({ pluginScripts, env: { PATH: process.env.PATH ?? "" } });
     const local = () => createHostClient({ baseUrl: f.origin, token: f.host.token, retryDelaysMs: [] });
     const operator = local();
     async function add(name: string) {
@@ -236,7 +237,7 @@ describe("Workspace plugin sessions", () => {
         });
       return { connect, client: connect(), grant: paired.grant };
     }
-    return { f, workspaceId, local, operator, device, add };
+    return { f, workspaceId, local, operator, device, add, pluginScripts };
   }
 
   it("announces the first Agent draft only to subscribed operators over the existing TCP stream", async () => {
@@ -640,6 +641,154 @@ describe("Workspace plugin sessions", () => {
       (await request(Routes.commands, { ...start, type: "plugin.invoke", commandId: "cmd-limited-0" })).status,
     ).toBe(200);
   }, 35_000);
+
+  it("shares one inert panel with a paired reader until the operator revokes or retires that version", async () => {
+    const { f, workspaceId, operator, add, pluginScripts } = await site();
+    const other = await add("other");
+    const paired = await pairDevice(f.host, { scope: "full", capabilities: ["read"] });
+    const sibling = await pairDevice(f.host, { workspaceIds: [workspaceId], capabilities: ["read"] });
+    const outside = await pairDevice(f.host, { workspaceIds: [other], capabilities: ["read"] });
+    const phone = createHostClient({
+      baseUrl: f.origin,
+      device: { token: paired.token, hostId: paired.invite.hostId, dataEpoch: paired.invite.dataEpoch },
+      retryDelaysMs: [],
+    });
+    const query = (route: string, headers = paired.headers, workspace = workspaceId) =>
+      fetch(`${f.origin}${route}?workspaceId=${workspace}&remoteViews=1`, { headers });
+    const catalog = async (headers = paired.headers, workspace = workspaceId) =>
+      (await (await query(Routes.pluginInstallations, headers, workspace)).json()).items;
+    const api = operator.plugins!;
+    const draftId = (await operator.command("plugin.draft.create", { workspaceId, title: "Panel" })).result!.draftId!;
+    const { blobId } = await api.upload(workspaceId, draftId, reviewSource("Include tests"));
+    await operator.command("plugin.draft.checkpoint", {
+      workspaceId,
+      draftId,
+      baseRevision: 0,
+      files: [{ path: "plugin.tsx", blobId }],
+      deletes: [],
+    });
+    await vi.waitFor(async () => expect((await api.draft(workspaceId, draftId)).previewRevision).toBe(1), {
+      timeout: 12000,
+    });
+    const digest = (await api.draft(workspaceId, draftId)).previewDigest!;
+    const proposal = await operator.command("plugin.propose", {
+      workspaceId,
+      draftId,
+      digest,
+      revision: 1,
+      requestedActions: ["open"],
+    });
+    const install = { workspaceId, digest, expectedGeneration: 0 };
+    const prepared = await operator.command("plugin.prepare", { ...install, proposalId: proposal.result!.proposalId! });
+    expect(
+      (await operator.command("plugin.activate", { ...install, operationId: prepared.result!.operationId! })).status,
+    ).toBe("accepted");
+    const scope = { workspaceId, installationId: draftId };
+    const invoke = { ...scope, generation: 1, actionId: "open", input: {}, resourceRefs: [] };
+    const access = async () => (await api.details(workspaceId, draftId)).deviceAccess!;
+    const before = await access();
+    expect(before?.devices.map((d) => d.id).sort()).toEqual([paired.grant.id, sibling.grant.id].sort());
+    const grant = {
+      ...scope,
+      expectedGeneration: 1,
+      digest,
+      deviceId: paired.grant.id,
+      binding: before.binding,
+      enabled: true,
+    };
+    expect(await catalog()).toHaveLength(1);
+    await expect(phone.command("plugin.invoke", invoke)).rejects.toMatchObject({ status: 403 });
+    await expect(phone.command("plugin.device.access", grant)).rejects.toMatchObject({ status: 403 });
+    expect((await operator.command("plugin.device.access", { ...grant, deviceId: outside.grant.id })).status).toBe(
+      "rejected",
+    );
+    const cursor = (await phone.plugins!.list(workspaceId)).seq;
+    const stream = phone.plugins!.events(workspaceId, cursor, AbortSignal.timeout(8000));
+    try {
+      await stream.next();
+      const update = stream.next();
+      expect((await operator.command("plugin.device.access", grant)).status).toBe("accepted");
+      expect((await update).value?.events).toMatchObject([{ type: "plugin.access.changed", resourceId: "workspace" }]);
+    } finally {
+      await stream.return(undefined);
+    }
+    expect((await operator.command("plugin.device.access", { ...grant, enabled: false })).error?.code).toBe(
+      "consent_expired",
+    );
+    expect((await phone.plugins!.list(workspaceId)).items).toHaveLength(1);
+    expect(await catalog(sibling.headers)).toHaveLength(1);
+    expect(await catalog(paired.headers, other)).toHaveLength(1);
+    expect((await query(Routes.pluginDetails(draftId))).status).toBe(404);
+    const rows = await catalog();
+    expect(rows).toHaveLength(2);
+    expect(rows).toContainEqual({
+      ...scope,
+      digest,
+      generation: 1,
+      title: expect.any(String),
+      origin: "private",
+      status: "active",
+      actions: ["open"],
+      entry: "script",
+      view: "open",
+    });
+    for (const override of [
+      { workspaceId: other },
+      { actionId: "count" },
+      { input: { flag: true } },
+      { resourceRefs: ["path"] },
+      { generation: 2 },
+    ])
+      await expect(phone.command("plugin.invoke", { ...invoke, ...override })).rejects.toMatchObject({ status: 403 });
+    const start = await phone.command("plugin.invoke", invoke);
+    expect(start.status).toBe("accepted");
+    const id = start.result!.runId!;
+    const read = () => phone.plugins!.run(workspaceId, id);
+    await vi.waitFor(async () => expect((await read()).status).toBe("succeeded"), { timeout: 12000 });
+    const run = await read();
+    expect(run).toMatchObject({
+      mode: "read",
+      frame: { root: { kind: "panel", children: [{ kind: "text" }, { kind: "meter", label: "staged.ts", value: 1 }] } },
+    });
+    expect(run).not.toHaveProperty("result");
+    expect(JSON.stringify(run.frame)).not.toContain('"event"');
+    expect((await query(Routes.pluginRun(id), sibling.headers)).status).toBe(404);
+    const set = async (enabled: boolean) => {
+      const binding = (await access()).binding;
+      expect((await operator.command("plugin.device.access", { ...grant, enabled, binding })).status).toBe("accepted");
+    };
+    await set(false);
+    expect(await catalog()).toHaveLength(1);
+    await expect(read()).rejects.toThrow();
+    await set(true);
+    await expect(read()).rejects.toThrow();
+    const fault = vi.spyOn(pluginScripts, "execute").mockRejectedValueOnce(new Error("private guest message"));
+    const failedId = (await phone.command("plugin.invoke", invoke)).result!.runId!;
+    const failed = () => phone.plugins!.run(workspaceId, failedId);
+    await vi.waitFor(async () => expect((await failed()).status).toBe("failed"), { timeout: 12000 });
+    expect((await failed()).diagnostic).toEqual({ code: "health_failed", retry: "refresh" });
+    fault.mockRestore();
+    expect(
+      (await operator.command("plugin.safeMode", { workspaceId, enabled: true, expectedRevision: 0 })).status,
+    ).toBe("accepted");
+    await expect(failed()).rejects.toThrow();
+    expect(await catalog()).toHaveLength(1);
+    expect(
+      (await operator.command("plugin.safeMode", { workspaceId, enabled: false, expectedRevision: 1 })).status,
+    ).toBe("accepted");
+    expect(await catalog()).toHaveLength(1);
+    await set(true);
+    const seq = (await phone.plugins!.list(workspaceId)).seq;
+    expect((await operator.command("plugin.disable", { ...scope, expectedGeneration: 1 })).status).toBe("accepted");
+    expect((await phone.plugins!.changes(workspaceId, seq)).events).toContainEqual(
+      expect.objectContaining({
+        type: "plugin.access.changed",
+        resourceId: "workspace",
+      }),
+    );
+    expect(await catalog()).toHaveLength(1);
+    await expect(phone.command("plugin.invoke", invoke)).rejects.toMatchObject({ status: 403 });
+  }, 40000);
 
   it("retires browser plugin streams, imports, previews and Agent access without disturbing a second session", async () => {
     const { f, workspaceId } = await site();

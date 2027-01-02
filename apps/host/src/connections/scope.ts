@@ -172,7 +172,11 @@ export function visibleLibraryEntry(host: HostInstance, grant: DeviceGrant, entr
 export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Command): boolean {
   const has = (cap: DeviceCapability) => grant.capabilities.includes(cap);
   if (isPluginCommand(cmd)) {
-    return has("read") && usableWorkspace(host, grant, cmd.workspaceId) && storePluginRequest(cmd);
+    return (
+      has("read") &&
+      usableWorkspace(host, grant, cmd.workspaceId) &&
+      (storePluginRequest(cmd) || host.pluginService.allowsDevicePanel(grant.id, cmd))
+    );
   }
   const required = requiredDeviceManagementCapability(cmd.type);
   if (required && !has(required)) return false;

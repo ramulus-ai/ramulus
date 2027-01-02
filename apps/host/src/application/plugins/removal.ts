@@ -10,14 +10,28 @@ export function retireExecutionGrants(store: PluginStore, next?: PluginInstallat
   const installation = next?.installationId;
   const retire = new Set<string>();
   const revoked = new Map<string, Set<string>>();
-  for (const kind of ["hostTrust", "toolAccess"] as const) {
+  for (const kind of ["hostTrust", "toolAccess", "deviceAccess"] as const) {
     for (const row of store.records(kind, undefined, installation)) {
       // The storage filter is a prefix. Never revoke a similarly named plugin.
       if (installation !== undefined && row.id !== installation) continue;
       // A reviewed swap retains the worker, but clears its old Agent list.
       // Safe mode already broadcasts a single Host-wide revocation.
       if (next && row.owner === "local-operator") {
-        const decision = row.data as { agents?: string[]; grants?: { agent: string }[] } | null;
+        const decision = row.data as { agents?: string[]; grants?: { agent: string }[]; devices?: string[] } | null;
+        if (kind === "deviceAccess" && Array.isArray(decision?.devices)) {
+          for (const device of decision.devices)
+            store.notify(
+              device,
+              {
+                type: "plugin.access.changed",
+                workspaceId: row.workspace,
+                resourceId: "workspace",
+                status: "revoked",
+                revision: next.generation,
+              },
+              false,
+            );
+        }
         // A legacy installation-wide list is only useful for invalidation.
         const grants = decision?.grants ?? (kind === "hostTrust" ? decision?.agents : undefined);
         if (Array.isArray(grants)) {

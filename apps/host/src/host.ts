@@ -1880,6 +1880,19 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     watchAgent: (id, check) => agentAccess.watchSession(id, check),
     companionAccess: (id, workspace) => agentAccess.companionPluginAccess(id, workspace),
     watchBrowser: (hash, stop) => auth.watchBrowserSession(hash, stop),
+    panelDevices(workspace) {
+      const now = Date.now();
+      return devices
+        .list()
+        .filter(
+          (grant) =>
+            grant.revokedAt === null &&
+            grant.expiresAt > now &&
+            grant.capabilities.includes("read") &&
+            (grant.scope !== "selected_workspaces" || grant.workspaceIds.includes(workspace)),
+        )
+        .map(({ id, name }) => ({ id, name }));
+    },
     watchDevice(id, stop) {
       const grant = devices.liveGrant(id);
       if (grant) return devices.watch(grant, stop);

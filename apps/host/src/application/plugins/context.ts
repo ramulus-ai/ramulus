@@ -9,6 +9,7 @@ import {
   PluginEffects,
   type PluginSupport,
   pluginRuntimePolicy,
+  remotePluginCommand,
   storePluginChanges,
   storePluginRequest,
   storePluginSupport,
@@ -42,6 +43,10 @@ export type PluginActor = {
 };
 export function pluginDevice(actor: PluginActor) {
   return actor.kind === "device" ? actor.id : actor.deviceGrant;
+}
+
+export function devicePanelRequest({ type, commandId: _id, ...input }: PluginCommand) {
+  return remotePluginCommand(type, input);
 }
 const local = pluginRuntimePolicy("cli");
 const web = pluginRuntimePolicy("web");
@@ -189,9 +194,8 @@ export function pluginChannelSupports(actor: PluginActor, capability: PluginCapa
       local.capabilities.includes(capability)
     );
   // A paired device does not carry a distribution attestation for the Agent
-  // process running on this Host. It may still use the explicitly shipped
-  // read-only builtin action. Private scripts and host tools remain denied by
-  // the unknown policy's capability set.
+  // process running on this Host. Even an explicitly shared device panel
+  // stays within the built-in ranking's read-only capability ceiling.
   return policy.capabilities.includes(capability) && (policy.distributionId !== "unknown" || !!pluginDevice(actor));
 }
 /** Held by the originating view only. No file, repository or executable can be supplied at confirmation. */
@@ -214,6 +218,7 @@ export interface PluginOptions {
   watchAgent: (agentId: string, check: () => void) => () => void;
   companionAccess?: (id: string, workspace: string) => { readOnly: boolean } | null;
   watchDevice?: (grantId: string, stop: () => void) => () => void;
+  panelDevices?: (workspace: string) => { id: string; name: string }[];
   watchBrowser?: (sessionHash: string, stop: () => void) => () => void;
   gitStage?: true;
   applySelectedEdit?: (
@@ -360,7 +365,8 @@ export class PluginContext {
       case "plugin.cancel":
       case "plugin.preview.stop": {
         const actor = this.actor(id, cmd.workspaceId, "builtin");
-        if (pluginDevice(actor) && !storePluginRequest(cmd)) reject("permission_denied");
+        if (pluginDevice(actor) && !storePluginRequest(cmd) && !(actor.kind === "device" && devicePanelRequest(cmd)))
+          reject("permission_denied");
         return actor;
       }
       case "plugin.draft.fork":
