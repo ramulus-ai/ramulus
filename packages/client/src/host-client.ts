@@ -790,6 +790,8 @@ export function createSilentReconnectGraceTracker(
 }
 
 export interface CompanionMessagesQuery {
+  /** Yield an unobserved Talk tail to foreground navigation. */
+  prefetch?: boolean;
   beforeSeq?: number;
   afterSeq?: number;
   limit?: number;
@@ -2000,6 +2002,8 @@ export interface HostClient {
   /** Sends one command. A supplied commandId belongs to this same command and input only. */
   command<T extends CommandType>(type: T, input: CommandInput<T>, commandId?: string): Promise<Receipt>;
   conversation(agentId: string, options?: AbortSignal | ConversationQueryOptions): Promise<Conversation>;
+  /** Promote a single speculative tail or page using its original, request-scoped signal. */
+  promoteConversationRead?(signal: AbortSignal): void;
   /** Fetch a single full conversation item on demand (hydrates `detailOmitted` tool_call diffs/output/input). */
   conversationItem?(agentId: string, itemId: string, signal?: AbortSignal): Promise<Item>;
   readToolOutput?(
@@ -2857,7 +2861,16 @@ export function createHostClient(options: HostClientOptions): HostClient {
   // 4-lane priority concurrency limiter for non-streaming HTTP reads (P0 mutations/proof/snapshot never wait;
   // P1 interactive > P2 deferred slices > P3 prefetch; adapts cleanly from 8 down to 2 under weak/poor links).
   let activeReadSlots = 0;
-  const readWaiters: Array<{ priority: 1 | 2 | 3; interactive: boolean; grant: () => void; cancel: () => void }> = [];
+  // The original signal identifies a single store read across token refresh,
+  // slot admission and retries. The transport deadline has a different signal.
+  const promotedReads = new WeakSet<AbortSignal>();
+  const readWaiters: Array<{
+    priority: 1 | 2 | 3;
+    interactive: boolean;
+    prefetchSignal: AbortSignal | null;
+    grant: () => void;
+    cancel: () => void;
+  }> = [];
   function readLimits() {
     const route = options.getRouteKind?.();
     const quality = options.getLinkQuality?.();
@@ -2875,7 +2888,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
     // On a constrained link leave one slot for the next user action.
     // Keep the total cap even if background reads never return headers.
     const reserve = mode === "on" || quality?.grade === "poor" || quality?.grade === "degraded";
-    return { normal: reserve ? normal - 1 : normal, interactive: allowControl ? 6 : normal };
+    return { normal: reserve ? normal - 1 : normal, interactive: allowControl ? 6 : normal, prefetch: normal - 1 };
+  }
+
+  function slotLimit(limits: ReturnType<typeof readLimits>, priority: number, interactive: boolean) {
+    return interactive ? limits.interactive : priority === 3 ? limits.prefetch : limits.normal;
   }
 
   function classifyRequestPriority(method: string, path: string, headers: Headers): 0 | 1 | 2 | 3 {
@@ -2903,13 +2920,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
 
   function releaseReadSlot(): void {
     activeReadSlots = Math.max(0, activeReadSlots - 1);
+    drainReadQueue();
+  }
+
+  function drainReadQueue() {
     if (!readWaiters.length) return;
     const limits = readLimits();
     while (activeReadSlots < limits.interactive && readWaiters.length > 0) {
       let bestIdx = -1;
       for (let i = 0; i < readWaiters.length; i++) {
         const waiter = readWaiters[i];
-        if (!waiter || (!waiter.interactive && activeReadSlots >= limits.normal)) continue;
+        if (!waiter || activeReadSlots >= slotLimit(limits, waiter.priority, waiter.interactive)) continue;
         const best = readWaiters[bestIdx];
         if (!best || waiter.priority < best.priority || (waiter.interactive && !best.interactive)) bestIdx = i;
         if (waiter.interactive) break;
@@ -2926,7 +2947,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
   function acquireReadSlotSync(priority: 0 | 1 | 2 | 3, interactive: boolean): (() => void) | null | "wait" {
     if (priority === 0) return null;
     const limits = readLimits();
-    if (activeReadSlots < (interactive ? limits.interactive : limits.normal)) {
+    if (activeReadSlots < slotLimit(limits, priority, interactive)) {
       activeReadSlots++;
       return releaseReadSlot;
     }
@@ -2936,6 +2957,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
   function waitForReadSlot(
     priority: 1 | 2 | 3,
     interactive: boolean,
+    prefetchSignal: AbortSignal | null,
     signal?: AbortSignal | null,
   ): Promise<() => void> {
     signal?.throwIfAborted();
@@ -2943,6 +2965,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const waiter = {
         priority,
         interactive,
+        prefetchSignal,
         grant: () => {
           signal?.removeEventListener("abort", onAbort);
           resolve(releaseReadSlot);
@@ -3038,11 +3061,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
       headers.get("accept") === QWEN_PCM_TYPE ||
       path.includes("/stream-http");
     const canRetry = isRead && retry !== false && !isStreamingRead;
-    const priority = isStreamingRead ? 0 : classifyRequestPriority(method, path, headers);
+    const initialPriority = isStreamingRead ? 0 : classifyRequestPriority(method, path, headers);
+    const prefetchSignal = initialPriority === 3 ? (requestInit.signal ?? null) : null;
+    const promoted = () => prefetchSignal !== null && promotedReads.has(prefetchSignal);
     const linkQuality = options.getLinkQuality?.();
     const lowBwMode = options.getLowBandwidthMode?.() ?? "auto";
     // Weak-network load shedding: drop speculative P3 prefetches immediately on poor links or manual data-saver.
-    if (priority === 3 && (lowBwMode === "on" || linkQuality?.grade === "poor")) {
+    if (initialPriority === 3 && !promoted() && (lowBwMode === "on" || linkQuality?.grade === "poor")) {
       throw new DOMException("Prefetch deferred in low-bandwidth mode", "AbortError");
     }
     const effectiveTimeoutMs =
@@ -3053,6 +3078,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     let res!: Response;
     for (let attempt = 0; ; attempt++) {
       requestInit.signal?.throwIfAborted();
+      const priority = promoted() ? 1 : initialPriority;
       const interactive =
         priority === 1 &&
         timeoutMs !== BINARY_TRANSFER_TIMEOUT_MS &&
@@ -3080,11 +3106,14 @@ export function createHostClient(options: HostClientOptions): HostClient {
       // A queued read spends the same deadline as the subsequent fetch.
       // Start measuring transport RTT only once admitted.
       let releaseSlot =
-        syncSlot === "wait" ? await waitForReadSlot(priority as 1 | 2 | 3, interactive, fetchSignal) : syncSlot;
+        syncSlot === "wait"
+          ? await waitForReadSlot(priority as 1 | 2 | 3, interactive, prefetchSignal, fetchSignal)
+          : syncSlot;
       const t0 = performance.now();
       try {
         fetchSignal?.throwIfAborted();
-        if (
+        if (promoted()) headers.delete("x-ramulus-prefetch");
+        else if (
           syncSlot === "wait" &&
           priority === 3 &&
           (options.getLowBandwidthMode?.() === "on" || options.getLinkQuality?.()?.grade === "poor")
@@ -4432,10 +4461,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
         if (query?.incremental) qs.set("incremental", "1");
         const suffix = qs.size ? `?${qs.toString()}` : "";
         const path = `${CompanionRoutes.companionMessages(companionId)}${suffix}`;
-        if (query?.sinceSeq === undefined) {
-          return jsonConditional(CompanionMessagesPage, path, { signal: query?.signal ?? null });
-        }
-        return json(CompanionMessagesPage, path, { signal: query?.signal ?? null });
+        const init = {
+          signal: query?.signal ?? null,
+          ...(query?.prefetch ? { headers: { "x-ramulus-prefetch": "1" } } : {}),
+        };
+        return query?.sinceSeq === undefined
+          ? jsonConditional(CompanionMessagesPage, path, init)
+          : json(CompanionMessagesPage, path, init);
       },
       async uploadAttachment(companionId, payload, signal) {
         const meta = {
@@ -6845,6 +6877,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
       } finally {
         clearTimeout(timer);
       }
+    },
+    promoteConversationRead(signal) {
+      if (signal.aborted || promotedReads.has(signal)) return;
+      promotedReads.add(signal);
+      const queued = readWaiters.find((waiter) => waiter.prefetchSignal === signal);
+      if (!queued) return;
+      queued.priority = 1;
+      queued.interactive = true;
+      drainReadQueue();
     },
     async conversation(agentId, opts) {
       const isSignal = opts && typeof (opts as AbortSignal).aborted === "boolean";

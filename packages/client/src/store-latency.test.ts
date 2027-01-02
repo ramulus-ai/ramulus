@@ -1922,6 +1922,129 @@ it("protects each reader's selection, the anchor and streaming turns from histor
   expect(store.getConversation?.("a")).toMatchObject({ newestTurnIndex: 431, hasNewer: false });
 });
 
+it.each(["agent", "companion", "history"] as const)(
+  "keeps a slot open and promotes queued %s reads without a second GET",
+  async (kind) => {
+    const gate = deferred<void>();
+    const calls: Array<{ id: string; speculative: boolean }> = [];
+    const client = createHostClient({
+      baseUrl: "https://host.invalid",
+      getRouteKind: () => "lan",
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const id = path.split("/")[3]!;
+        calls.push({ id, speculative: new Headers(init?.headers).has("x-ramulus-prefetch") });
+        if (id !== "tap") await gate.promise;
+        if (path.endsWith("/messages")) {
+          return Response.json({ messages: [], hasMore: false, oldestSeq: null, newestSeq: null });
+        }
+        const before = new URL(String(url)).searchParams.get("beforeTurn");
+        return Response.json(await paginated(id, before ? { beforeTurn: Number(before) } : {}));
+      },
+    });
+    const { store } = await start(
+      {
+        conversation: client.conversation,
+        companion: client.companion!,
+        promoteConversationRead: client.promoteConversationRead!,
+      },
+      { getProfile: () => "lan" },
+    );
+    if (kind === "history") await store.loadConversation("tap");
+    calls.length = 0;
+    const batch = ["one", "two", "three", "four"].map((id) => store.loadConversation(id, { prefetch: true }));
+    await advance();
+    expect(calls.map((c) => c.id)).toEqual(["one", "two", "three"]);
+    expect(calls.every((c) => c.speculative)).toBe(true);
+    if (kind === "companion") batch.push(store.prefetchCompanionMessages!("tap", "hover"));
+    else if (kind === "history") store.prefetchOlderTurns!("tap");
+    else batch.push(store.loadConversation("tap", { prefetch: true, intent: "hover" }));
+    await advance();
+    expect(calls).toHaveLength(3);
+    const open =
+      kind === "companion"
+        ? store.loadCompanionMessages!("tap", { matterId: null })
+        : kind === "history"
+          ? store.loadOlderTurns!("tap")
+          : store.loadConversation("tap", { prefetch: true, intent: "commit" });
+    await advance();
+    expect(calls.slice(3)).toEqual([{ id: "tap", speculative: false }]);
+    gate.resolve();
+    await Promise.all([...batch, open]);
+    expect(calls.map((c) => c.id)).toEqual(["one", "two", "three", "tap", "four"]);
+  },
+);
+
+it("joins the in-flight viewport lookup on a tap without blocking on stalled storage", async () => {
+  const conversation = vi.fn(paginated);
+  const { store, cache } = await start({ conversation });
+  const disk = deferred<Awaited<ReturnType<typeof cache.getConversation>>>();
+  const read = vi.spyOn(cache, "getConversation").mockReturnValue(disk.promise);
+  const look = () => store.loadConversation("a", { prefetch: true, intent: "viewport" });
+  const warming = [look(), look()];
+  const open = store.loadConversation("a", { prefetch: true, intent: "commit" });
+  await advance(40);
+  expect(read).toHaveBeenCalledOnce();
+  expect(conversation).toHaveBeenCalledOnce();
+  expect(store.getConversation?.("a")?.status).toBe("ready");
+  disk.resolve(null);
+  await Promise.all([...warming, open]);
+});
+
+it("bounds viewport lookups without holding up an explicit open further down the list", async () => {
+  const conversation = vi.fn(paginated);
+  const { store, cache } = await start({ conversation });
+  const disk = deferred<null>();
+  const read = vi.spyOn(cache, "getConversation").mockReturnValue(disk.promise);
+  const warming = Array.from({ length: 40 }, (_, id) =>
+    store.loadConversation(String(id), { prefetch: true, intent: "viewport" }),
+  );
+  expect(read).toHaveBeenCalledTimes(8);
+  const open = store.loadConversation("39");
+  await advance(40);
+  expect(conversation).toHaveBeenCalledTimes(1);
+  disk.resolve(null);
+  await Promise.all([...warming, open]);
+});
+
+it.each(["commit", "focus"])("revalidates a cached viewport tail on %s after a background miss", async (source) => {
+  const conversation = vi.fn(paginated);
+  const { store, cache } = await start({ conversation });
+  vi.spyOn(cache, "getConversation").mockResolvedValueOnce({
+    scope: "h|epoch|local",
+    agentId: "a",
+    cachedAt: Date.now(),
+    items: [reply("cached")],
+    turns: [],
+    oldestTurnIndex: null,
+    hasMore: false,
+    seq: 2,
+  });
+  conversation.mockRejectedValueOnce(new Error("interrupted"));
+  await store.loadConversation("a", { prefetch: true, intent: "hover" });
+  expect(store.getConversation?.("a")).toMatchObject({ cached: true, error: null });
+  if (source === "focus") store.setObservedAgents!(["a"]);
+  else await store.loadConversation("a", { prefetch: true, intent: "commit" });
+  await advance();
+  expect(conversation).toHaveBeenCalledTimes(2);
+  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ sinceSeq: 2, incremental: true }));
+  expect(store.getConversation?.("a")?.cached).toBeFalsy();
+});
+
+it("evicts guessed conversations before recently read ones and retries a background miss", async () => {
+  const conversation = vi.fn(paginated);
+  const { store } = await start({ conversation }, { maxRamConversations: 2 });
+  await store.loadConversation("read");
+  await advance(100);
+  conversation.mockRejectedValueOnce(new Error("interrupted"));
+  await store.loadConversation("miss", { prefetch: true });
+  expect(store.getConversation?.("miss")).toBeUndefined();
+  await store.loadConversation("miss");
+  await advance(100);
+  await store.loadConversation("guess", { prefetch: true });
+  expect(Object.keys(store.getState().conversations).sort()).toEqual(["miss", "read"]);
+});
+
 it("warms only scoped local tails as Hub cards enter the viewport and fetches the selected one on tap", async () => {
   const conversation = vi.fn(paginated);
   const { store, cache } = await start({ conversation }, { getProfile: () => "lan", grantId: "phone" });

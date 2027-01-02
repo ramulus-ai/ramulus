@@ -369,6 +369,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
   });
 
   it("warms only local messages in the phone inbox with low bandwidth mode enabled", async () => {
+    await preloadCompanionSurfaces();
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -2297,7 +2298,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
     }
   });
 
-  it("starts a touch conversation prefetch before opening the Mobile Hub detail view", async () => {
+  it("prepares local data on touch and waits for a confirmed Mobile Hub tap before committing", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -2313,13 +2314,12 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.pointerDown(card!, { pointerId: 1, pointerType: "touch", button: 0 });
       expect(preload).toHaveBeenCalledOnce();
       preload.mockRestore();
-      await waitFor(() =>
-        expect(
-          load.mock.calls.some(
-            ([, options]) => options?.prefetch === true && options.intent === "commit" && options.silent === true,
-          ),
-        ).toBe(true),
-      );
+      const id = card!.closest<HTMLElement>("[data-mobile-agent-id]")!.dataset.mobileAgentId;
+      expect(load).toHaveBeenCalledWith(id, { silent: true, prefetch: true, intent: "viewport" });
+      fireEvent.pointerCancel(card!, { pointerType: "touch" });
+      expect(load.mock.calls.some(([, options]) => options?.intent === "commit")).toBe(false);
+      fireEvent.click(card!);
+      expect(load).toHaveBeenCalledWith(id, { silent: true, prefetch: true, intent: "commit" });
     } finally {
       setViewport(prevW, prevH);
       store.stop();
@@ -2359,6 +2359,9 @@ describe("responsive shell transitions and mobile-native UX", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const load = vi.spyOn(store, "loadConversation");
+    // Give the first-page fallback a visible list in happy-dom.
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 390, 80));
     try {
       setViewport(390, 844);
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
@@ -2368,11 +2371,15 @@ describe("responsive shell transitions and mobile-native UX", () => {
           const warmed = load.mock.calls.filter(
             ([, options]) => options?.prefetch === true && options.intent === "hover" && options.silent === true,
           );
-          expect(new Set(warmed.map(([agentId]) => agentId)).size).toBeGreaterThanOrEqual(4);
+          expect(new Set(warmed.map(([agentId]) => agentId)).size).toBe(3);
+          const local = load.mock.calls.filter(([, options]) => options?.intent === "viewport");
+          expect(new Set(local.map(([agentId]) => agentId)).size).toBeGreaterThanOrEqual(4);
         },
         { timeout: 2_000 },
       );
     } finally {
+      bounds.mockRestore();
+      vi.unstubAllGlobals();
       setViewport(prevW, prevH);
       store.stop();
       client.dispose();
@@ -2430,7 +2437,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.pointerDown(row.querySelector(".mob-tab-x")!, { pointerType: "touch", button: 0 });
       expect(load).not.toHaveBeenCalled();
       fireEvent.pointerDown(row.querySelector(".mob-tab-main")!, { pointerType: "touch", button: 0 });
-      expect(load).toHaveBeenCalledWith("a-test", { silent: true, prefetch: true, intent: "commit" });
+      expect(load).toHaveBeenCalledWith("a-test", { silent: true, prefetch: true, intent: "viewport" });
       fireEvent.pointerCancel(row.querySelector(".mob-tab-main")!, { pointerType: "touch" });
       load.mockRestore();
       const closeOthersBtn = document.querySelector<HTMLButtonElement>('.mob-tabs-head [data-act="close-others"]')!;

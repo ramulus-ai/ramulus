@@ -86,7 +86,11 @@ import {
 } from "../workbench/voice-player.ts";
 import type { CompanionPoseState } from "./CompanionAvatar.tsx";
 import { confirmCompanionChange, rememberInterruptedRequest, showCompanionResumed } from "./companion-lifecycle.tsx";
-import { COMPANION_MESSAGES_TTL_MS, hasFreshCompanionMessagePrefetch } from "./companion-message-prefetch.ts";
+import {
+  COMPANION_MESSAGES_TTL_MS,
+  hasFreshCompanionMessagePrefetch,
+  prefetchCompanionTalk,
+} from "./companion-message-prefetch.ts";
 import { companionTurnKey, openCompanionViewTab } from "./keys.ts";
 
 /** Tabs of the Companion right sidebar (stored in the shell's `rtab.companion`). */
@@ -632,7 +636,7 @@ export async function prepareCompanionInbox(
     loadCompanionSavedScrollAnchor(companionId)?.atBottom === false
   )
     return;
-  await openCompanionMessages(host, companionId, null);
+  await prefetchCompanionTalk(host, companionId, "hover");
 }
 
 /** Navigation and the mounted reader share the same freshness check and SDK read. */

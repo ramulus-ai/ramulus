@@ -139,6 +139,22 @@ it("supersedes a stale matter read and keeps the unfiltered cache intact", async
   expect(store.cache!.peekCompanionMessages!(scope, "same-id")?.messages.map((m) => m.seq)).toEqual([1, 3]);
 });
 
+it("preserves a reading anchor that arrives during a hidden Companion tail prefetch", async () => {
+  const client = host();
+  const read = vi.spyOn(client.companion!, "messages").mockResolvedValue(page([message(1)]));
+  const store = createHostStore(client);
+  await start(store);
+  const pending = store.prefetchCompanionMessages!("same-id", "hover");
+  store.setCompanionScrollAnchor!("same-id", 7);
+  await pending;
+  expect(read).not.toHaveBeenCalled();
+  expect(store.getCompanionScrollAnchor!("same-id")).toBe(7);
+  store.setCompanionScrollAnchor!("same-id", null);
+  await store.prefetchCompanionMessages!("same-id", "hover");
+  expect(read).toHaveBeenCalledTimes(1);
+  store.dispose?.();
+});
+
 it("warms a hidden Companion tail without taking over an observed or matter-scoped read", async () => {
   const client = host();
   const read = vi.spyOn(client.companion!, "messages").mockResolvedValue(page([message(1)]));

@@ -52,6 +52,18 @@ export const Conversation = deferredSurface(
 );
 export const preloadConversation = () => Conversation.preload();
 
+/** Populate the local tier without starting a module download or a Host request. */
+export function warmConversationCache(host: HostStore, agentId: string) {
+  return host.loadConversation(agentId, { silent: true, prefetch: true, intent: "viewport" });
+}
+
+/** A finger landing on a card may be the start of a swipe. */
+export function prepareConversationPress(host: HostStore, agentId: string, pointerType: string) {
+  if (pointerType !== "touch" && pointerType !== "pen") return prefetchConversation(host, agentId, "commit");
+  void warmConversationCache(host, agentId);
+  return preloadConversation();
+}
+
 /** Start both halves of a conversation visit before the tab is selected. */
 export function prefetchConversation(host: HostStore, agentId: string, intent: "hover" | "commit") {
   const surface = preloadConversation();

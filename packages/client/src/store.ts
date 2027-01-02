@@ -1879,11 +1879,9 @@ function conversationPageBytesForProfile(profile: StreamProfile, mode: "initial"
 }
 const DEFAULT_MAX_RAM_CONVERSATIONS = 12;
 const DEFAULT_MAX_RAM_CONVERSATION_BYTES = 8 * 1024 * 1024;
-// Keep speculative tail reads within the direct-route read budget. The queue is still
-// P3 and yields to interaction, while six in-flight tails cover the focused tab
-// and its two nearest neighbors on either side without retaining a large burst
-// of remote history.
+// Includes queued work. HTTP admission reserves one slot for navigation.
 const MAX_CONVERSATION_TAIL_PREFETCHES = 6;
+const MAX_VIEWPORT_LOOKUPS = 8;
 const MAX_OLDER_TURN_PREFETCHES = 2;
 const MAX_COMPANION_TAIL_PREFETCHES = 2;
 const MAX_COMPANION_LIVE_TRACES = 8;
@@ -2811,6 +2809,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   // At most one authorized setup response per store, never part of the persisted snapshot.
   const setupById = new Map<string, ExecutorSetup>();
   let cacheReadGeneration = 0;
+  // Share an in-flight viewport lookup with a tap. Do not retain the rows here
+  // or let an old, stalled lookup own a later visit after a scope change.
+  const viewportReads = new Map<string, { started: number; read: Promise<CachedConversationRecord | null> }>();
+  function readLocalTail(scope: CacheScope, agentId: string, viewport = false) {
+    const key = JSON.stringify([cacheScopeKey(scope), agentId]);
+    const existing = viewportReads.get(key);
+    if (existing && Date.now() - existing.started < 1_000) return existing.read;
+    // A long fling must not queue an unbounded number of reads behind slow
+    // storage. An explicit open can always read, with the usual cache budget.
+    if (viewport && viewportReads.size >= MAX_VIEWPORT_LOOKUPS) return Promise.resolve(null);
+    const read = cache.getConversation(scope, agentId);
+    if (viewport) {
+      const clear = () => {
+        if (viewportReads.get(key)?.read === read) viewportReads.delete(key);
+      };
+      viewportReads.set(key, { read, started: Date.now() });
+      void read.then(clear, clear);
+    }
+    return read;
+  }
   let showingCachedCompanions = false;
   let deferredIdleCancel: (() => void) | null = null;
   const scopeHintStorageKey = treeCacheKey ? `ramulus.scope:${treeCacheKey}` : null;
@@ -2917,6 +2935,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       controller: AbortController;
       matterId: string | null;
       limit: number | undefined;
+      prefetch: boolean;
       done: Promise<void>;
       updates: CompanionMessageEvent[];
       coverThrough?: number;
@@ -2932,7 +2951,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   };
   const companionLoadingOlder = new Map<string, CompanionPageRead>();
   const companionLoadingNewer = new Map<string, CompanionPageRead>();
-  const companionMessagePrefetches = new Set<string>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
   const companionConfigReads = new Map<string, AbortController>();
   const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
@@ -4892,7 +4910,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     if (companionId !== undefined) {
       clearCatchUpRetry(companionRetries, companionId);
       companionDetailReads.delete(companionId);
-      companionMessagePrefetches.delete(companionId);
       const p1 = companionLoading.get(companionId);
       if (p1) {
         p1.controller.abort();
@@ -4911,7 +4928,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     companionDetailReads.clear();
-    companionMessagePrefetches.clear();
     for (const read of companionConfigReads.values()) read.abort();
     companionConfigReads.clear();
     companionMemoryReads.clear();
@@ -5002,6 +5018,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const unsubScopePurge = cache.onScopePurged((purgedKey) => {
     if (selfPurging || disposed) return;
     cacheReadGeneration++;
+    viewportReads.clear();
     const scope = currentScope();
     if (purgedKey === "*" || (scope && cacheScopeKey(scope) === purgedKey)) {
       cancelDeferredReads();
@@ -5846,30 +5863,33 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   function canPrefetchCompanionMessages(intent: "hover" | "commit") {
     if (disposed || state.connection !== "live" || isBrowserOffline()) return false;
     if (globalThis.document?.visibilityState === "hidden") return false;
-    if (intent === "commit") return true;
-    const link = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
-    return !link?.saveData && resolveProfile() !== "constrained";
+    return canPrefetchConversation(intent);
   }
 
-  function prefetchCompanionMessages(companionId: string, intent: "hover" | "commit" = "hover") {
-    if (!canPrefetchCompanionMessages(intent) || companionObserved(companionId)) return Promise.resolve();
-
+  function companionBusy(companionId: string) {
     // A speculative read must never compete with a live turn, permission answer,
     // queued outbox item, or a transcript whose scroll window is being preserved.
     const turns = state.companionTurns?.[companionId] ?? [];
-    if (
+    return (
       turns.some((turn) => turn.status === "running" || turn.status === "queued") ||
       (state.companionPermissions?.[companionId]?.length ?? 0) > 0 ||
       (state.companionOutbox?.[companionId]?.length ?? 0) > 0 ||
-      companionScrollAnchors.has(companionId)
-    )
+      companionScrollAnchors.has(companionId) ||
+      !!state.companionConversations?.[companionId]?.hasNewer
+    );
+  }
+
+  function prefetchCompanionMessages(companionId: string, intent: "hover" | "commit" = "hover") {
+    if (!canPrefetchCompanionMessages(intent) || companionObserved(companionId) || companionBusy(companionId))
       return Promise.resolve();
 
     const pending = companionLoading.get(companionId);
     if (pending) {
       // Matter-scoped reads belong to the selected Talk target. Let that read
       // finish and wait for the normal visible hook to validate it.
-      return pending.matterId === null ? pending.done : Promise.resolve();
+      if (pending.matterId !== null) return Promise.resolve();
+      if (intent === "commit") promoteRead(pending);
+      return pending.done;
     }
 
     const current = state.companionConversations?.[companionId];
@@ -5884,15 +5904,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       !dirtyCompanionConversations.has(companionId)
     )
       return Promise.resolve();
-    if (companionMessagePrefetches.size >= MAX_COMPANION_TAIL_PREFETCHES) return Promise.resolve();
-
-    const read = loadCompanionMessages(companionId, { silent: true });
-    companionMessagePrefetches.add(companionId);
-    void read.then(
-      () => companionMessagePrefetches.delete(companionId),
-      () => companionMessagePrefetches.delete(companionId),
-    );
-    return read;
+    const prefetch = intent !== "commit";
+    if (
+      prefetch &&
+      [...companionLoading.values()].filter((read) => read.prefetch).length >= MAX_COMPANION_TAIL_PREFETCHES
+    )
+      return Promise.resolve();
+    return loadCompanionMessages(companionId, { silent: true, prefetch });
   }
 
   function revalidateObservedCompanionMessages(foreground = false) {
@@ -6100,6 +6118,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (sameTree && !isResync && snap.seq < state.seq) return;
       const skippedEvents = sameTree && state.host != null && (isResync || state.seq !== snap.seq);
       cacheReadGeneration++;
+      viewportReads.clear();
       showingCachedCompanions = false;
       cancelDeferredReads();
       if (!sameTree || !snap.deferredSlices) hydratedGroups.clear();
@@ -7065,6 +7084,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             for (const read of loading.values()) {
               if (read.prefetch) read.cancel();
             }
+            for (const [id, read] of companionLoading) {
+              if (!read.prefetch) continue;
+              read.controller.abort();
+              companionLoading.delete(id);
+            }
           }
           signal.removeEventListener("abort", onParentAbort);
           streamAttempt.abort();
@@ -7141,6 +7165,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
+  function promoteRead(read: { prefetch: boolean; controller: AbortController; wakePrefetch?: () => void }) {
+    if (!read.prefetch) return;
+    read.prefetch = false;
+    read.wakePrefetch?.();
+    client.promoteConversationRead?.(read.controller.signal);
+  }
+
   function canPrefetchConversation(intent?: "commit" | "hover") {
     if (disposed || state.connection !== "live") return false;
     // Pointer-down commit-intent prefetch always runs (even on Relay/constrained) because the user
@@ -7149,6 +7180,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const link = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
     return (
       globalThis.document?.visibilityState !== "hidden" &&
+      !isBrowserOffline() &&
+      lowBandwidthMode !== "on" &&
       !link?.saveData &&
       resolveProfile() !== "constrained" &&
       !client.isRelayMetered?.()
@@ -7189,7 +7222,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           cache.peekConversation(scope, agentId)
         )
           return Promise.resolve();
-        return cache.getConversation(scope, agentId).then(
+        return readLocalTail(scope, agentId, true).then(
           () => {},
           () => {},
         );
@@ -7198,6 +7231,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const existing = state.conversations[agentId];
       if (
         existing &&
+        !(prefetchIntent === "commit" && (loading.has(agentId) || existing.cached)) &&
         (existing.status === "ready" || (existing.status === "loading" && prefetchIntent !== "commit")) &&
         !dirtyConversations.has(agentId)
       ) {
@@ -7223,17 +7257,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       pending.cancel();
       pending = undefined;
     }
-    convLastAccess.set(agentId, startedAt);
+    if (!isSpeculativePrefetch) convLastAccess.set(agentId, startedAt);
     if (
       pending &&
       (forceTail ? pending.forceTail : requestedTurn === undefined || pending.aroundTurn === requestedTurn)
     ) {
       pending.silent &&= silent;
       pending.foreground ||= foreground;
-      if (!isSpeculativePrefetch && pending.prefetch) {
-        pending.prefetch = false;
-        pending.wakePrefetch?.();
-      }
+      if (!isSpeculativePrefetch) promoteRead(pending);
       return pending.done;
     }
     if (isSpeculativePrefetch) {
@@ -7338,7 +7369,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         if (canHydrateTail && !memoryTail && scope) {
           const restoring = silent && !isPrefetch && state.connection === "connecting" && !isBrowserOffline();
           const budget = restoring ? STARTUP_CONVERSATION_CACHE_WAIT_MS : CONVERSATION_CACHE_WAIT_MS;
-          const disk = cache.getConversation(scope, agentId).then((cached) => {
+          const disk = readLocalTail(scope, agentId).then((cached) => {
             // A timed-out lookup can still supply a cursor while the route is opening.
             cacheMiss = cached === null;
             return cached;
@@ -7557,14 +7588,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             invalidate(err.message);
             return;
           }
+          if (read.prefetch) return read.cancel();
           const latest = state.conversations[agentId];
-          if (
-            requestedTurn === undefined &&
-            read.silent &&
-            !read.prefetch &&
-            !forceTail &&
-            isTransientHostReadError(err)
-          ) {
+          if (requestedTurn === undefined && read.silent && !forceTail && isTransientHostReadError(err)) {
             const warm = latest?.status === "ready";
             const recovering =
               state.connection === "reconnecting" || (state.connection === "connecting" && isRemoteOrNonLoopback());
@@ -7587,7 +7613,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           releaseInteractive?.();
         }
         if (loading.get(agentId)?.controller === controller) loading.delete(agentId);
-        convLastAccess.set(agentId, Date.now());
+        // A guessed visit never displaces a recent reader in the in-memory LRU.
+        if (!read.prefetch) convLastAccess.set(agentId, Date.now());
         const { state: baseState, hydrated } = hydrateAgentIfMissing(state, hydratedAgent);
         set(
           { ...baseState, conversations: { ...baseState.conversations, [agentId]: next } },
@@ -7648,6 +7675,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       return client.conversation(agentId, {
         beforeTurn: before,
+        ...(prefetchedOlder.has(agentId) ? { prefetch: true } : {}),
         limit: adjacentTurnLimitForProfile(currentProfile),
         maxBytes: conversationPageBytesForProfile(currentProfile, "adjacent"),
         compact: true,
@@ -7696,6 +7724,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       prefetchedOlder.delete(agentId);
       clearTimeout(usable.expiryTimer);
       usable.wakePrefetch?.();
+      if (!usable.settled) client.promoteConversationRead?.(usable.controller.signal);
     } else if (older) discardOlderPrefetch(agentId);
     const flag = older ? "loadingOlder" : "loadingNewer";
     const commitPage = (
@@ -7919,6 +7948,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       matterId?: string | null;
       limit?: number;
       cacheOnly?: boolean;
+      prefetch?: boolean;
       warmTail?: boolean;
     },
   ): Promise<void> {
@@ -7955,6 +7985,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return done;
     }
     if (!forceTail && pending && pending.matterId === (matterId ?? null) && pending.limit === limit) {
+      if (!loadOptions?.prefetch) promoteRead(pending);
       return pending.done;
     }
     const previous = state.companionConversations?.[companionId];
@@ -8049,6 +8080,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         return;
       }
 
+      // An anchor, pending action or active turn may have arrived during
+      // the cache read. A foreground join has already promoted this request.
+      const speculative = companionLoading.get(companionId)?.prefetch;
+      if (speculative && (!canPrefetchCompanionMessages("hover") || companionBusy(companionId))) {
+        companionLoading.delete(companionId);
+        return;
+      }
       const window = getCurCompanionConv();
       if (
         !forceTail &&
@@ -8085,6 +8123,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             : undefined;
         const cold = !forceTail && curBefore?.status !== "ready" && !companionScrollAnchors.has(companionId);
         const page = await client.companion.messages(companionId, {
+          ...(speculative ? { prefetch: true } : {}),
           limit: limit ?? (cold ? companionTailLimit(resolveProfile(), client.baseUrl === "") : 50),
           ...(matterId ? { matterId } : {}),
           ...(companionSinceSeq !== undefined ? { sinceSeq: companionSinceSeq, incremental: true } : {}),
@@ -8196,6 +8235,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           invalidate(err.message);
           return;
         }
+        if (companionLoading.get(companionId)?.prefetch) {
+          // A background miss must not publish an error or schedule foreground retries.
+          companionLoading.delete(companionId);
+          return;
+        }
         const latest = state.companionConversations?.[companionId];
         // Startup can race the first stream. Keep a pending reader or a matching
         // window eligible for catch-up on reconnect or the next observation.
@@ -8277,7 +8321,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     });
     // Register before publishing so a synchronous subscriber can join or replace this read.
-    companionLoading.set(companionId, { controller, done, matterId: matterId ?? null, limit, updates: [] });
+    companionLoading.set(companionId, {
+      controller,
+      done,
+      matterId: matterId ?? null,
+      limit,
+      prefetch: !!loadOptions?.prefetch,
+      updates: [],
+    });
     if (switching || (!forceTail && previous?.status !== "ready")) {
       const memCached = !forceTail && scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
       const hydrated = memCached && hydrateTail(memCached);
@@ -8440,6 +8491,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   function stopInternal(preserveCache: boolean) {
     // Detached offline cache callbacks no longer have a network controller to cancel.
     cacheReadGeneration++;
+    viewportReads.clear();
     resetAllCatchUpRetries();
     cancelDeferredReads();
     abort?.abort();
@@ -9571,9 +9623,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           convLastAccess.set(id, now);
           const newlyFocused = !prevObserved || !prevObserved.has(id);
           if (newlyFocused) {
+            const pending = loading.get(id);
+            if (pending) promoteRead(pending);
             const conv = state.conversations[id];
             const isDirty = dirtyConversations.has(id) || deltaDesyncedConversations.has(id);
-            if (isDirty || (!conv?.hasNewer && prevObserved && conv?.status === "ready" && hasRunningTurn(id, conv))) {
+            if (
+              isDirty ||
+              (!conv?.hasNewer &&
+                conv?.status === "ready" &&
+                (conv.cached || (prevObserved && hasRunningTurn(id, conv))))
+            ) {
               if (state.connection === "live") {
                 void loadConversation(id, { silent: true });
               }

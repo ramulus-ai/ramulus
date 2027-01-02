@@ -21,6 +21,7 @@ import {
   prefetchConversation,
   TerminalView,
   WorktreeDiffView,
+  warmConversationCache,
 } from "../lazy-surfaces.ts";
 import {
   CsvPreview,
@@ -529,24 +530,31 @@ export function prefetchWorkbenchTab(
   void workbenchTabSurface(key)?.preload();
 }
 
-/** Warm up to two neighbors on either side of the focused tab, one at a time.
- * Conversation tails use the bounded background-read path. Leave file contents,
- * preview decoders, grammars and terminal sessions until intent. */
+/** Warm up to eight nearby or recently visited tabs. Start the closest
+ * conversation pair together. File content and decoders wait for intent. */
 export function scheduleAdjacentTabs(host: HostStore, keys: readonly string[]) {
   if (keys.length === 0 || typeof window === "undefined" || isDataSaverEnabled()) return;
   const steps: Array<() => Promise<unknown>> = [];
-  for (const key of keys) {
-    const surface = workbenchTabSurface(key);
-    if (!surface) continue;
-    steps.push(() => {
-      if (keyType(key) === "agent") {
-        const id = keyArg(key);
-        if (id) return prefetchConversation(host, id, "hover");
-      }
-      return surface.preload();
-    });
+  const conversations: string[] = [];
+  const modules = new Set<NonNullable<ReturnType<typeof workbenchTabSurface>>>();
+  for (const key of new Set(keys.slice(0, 8))) {
+    if (keyType(key) === "agent") {
+      const id = keyArg(key);
+      if (id) conversations.push(id);
+    } else {
+      const surface = workbenchTabSurface(key);
+      if (surface) modules.add(surface);
+    }
   }
-  return scheduleIdleSteps(steps);
+  if (conversations.length) {
+    steps.push(() => {
+      for (const id of conversations.slice(4)) void warmConversationCache(host, id);
+      return Promise.all(conversations.slice(0, 2).map((id) => prefetchConversation(host, id, "hover")));
+    });
+    for (const id of conversations.slice(2, 4)) steps.push(() => prefetchConversation(host, id, "hover"));
+  }
+  for (const surface of modules) steps.push(() => surface.preload());
+  return scheduleIdleSteps(steps, undefined, 220);
 }
 
 /** Warm the active surface only. Opening a conversation should not parse the entire file inspector. */
@@ -563,7 +571,7 @@ export function scheduleWorkbenchIdlePrewarm(opts?: { forceInTest?: boolean; fil
   );
 }
 
-export function scheduleIdleSteps(steps: Array<() => Promise<unknown>>, onSkip?: () => void) {
+export function scheduleIdleSteps(steps: Array<() => Promise<unknown>>, onSkip?: () => void, delayMs = 600) {
   let cancelled = false;
   let timer: number | undefined;
   let idle: number | undefined;
@@ -578,7 +586,7 @@ export function scheduleIdleSteps(steps: Array<() => Promise<unknown>>, onSkip?:
       if (typeof window.requestIdleCallback === "function") {
         idle = window.requestIdleCallback(runNext, { timeout: 1500 });
       } else runNext();
-    }, 600);
+    }, delayMs);
   };
   const runNext = () => {
     if (cancelled) return;

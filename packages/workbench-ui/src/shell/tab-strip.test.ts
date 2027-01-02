@@ -1,6 +1,16 @@
 import { expect, it } from "vitest";
 import { createUiStore } from "../state/ui-store.ts";
-import { tabInsertionAt } from "./tab-strip.ts";
+import { tabInsertionAt, tabWarmOrder } from "./tab-strip.ts";
+
+it("warms nearby tabs and a recent distant conversation without retaining closed ones", () => {
+  const open = Array.from("abcdefghij", (id) => `agent:${id}`);
+  const far = tabWarmOrder(open, 9, ["agent:closed"]);
+  const next = tabWarmOrder(open, 2, far.recent);
+  expect(next.keys).toEqual(Array.from("dbjeafgh", (id) => `agent:${id}`));
+  expect(next.recent).toEqual(["agent:c", "agent:j"]);
+  expect(tabWarmOrder(open.slice(0, 5), 1, next.recent).keys).toEqual(["agent:c", "agent:a", "agent:d", "agent:e"]);
+  expect(tabWarmOrder(open, 0).keys).toEqual(["agent:b", "agent:c"]);
+});
 
 it("keeps the tab row limit across reloads and falls back for missing or invalid saved values", () => {
   const key = "test.tab-strip.rows";

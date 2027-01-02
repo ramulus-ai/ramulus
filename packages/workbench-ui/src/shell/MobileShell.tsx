@@ -122,9 +122,10 @@ import { MobileHostLabel } from "../workbench/HostChip.tsx";
 import { openWorkspaceIdentityDialog } from "../workbench/IdentityPickerDialog.tsx";
 import { agentKey, keyArg, keyType, termKey } from "../workbench/keys.ts";
 import { attentionKey, stateKey, useAgentLabel } from "../workbench/labels.ts";
-import { NewAgentDraft, prefetchConversation } from "../workbench/lazy-surfaces.ts";
+import { NewAgentDraft, prepareConversationPress } from "../workbench/lazy-surfaces.ts";
 import { sidebarAgentWorktrees, summarizeOwnedSessions } from "../workbench/model/agent-ownership.ts";
 import { localizePermissionOption, pendingApprovalText } from "../workbench/model/approval-guidance.ts";
+import { observeConversationRows } from "../workbench/model/conversation-preload.ts";
 import { sameCrumbName } from "../workbench/model/crumb.ts";
 import { isDataSaverEnabled } from "../workbench/model/file-preload.ts";
 import {
@@ -1818,7 +1819,7 @@ function MobileTabRow({
         onPointerDown={(e) => {
           if ((e.target as Element | null)?.closest(".mob-tab-act, .mob-tab-x")) return;
           if (!current && e.button === 0 && !e.ctrlKey && (e.target as Element).closest(".mob-tab-main")) {
-            if (agent && !agent.archived) void prefetchConversation(api.host, agent.id, "commit");
+            if (agent && !agent.archived) void prepareConversationPress(api.host, agent.id, e.pointerType);
             else tabs.prefetch?.(api.host, tabKey, "surface");
           }
           longPress.onPointerDown(e);
@@ -1989,7 +1990,7 @@ function MobileSubAgentRow({
       {...subMenu}
       onPointerDown={(e) => {
         if (!sub.archived && e.button === 0 && !e.ctrlKey) {
-          void prefetchConversation(api.host, sub.id, "commit");
+          void prepareConversationPress(api.host, sub.id, e.pointerType);
         }
         subMenu.onPointerDown(e);
       }}
@@ -2878,112 +2879,13 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const showWelcomeBanner = !onboarded && !welcomeDismissed && !isNoHostEmpty && !isDemoActive;
   const showFab = !isNoHostEmpty && (workspaces.length > 0 || !conn.isDegraded);
 
-  // Warm a bounded set of visible conversation tails in the background. The Client SDK keeps
-  // this speculative work behind its connection/data-saver checks and bounded read budget. A
-  // pointer-down still upgrades the chosen card immediately when it is not ready yet.
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   useSidebarScroll(hubScrollRef, activeWsId ?? "*", `${view}:${status}`, "", !peeking);
-  const mobileWarmupRef = useRef<{ key: string; ids: readonly string[] } | null>(null);
-  const prefetchMobileConversation = useCallback(
-    (agentId: string) => {
-      if (peeking || conn.phase !== "live" || document.visibilityState === "hidden") return;
-      const agent = allAgentsById.get(agentId);
-      if (!agent || agent.archived) return;
-      void prefetchConversation(api.host, agentId, "hover");
-    },
-    [allAgentsById, api.host, conn.phase, peeking],
-  );
   useEffect(() => {
-    if (peeking || conn.phase !== "live" || visible.length === 0) return;
-    // In a tree, warm the first displayed rows in branch order, skipping collapsed groups.
-    const candidates: string[] = [];
-    if (disclosures && !activeWsId && hubScrollRef.current) {
-      for (const card of hubScrollRef.current.querySelectorAll<HTMLElement>("[data-mobile-agent-id]")) {
-        const id = card.dataset.mobileAgentId;
-        if (id && !card.closest("[inert]") && !allAgentsById.get(id)?.archived) candidates.push(id);
-        if (candidates.length === 4) break;
-      }
-    } else {
-      for (const agent of visible) {
-        if (!agent.archived) candidates.push(agent.id);
-        if (candidates.length === 4) break;
-      }
-    }
-    if (candidates.length === 0) return;
-    const key = `${activeWsId ?? "*"}|${candidates.join(",")}`;
-    if (mobileWarmupRef.current?.key === key) return;
-    mobileWarmupRef.current = { key, ids: candidates };
-    let started = false;
-    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-      timer = null;
-      if (document.visibilityState === "hidden") return;
-      const requestIdle = (
-        globalThis as {
-          requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
-          cancelIdleCallback?: (id: number) => void;
-        }
-      ).requestIdleCallback;
-      if (typeof requestIdle === "function") {
-        idleId = requestIdle(
-          () => {
-            idleId = null;
-            started = true;
-            for (const agentId of candidates) prefetchMobileConversation(agentId);
-          },
-          { timeout: 450 },
-        );
-      } else {
-        started = true;
-        for (const agentId of candidates) prefetchMobileConversation(agentId);
-      }
-    }, 80);
-    let idleId: number | null = null;
-    return () => {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-      if (idleId !== null) {
-        (globalThis as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleId);
-        idleId = null;
-      }
-      if (!started && mobileWarmupRef.current?.key === key) mobileWarmupRef.current = null;
-    };
-  }, [activeWsId, allAgentsById, conn.phase, disclosures, peeking, prefetchMobileConversation, visible]);
-
-  // Keep a rolling window of nearby tails while scrolling through a long Hub.
-  useEffect(() => {
-    if (
-      peeking ||
-      conn.phase !== "live" ||
-      visible.length === 0 ||
-      !hubScrollRef.current ||
-      typeof IntersectionObserver === "undefined"
-    )
-      return;
     const root = hubScrollRef.current;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (document.visibilityState === "hidden") return;
-        const warmupIds = new Set(mobileWarmupRef.current?.ids ?? []);
-        const nearby = entries
-          .filter(
-            (entry) =>
-              entry.isIntersecting && !warmupIds.has((entry.target as HTMLElement).dataset.mobileAgentId ?? ""),
-          )
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)
-          .slice(0, 2);
-        for (const entry of nearby) {
-          const agentId = (entry.target as HTMLElement).dataset.mobileAgentId;
-          if (agentId) prefetchMobileConversation(agentId);
-        }
-      },
-      { root, rootMargin: "420px 0px" },
-    );
-    for (const card of root.querySelectorAll<HTMLElement>("[data-mobile-agent-id]")) {
-      // Closing branches stay mounted until the disclosure animation settles.
-      if (!disclosures || !card.closest("[inert]")) observer.observe(card);
-    }
-    return () => observer.disconnect();
-  }, [conn.phase, peeking, prefetchMobileConversation, visible, disclosures]);
+    if (!root || peeking || conn.phase !== "live") return;
+    return observeConversationRows(api.host, root, allAgentsById, true);
+  }, [allAgentsById, api.host, conn.phase, peeking]);
 
   const refreshHub = useCallback(async () => {
     if (conn.phase === "no_host") return;

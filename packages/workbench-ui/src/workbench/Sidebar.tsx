@@ -110,6 +110,7 @@ import {
   sidebarAgentWorktrees,
   summarizeOwnedSessions,
 } from "./model/agent-ownership.ts";
+import { observeConversationRows } from "./model/conversation-preload.ts";
 import { orderProjectWorkspaces, pickDefaultWorkspaceForProject } from "./model/draft-targets.ts";
 import { type PendingFork, usePendingForks } from "./model/pending-forks.ts";
 import {
@@ -1014,66 +1015,10 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   const visible = !useTabHidden();
   useSidebarScroll(scrollRef, "workbench", `${view}:${status}`, q, visible);
 
-  // Mouse hover and pointer-down cover the common desktop path. Warm the first
-  // few rows as well so keyboard navigation and a fast click do not begin the
-  // conversation read only after the tab is selected. The observer is bounded
-  // to the nearby rows and the Client SDK owns the global speculative budget.
   useEffect(() => {
-    if (!visible || connection !== "live" || typeof IntersectionObserver === "undefined") return;
     const root = scrollRef.current;
-    if (!root) return;
-    const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (document.visibilityState === "hidden") return;
-        const candidates = entries
-          .filter((entry) => entry.isIntersecting)
-          .map((entry) => {
-            const row = entry.target as HTMLElement;
-            const node = row.dataset.node ?? "";
-            return { row, agentId: node.startsWith("a:") ? node.slice(2) : "", top: entry.boundingClientRect.top };
-          })
-          .filter(({ row, agentId }) => {
-            const agent = agentId ? agentsById.get(agentId) : undefined;
-            return Boolean(
-              agent &&
-                !agent.archived &&
-                row.isConnected &&
-                !row.hasAttribute("aria-current") &&
-                !row.closest("[inert]"),
-            );
-          })
-          .sort((a, b) => a.top - b.top)
-          .slice(0, 2);
-        for (const { agentId } of candidates) void prefetchConversation(api.host, agentId, "hover");
-      },
-      { root, rootMargin: "240px 0px" },
-    );
-    const observeRow = (row: HTMLElement) => {
-      const agentId = row.dataset.node?.slice(2);
-      if (!agentId || agentsById.get(agentId)?.archived || row.closest("[inert]")) return;
-      observer.observe(row);
-    };
-    const observeRows = (scope: ParentNode) => {
-      if (scope instanceof HTMLElement && scope.matches('.row[data-node^="a:"]')) observeRow(scope);
-      for (const row of scope.querySelectorAll<HTMLElement>('.row[data-node^="a:"]')) observeRow(row);
-    };
-    observeRows(root);
-    const mutations =
-      typeof MutationObserver === "undefined"
-        ? null
-        : new MutationObserver((records) => {
-            for (const record of records) {
-              for (const node of record.addedNodes) {
-                if (node instanceof HTMLElement) observeRows(node);
-              }
-            }
-          });
-    mutations?.observe(root, { childList: true, subtree: true });
-    return () => {
-      mutations?.disconnect();
-      observer.disconnect();
-    };
+    if (!root || !visible || connection !== "live") return;
+    return observeConversationRows(api.host, root, new Map(agents.map((agent) => [agent.id, agent])), false);
   }, [agents, api.host, connection, visible]);
 
   const hasCustomOrder = useMemo(() => hasCustomSidebarOrder(sidebarOrder, view), [sidebarOrder, view]);

@@ -28,7 +28,7 @@ export function prefetchCompanionTab(
   const surface = preloadSurface(key).catch(() => undefined);
   if (priority !== "surface" && keyType(key) === "companion-talk") {
     const companionId = companionIdOfTabKey(key);
-    if (companionId) prefetchCompanionTalk(host, companionId, priority);
+    if (companionId) void prefetchCompanionTalk(host, companionId, priority);
   }
   return surface;
 }
@@ -41,9 +41,14 @@ export function scheduleAdjacentCompanionTabs(
 ): (() => void) | undefined {
   if (keys.length === 0 || typeof window === "undefined" || isDataSaverEnabled()) return undefined;
   return scheduleIdleSteps(
-    keys.map(
-      (key) => () =>
-        prefetchCompanionTab(host, key, keyType(key) === "companion-talk" ? "hover" : "surface", preloadSurface),
-    ),
+    // A Talk can prepare its messages while the other panels only need code.
+    [...keys]
+      .sort((a, b) => Number(keyType(b) === "companion-talk") - Number(keyType(a) === "companion-talk"))
+      .map(
+        (key) => () =>
+          prefetchCompanionTab(host, key, keyType(key) === "companion-talk" ? "hover" : "surface", preloadSurface),
+      ),
+    undefined,
+    220,
   );
 }

@@ -13,7 +13,6 @@ import {
   useEffect,
   useInsertionEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -80,7 +79,7 @@ import {
   type TabOffsetSnap,
 } from "./stage-motion.ts";
 import { TAB_DRAG_TYPE } from "./TreeRow.tsx";
-import { revealTab, scrollTabStripAt, tabInsertionAt } from "./tab-strip.ts";
+import { revealTab, scrollTabStripAt, tabInsertionAt, tabWarmOrder } from "./tab-strip.ts";
 import {
   dropTabMention,
   parseTabKeyMention,
@@ -2402,24 +2401,19 @@ const Pane = memo(function Pane(p: {
   const wasSplitRef = useRef(multi);
   const tabRows = useUi((s) => s.prefs.tabRows);
   const tabOrderSig = pane.tabs.join("\0");
-  const adjacentTabKeys = useMemo<readonly string[]>(() => {
-    const seen = new Set<string>();
-    const candidates = [
-      pane.tabs[pane.act + 1],
-      pane.tabs[pane.act - 1],
-      pane.tabs[pane.act + 2],
-      pane.tabs[pane.act - 2],
-    ];
-    return candidates.filter((tab): tab is string => {
-      if (!tab || seen.has(tab) || tab === key) return false;
-      seen.add(tab);
-      return true;
-    });
-  }, [key, pane.act, pane.tabs]);
+  const recentConversations = useRef<string[]>([]);
   useEffect(() => {
-    if (!focused || paneHidden) return;
-    return tabs?.warmAdjacent?.(api.host, adjacentTabKeys);
-  }, [adjacentTabKeys, api.host, focused, paneHidden, tabs]);
+    if (!focused || paneHidden || !tabs?.warmAdjacent) return;
+    // Stable across immutable layout updates. A new navigation cancels the
+    // pending idle steps without discarding data already in the SDK.
+    const order = tabWarmOrder(
+      tabOrderSig.split("\0"),
+      pane.act,
+      dest.id === "workbench" ? recentConversations.current : undefined,
+    );
+    recentConversations.current = order.recent;
+    return tabs.warmAdjacent(api.host, order.keys);
+  }, [api.host, dest.id, focused, pane.act, paneHidden, tabOrderSig, tabs]);
 
   // A mounted FileView revalidates on reveal. Speculative pointer-down
   // reads would mint a second stream ticket even when its source is fresh.

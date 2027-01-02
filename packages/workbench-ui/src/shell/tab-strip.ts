@@ -1,3 +1,23 @@
+/** Keep the closest pair first, then a recent conversation even if it sits
+ * at the other end of the strip. Other destinations only warm neighbors. */
+export function tabWarmOrder(open: readonly string[], active: number, history?: readonly string[]) {
+  const key = open[active];
+  const neighbors = (distance: number) =>
+    [open[active + distance], open[active - distance]].filter((tab): tab is string => !!tab && tab !== key);
+  const first = neighbors(1);
+  const second = neighbors(2);
+  if (!history) return { keys: [...first, ...second], recent: [] };
+  const recent = history.filter((tab) => tab !== key && open.includes(tab));
+  const candidates = new Set([...first, ...recent.slice(0, 1), ...second, ...recent]);
+  for (let distance = 3; distance < open.length && candidates.size < 8; distance++) {
+    for (const tab of neighbors(distance)) {
+      if (tab.startsWith("agent:")) candidates.add(tab);
+    }
+  }
+  if (key?.startsWith("agent:")) recent.unshift(key);
+  return { keys: [...candidates].slice(0, 8), recent: recent.slice(0, 8) };
+}
+
 /** Resolve both the insertion index and the visible end of its row (which may wrap before the next tab). */
 export function tabInsertionAt(strip: HTMLElement, x: number, y: number) {
   const tabs = Array.from(strip.querySelectorAll<HTMLElement>(".tab"));

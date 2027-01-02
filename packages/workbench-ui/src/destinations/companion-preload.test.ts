@@ -35,7 +35,7 @@ describe("Companion tab preloading", () => {
     expect(host.prefetchCompanionMessages).not.toHaveBeenCalled();
   });
 
-  it("warms nearby Companion tabs serially and only reads Talk tabs", async () => {
+  it("prioritizes Talk tails while preparing other panels as code only", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("requestIdleCallback", undefined);
     vi.spyOn(document, "hidden", "get").mockReturnValue(false);
@@ -48,17 +48,17 @@ describe("Companion tab preloading", () => {
       preload,
     );
 
-    await vi.advanceTimersByTimeAsync(600);
+    await vi.advanceTimersByTimeAsync(220);
     expect(preload).toHaveBeenCalledTimes(1);
     expect(host.prefetchCompanionMessages).toHaveBeenCalledWith("companion-a", "hover");
 
-    await vi.advanceTimersByTimeAsync(600);
+    await vi.advanceTimersByTimeAsync(220);
     expect(preload).toHaveBeenCalledTimes(2);
-    expect(host.prefetchCompanionMessages).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(600);
-    expect(preload).toHaveBeenCalledTimes(3);
     expect(host.prefetchCompanionMessages).toHaveBeenCalledWith("companion-b", "hover");
+
+    await vi.advanceTimersByTimeAsync(220);
+    expect(preload).toHaveBeenNthCalledWith(3, "companion-matters:companion-a");
+    expect(host.prefetchCompanionMessages).toHaveBeenCalledTimes(2);
     cancel?.();
   });
 

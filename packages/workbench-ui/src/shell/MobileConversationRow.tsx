@@ -6,7 +6,7 @@ import type { ConversationSummary } from "../model/tree.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { openListedTab } from "../workbench/actions.tsx";
-import { prefetchConversation } from "../workbench/lazy-surfaces.ts";
+import { prepareConversationPress } from "../workbench/lazy-surfaces.ts";
 import { useShell } from "./context.ts";
 import { triggerHaptic } from "./environment.ts";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
@@ -159,7 +159,7 @@ export function MobileConversationCard({
             onKeyDown={(e) => openKeyboardMenu(e, openAgentMenu)}
             onPointerDown={(e) => {
               if (agentId && !archived && e.button === 0 && !e.ctrlKey) {
-                void prefetchConversation(api.host, agentId, "commit");
+                void prepareConversationPress(api.host, agentId, e.pointerType);
               }
             }}
             onClick={() => {

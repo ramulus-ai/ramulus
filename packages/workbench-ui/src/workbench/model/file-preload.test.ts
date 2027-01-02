@@ -80,44 +80,7 @@ describe("file-preload engine & frame-0 hydration", () => {
     expect(diff).not.toHaveBeenCalled();
   });
 
-  it("warms adjacent code and saved tails, stopping on navigation or data saver", async () => {
-    vi.useFakeTimers();
-    vi.stubGlobal("requestIdleCallback", undefined);
-    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
-    const client = createFixtureClient({ script: false });
-    const host = createHostStore(client);
-    const load = vi.spyOn(host, "loadConversation").mockResolvedValue();
-    const view = vi.spyOn(Conversation, "preload").mockResolvedValue();
-    const file = vi.spyOn(FileView, "preload").mockResolvedValue();
-    const read = vi.spyOn(client, "readFile");
-    const source = vi.spyOn(SourcePreview, "preload").mockResolvedValue();
-    try {
-      const cancel = scheduleAdjacentTabs(host, ["agent:a", "file:w-main:code.ts"]);
-      await vi.advanceTimersByTimeAsync(599);
-      expect(load).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
-      expect(view).toHaveBeenCalledOnce();
-      expect(load).toHaveBeenCalledWith("a", { silent: true, prefetch: true, intent: "hover" });
-      cancel?.();
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(file).not.toHaveBeenCalled();
-
-      scheduleAdjacentTabs(host, ["file:w-main:code.ts", "agent:b"]);
-      await vi.advanceTimersByTimeAsync(600);
-      expect(file).toHaveBeenCalledOnce();
-      expect(read).not.toHaveBeenCalled();
-      expect(source).not.toHaveBeenCalled();
-      vi.stubGlobal("navigator", { connection: { saveData: true } });
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(load).toHaveBeenCalledOnce();
-      expect(scheduleAdjacentTabs(host, ["agent:c"])).toBeUndefined();
-    } finally {
-      host.stop();
-      client.dispose();
-    }
-  });
-
-  it("warms four nearby tabs serially instead of issuing a burst", async () => {
+  it("warms the closest pair together, then staggered tails and local-only distant tabs", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("requestIdleCallback", undefined);
     vi.spyOn(document, "hidden", "get").mockReturnValue(false);
@@ -125,18 +88,55 @@ describe("file-preload engine & frame-0 hydration", () => {
     const host = createHostStore(client);
     const load = vi.spyOn(host, "loadConversation").mockResolvedValue();
     vi.spyOn(Conversation, "preload").mockResolvedValue();
+    const ids = (intent: string) => load.mock.calls.filter(([, opts]) => opts?.intent === intent).map(([id]) => id);
     try {
-      scheduleAdjacentTabs(host, ["agent:a", "agent:b", "agent:c", "agent:d"]);
-      await vi.advanceTimersByTimeAsync(600);
-      expect(load).toHaveBeenCalledTimes(1);
-      expect(load).toHaveBeenNthCalledWith(1, "a", { silent: true, prefetch: true, intent: "hover" });
-      await vi.advanceTimersByTimeAsync(600);
-      expect(load).toHaveBeenCalledTimes(2);
-      expect(load).toHaveBeenNthCalledWith(2, "b", { silent: true, prefetch: true, intent: "hover" });
-      await vi.advanceTimersByTimeAsync(1200);
-      expect(load).toHaveBeenCalledTimes(4);
-      expect(load).toHaveBeenNthCalledWith(3, "c", { silent: true, prefetch: true, intent: "hover" });
-      expect(load).toHaveBeenNthCalledWith(4, "d", { silent: true, prefetch: true, intent: "hover" });
+      scheduleAdjacentTabs(
+        host,
+        Array.from("abcdefghij", (id) => `agent:${id}`),
+      );
+      await vi.advanceTimersByTimeAsync(219);
+      expect(load).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ids("hover")).toEqual(["a", "b"]);
+      expect(ids("viewport")).toEqual(["e", "f", "g", "h"]);
+      await vi.advanceTimersByTimeAsync(220);
+      expect(ids("hover")).toEqual(["a", "b", "c"]);
+      await vi.advanceTimersByTimeAsync(220);
+      expect(ids("hover")).toEqual(["a", "b", "c", "d"]);
+      expect(load).toHaveBeenCalledTimes(8);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("cancels stale neighbors, deduplicates file modules and stops on data saver", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const client = createFixtureClient({ script: false });
+    const host = createHostStore(client);
+    const load = vi.spyOn(host, "loadConversation").mockResolvedValue();
+    vi.spyOn(Conversation, "preload").mockResolvedValue();
+    const file = vi.spyOn(FileView, "preload").mockResolvedValue();
+    const read = vi.spyOn(client, "readFile");
+    const source = vi.spyOn(SourcePreview, "preload").mockResolvedValue();
+    try {
+      const cancel = scheduleAdjacentTabs(host, ["agent:a", "file:w-main:code.ts"]);
+      await vi.advanceTimersByTimeAsync(220);
+      cancel?.();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(file).not.toHaveBeenCalled();
+      scheduleAdjacentTabs(host, ["file:w-main:code.ts", "file:w-main:other.ts"]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(file).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+      expect(source).not.toHaveBeenCalled();
+      scheduleAdjacentTabs(host, ["agent:b"]);
+      vi.stubGlobal("navigator", { connection: { saveData: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(load).toHaveBeenCalledOnce();
+      expect(scheduleAdjacentTabs(host, ["agent:c"])).toBeUndefined();
     } finally {
       host.stop();
       client.dispose();
