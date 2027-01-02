@@ -964,6 +964,11 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     const l0 = buildL0Bootstrap({
       scenario: "companion",
       companionRole: "main",
+      skills: ["ramulus-companion-main", "ramulus-browser", "ramulus-genui", "ramulus-plugin"].map((name) => ({
+        name,
+        source: "builtin",
+        description: "",
+      })),
       envContext: {
         hostName: "Development workstation",
         workspaceName: "Companion workspace for monthly reports",
@@ -1009,6 +1014,15 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(l0).toContain("companion publish receipt --id <opId>");
     expect(l0).toContain("ramulus-browser");
     expect(l0).toContain("Visual replies (GenUI");
+    expect(l0).toContain('"$RAMULUS_CLI_BIN" plugin tools --workspace <id> --json');
+    expect(l0).toContain("plugin capabilities");
+  });
+
+  it("avoids Companion plugin advice when the built-in guide is disabled or replaced", () => {
+    for (const skills of [[], [{ name: "ramulus-plugin", source: "library", description: "" }]]) {
+      const l0 = buildL0Bootstrap({ scenario: "companion", companionRole: "main", skills });
+      expect(l0).not.toContain("plugin tools");
+    }
   });
 
   it("isolates ramulus-companion-main, ramulus-companion-worker, and ramulus-companion-delegate by Companion role and splits runtimeRevision from memoryRevision", () => {
@@ -1031,6 +1045,10 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(mainRes.summary.guidanceScenario).toBe("companion");
     expect(mainRes.summary.systemRouter).toBe(true);
     expect(mainRes.adoption.l0Bootstrap).toContain("ramulus-companion-main");
+    expect(mainRes.adoption.l0Bootstrap).toContain("ramulus-plugin");
+    expect(mainRes.adoption.l0Bootstrap).toContain("workspace list --json");
+    expect(mainRes.adoption.l0Bootstrap).toContain("plugin tools --workspace <id> --json");
+    expect(mainRes.adoption.l0Bootstrap).toContain("receipt get <command-id> --json");
     expect(mainSkills).toContain("ramulus-companion-main");
     const mainGuide = mainRes.adoption.skills.find((s) => s.name === "ramulus-companion-main")?.text;
     expect(mainGuide).toContain("Compare two small reports yourself");
@@ -1086,6 +1104,9 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     });
     expect(workerRes.adoption.guidanceScenario).toBe("companion");
     expect(workerRes.adoption.l0Bootstrap).toContain("ramulus-companion-worker");
+    expect(workerRes.adoption.l0Bootstrap).toContain("plugin tools --workspace <id> --json");
+    expect(workerRes.adoption.l0Bootstrap).toContain("assigned `workspaceRef` only");
+    expect(workerRes.adoption.l0Bootstrap).toContain("Never invoke or edit");
     expect(workerRes.adoption.l0Bootstrap).toContain('"$RAMULUS_CLI_BIN" companion turn context --json');
     expect(workerRes.adoption.l0Bootstrap).toContain("Never delegate or reply to users");
     expect(workerRes.adoption.l0Bootstrap).toContain("ramulus-env/.skills/ramulus-companion-worker/SKILL.md");
@@ -1113,6 +1134,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     });
     expect(delegateRes.adoption.guidanceScenario).toBe("companion");
     expect(delegateRes.adoption.l0Bootstrap).toContain("ramulus-companion-delegate");
+    expect(delegateRes.adoption.l0Bootstrap).not.toContain("plugin tools");
     expect(delegateRes.adoption.l0Bootstrap).toContain("companion delegate report --status");
     expect(delegateRes.adoption.l0Bootstrap).toContain('"$RAMULUS_CLI_BIN" companion turn context --json');
     expect(delegateRes.adoption.l0Bootstrap).not.toContain("companion worker report");

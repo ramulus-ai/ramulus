@@ -16,6 +16,7 @@ import {
 } from "@ramulus/i18n/runtime";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { choosePluginWorkspace, useCompanionPluginWorkspace } from "../companion/plugin-workspace.ts";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
@@ -80,6 +81,7 @@ import { getInputModality, triggerHaptic, useDeviceEnvironment } from "./environ
 import type { PaletteItem } from "./types.ts";
 
 interface PaletteEntry extends PaletteItem {
+  keepOpen?: boolean;
   shared?: boolean;
   filePath?: string;
   reference?: ResolvedRamulusEntity;
@@ -128,14 +130,18 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
   const railVisible = useUi((s) => s.prefs.rail.visible);
   const palettePaneId = useUi((s) => s.palettePaneId);
   const cloudAcct = useCloudAccountState();
-  const focusKey = useUi((ui) => {
-    if (ui.dest !== "workbench") return null;
+  const companionId = useUi((ui) =>
+    ui.dest === "companion" && mode === "command" ? api.scope(ui, "companion").slice("companion@".length) : null,
+  );
+  const paneKey = useUi((ui) => {
+    if (ui.dest !== "workbench" && !companionId) return null;
     if (palettePaneId) {
-      const p = findPane(api.group(ui, "workbench"), palettePaneId);
+      const p = findPane(api.group(ui, ui.dest), palettePaneId);
       return p ? (p.tabs[p.act] ?? null) : api.activeKey();
     }
     return api.activeKey();
   });
+  const focusKey = companionId ? null : paneKey;
   const shared = !!focusKey?.startsWith("team:");
   const source = useTeamSource(focusKey);
   const { workspace } = teamTarget(focusKey);
@@ -146,7 +152,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const ui = api.ui.getState();
     return (focusKey && dest.tabs?.wsOf?.(focusKey, s, ui)) || ui.ws;
   });
-  const pluginWs = usePluginCommandWorkspace(ws || null);
+  const companionPlugins = useCompanionPluginWorkspace(api, companionId, paneKey);
+  const pluginWs = usePluginCommandWorkspace(ws || null, companionPlugins?.current?.ws.id);
   const { target: pluginTarget, data: plugins, offline: pluginOffline } = usePluginList(pluginWs);
   const activeAgent = useMemo(() => {
     if (!focusKey || !focusKey.startsWith("agent:")) return null;
@@ -420,7 +427,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         });
       }
     }
-    const common: PaletteItem[] = [
+    const common: PaletteEntry[] = [
       ...windowCommands(api, windowList),
       ...activeConversationCommands,
       {
@@ -700,15 +707,36 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         },
       },
     ];
+    if (companionPlugins && (!companionPlugins.current || companionPlugins.candidates.length > 1)) {
+      common.unshift({
+        group: "palette.groupCommands",
+        label: [
+          t("library.section.plugins"),
+          t(companionPlugins.current ? "draft.changeWs" : "draft.target.wsTitle"),
+        ].join(" · "),
+        sub: companionPlugins.current?.ws.name ?? t("rail.companion"),
+        icon: "puzzle",
+        keepOpen: true,
+        run: () => {
+          if (input.current)
+            choosePluginWorkspace(api, input.current, companionPlugins, () => {
+              setQuery({ scope: null, text: t("library.section.plugins") });
+              setSel(0);
+            });
+        },
+      });
+    }
     if (pluginWs && pluginTarget && plugins && !pluginOffline) {
       const revision = plugins.safeMode?.revision;
-      if (!storeBuild) {
+      const current = companionPlugins?.current;
+      const subtitle = (label: string) => (current ? `${current.ws.name} · ${label}` : label);
+      if (!storeBuild && !current?.readOnly) {
         for (const { item: plugin, actionId } of textActions(pluginTarget, plugins)) {
           const label = pluginTitle(t, plugin.origin, plugin.title);
           common.push({
             group: "palette.groupCommands",
             label,
-            sub: textActionLabel(t, plugin, actionId),
+            sub: subtitle(textActionLabel(t, plugin, actionId)),
             searchText: [t("library.section.plugins"), plugin.installationId, plugin.digest, actionId].join(" "),
             icon: "puzzle",
             run: () =>
@@ -719,6 +747,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
       for (const plugin of plugins.items) {
         if (
           plugin.status !== "active" ||
+          (current?.readOnly && plugin.origin !== "builtin") ||
           plugin.summaryOnly ||
           plugin.unavailable ||
           (plugins.safeMode?.enabled && plugin.origin !== "builtin")
@@ -734,8 +763,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         common.push({
           group: "palette.groupCommands",
           label,
-          sub: `${t(tab ? "plugins.openTab" : "library.section.plugins")} · ${pluginSourceLabel(t, plugin)}`,
-          searchText: [plugin.installationId, plugin.digest, ...plugin.actions].join(" "),
+          sub: subtitle(`${t(tab ? "plugins.openTab" : "library.section.plugins")} · ${pluginSourceLabel(t, plugin)}`),
+          searchText: [t("library.section.plugins"), plugin.installationId, plugin.digest, ...plugin.actions].join(" "),
           icon: "sparkles",
           run: () =>
             !storeBuild && tab
@@ -883,6 +912,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     appearance,
     ws,
     destCommands,
+    companionPlugins,
     pluginWs,
     plugins,
     pluginTarget,
@@ -1039,7 +1069,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const x = shown[i];
     if (!x) return;
     triggerHaptic(api.platform, api.ui, "selection");
-    close();
+    if (!x.keepOpen) close();
     x.run(beside);
   };
   let lastGroup = "";

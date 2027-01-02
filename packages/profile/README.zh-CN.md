@@ -65,6 +65,8 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 
 Host 可以在普通 Agent 回合前追加一条有界且仅存于当前回合的插件动作提示。提示来自该 Agent 和工作区的实时 `plugin tools` 投影，最多保留四个经过校验的动作 ID，并且只使用固定的能力标签进行任务匹配。插件标题、描述、schema、安装标识和插件提供的文本不会进入提示。Agent 应先读取 `ramulus-plugin`，再重新查询 `plugin tools --json` 并检查动作后调用。撤销或过期的动作会在下一回合消失，发现失败时原始回合保持不变。
 
+启用内置 `ramulus-plugin` 指南后，伙伴主回合可通过 `workspace list --json` 找到已授权的项目，再用 `plugin tools --workspace <id> --json` 查询可用动作。Worker 只能查看已分配的 `workspaceRef` 中的插件信息。Delegate 不会收到插件提示。生成启动提示时不会查询工作区。
+
 `BuiltinSkillsPolicy` 决定全局及会话启用范围，专用入口保留必需的领域 Skill，Live 还需 `ComputerSettings.live.enabled`。Companion 仅挂载当前角色的私有指南。仅当 `ramulus-genui` 生效时，才为图表、流程、多方案比较和界面证据提示使用一次可视化。简单回复保持简短。 在可写的 Git 工作区中，`worktree create` 隔离并行修改，`worktree transfer` 迁移会话。只读会话仅提示查看和比较。
 
 启用内置 `ramulus-worktree` Skill 后，启动提示复用已有工作区信息。在非主工作树中，有写权限的 Agent 只需对引用依赖的项目运行 `worktree ensure --package IMPORTER --prepare --json`，根据 `data.ready` 判断能否继续。缺少单个文件时单独使用 `--file PATH`。常规安装 `worktree deps install` 仅限操作员执行。启动提示本身不会扫描 Git 或安装依赖。只读会话仅提示检查，已禁用或被覆盖的内置指南不参与提示。

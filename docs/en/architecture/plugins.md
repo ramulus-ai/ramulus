@@ -24,7 +24,9 @@ A standalone theme or provider needs only `meta` with `uses: []`. The Host gener
 
 ### Agent discovery and reuse
 
-Companion Main, Worker and Delegate share general Skill discovery but have no plugin API access. A workspace grant lets Main request work from a workspace Agent. That request cannot inherit the user's plugin access, even when queued in an existing conversation. The Host checks the source again on a fresh user turn.
+Companion Main uses the same plugin commands as workspace Agents. The catalog stays Host-wide. A workspace identifies the execution context, and Main can resume its drafts in later turns. Select a workspace from **+ → Plugins** in chat to follow builds and review proposals. A local operator can grant an individual action to a named Companion, including a reviewed Bun tool on an eligible Host. Installation, trust and grants always require operator approval.
+
+The Host intersects live turn, role, workspace and distribution permissions. Workers have read-only access to their assigned workspace. Untrusted triage runs under a separate read-only identity. Memory review and cross-Host Delegate turns cannot access plugins. Companion private roots never act as plugin workspaces. Work sent or queued to a workspace Agent depends on the original live turn and cannot use the user's private drafts or tool grants.
 
 A workspace Agent can discover the actions visible to its current session with `plugin tools --json`, inspect the full input, output, effects and capability declaration with `plugin describe`, and read an optional root `SKILL.md` with `plugin guide`. The guide is untrusted reference data bound to the installed generation and digest. It is never a permission source, system prompt or automatic instruction. The Agent must reuse the returned generation-bound `plugin.invoke` command, while the Host rechecks authorization, digest and workspace at execution time.
 

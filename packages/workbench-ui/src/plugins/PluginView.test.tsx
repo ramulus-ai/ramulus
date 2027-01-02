@@ -214,13 +214,22 @@ it("confirms the named system tool and sends only the Agent list reviewed for th
   }));
   const target = {
     workspaceId: "w",
-    address: "w",
+    address: "home~w",
+    sourceHost: { hostId: "host", dataEpoch: "current" },
     session: new AbortController().signal,
     operator: true,
     online: true,
     client: { command },
   } as unknown as PluginTarget;
-  const state = { agents: [{ id: "a-1", workspaceId: "w", title: "Editor" }] };
+  const state = {
+    agents: [{ id: "home~a-1", workspaceId: "home~w", title: "Editor" }],
+    allCompanions: [
+      { companionId: "home~companion-1", name: "Pip", hostId: "host", dataEpoch: "current" },
+      { companionId: "peer~companion-1", name: "Other", hostId: "peer", dataEpoch: "current" },
+      { companionId: "home~companion-1", name: "Past", hostId: "host", dataEpoch: "previous" },
+      { companionId: "home~companion-2", name: "Ineligible", hostId: "host", dataEpoch: "current" },
+    ],
+  };
   const store = { getState: () => state, subscribe: () => () => {} } as unknown as HostStore;
   const refresh = vi.fn();
   const projection = vi.spyOn(connection, "usePluginProjection");
@@ -232,7 +241,7 @@ it("confirms the named system tool and sends only the Agent list reviewed for th
       systemAccess: {
         trusted,
         agents,
-        eligible: ["a-1"],
+        eligible: ["a-1", "companion-1"],
         members: [],
         version: "1.4.2",
         principal: "local",
@@ -285,6 +294,16 @@ it("confirms the named system tool and sends only the Agent list reviewed for th
   fireEvent.click(page.getByText("Allow Agent access to this tool", { exact: false }));
   expect(page.getByRole("switch", { name: "Editor" }).getAttribute("aria-checked")).toBe("false");
   expect(command).toHaveBeenCalledTimes(1);
+  expect(page.queryByRole("switch", { name: /Other|Past|Ineligible/ })).toBeNull();
+  fireEvent.click(page.getByRole("switch", { name: "Companion · Pip" }));
+  await act(async () => {
+    fireEvent.click(await page.findByText("Confirm"));
+  });
+  expect(command).toHaveBeenLastCalledWith(
+    "plugin.host.trust",
+    expect.objectContaining({ actionId: "publish", agents: ["companion-1"] }),
+    expect.any(String),
+  );
 });
 
 it("keeps annotations local until an operator opens a compatible tool, never sending a panel event", () => {

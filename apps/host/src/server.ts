@@ -3185,14 +3185,14 @@ export function createApp(
     const authorityId = access.authorityId;
     const pluginReceipt =
       pluginPreview &&
-      authorityId.startsWith("agent:") &&
+      (authorityId.startsWith("agent:") || authorityId.startsWith("companion:")) &&
       host.pluginService.acceptsAgentReceipt(authorityId, binding.authorityId);
     if (!inspect && binding.authorityId !== authorityId && !pluginReceipt) return missing();
     const receipt = repo.receipt(id);
     if (!receipt) return missing();
     if (
       binding.authorityId === authorityId &&
-      authorityId.startsWith("agent:") &&
+      (authorityId.startsWith("agent:") || authorityId.startsWith("companion:")) &&
       host.pluginService.isLegacyPluginResult(receipt.result)
     )
       return missing();
@@ -5272,6 +5272,9 @@ export function createApp(
   // Resolving by Agent ID alone after an await could attach an old request
   // to a newly opened native session for the same Agent.
   const checkPluginSession = (c: Context<HostEnv>) => {
+    const companion = companionPrincipalOf(c);
+    if (companion && host.agentAccess.verifyCompanionHeader(c.req.header("authorization")) !== companion)
+      throw new CommandError("companion_scope_forbidden", "Plugin session changed");
     const agent = agentPrincipalOf(c);
     if (!agent) return;
     const live = host.agentAccess.verifyHeader(c.req.header("authorization"));
@@ -5293,7 +5296,7 @@ export function createApp(
     if (
       !access ||
       access.externalPrincipal ||
-      access.companionPrincipal ||
+      (access.companionPrincipal && host.pluginService.restrictedAgent(access.authorityId, workspace)) ||
       (access.actorKind === "device" && (!surface || !access.grant)) ||
       (!surface && access.agentPrincipal && host.pluginService.restrictedAgent(access.authorityId, workspace)) ||
       !workspace ||
@@ -5325,13 +5328,16 @@ export function createApp(
     if (
       !access ||
       access.externalPrincipal ||
-      access.companionPrincipal ||
       (access.actorKind === "device" && !access.grant?.capabilities.includes("read"))
     )
       throw new CommandError("not_found", "Workspace unavailable");
+    const workspace = access.companionPrincipal
+      ? host.agentAccess.companionPluginWorkspace(access.companionPrincipal)
+      : access.agentPrincipal?.workspaceId;
+    if (access.companionPrincipal && !workspace) throw new CommandError("not_found", "Workspace unavailable");
     const capabilities = await host.pluginService.capabilities(
       access.actorKind === "device" ? undefined : access.authorityId,
-      access.agentPrincipal?.workspaceId,
+      workspace,
     );
     checkPluginSession(c);
     return c.json(capabilities);

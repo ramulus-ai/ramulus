@@ -14,8 +14,7 @@ function read(repo: CommandStore, workspace: string, owner: string, kind: Kind, 
   const row = repo.plugins.record(workspace, kind, id);
   if (!row || row.owner !== owner) return null;
   const data = row.data as (Source & { turn?: string }) | null;
-  if (!data || typeof data.authority !== "string" || !data.authority || data.authority.startsWith("companion:"))
-    return null;
+  if (!data || typeof data.authority !== "string" || !data.authority) return null;
   // Older device records did not distinguish dispatch from direct operation.
   // A fresh turn can prove the source. A queued edit cannot supply missing evidence.
   if (
@@ -37,7 +36,12 @@ function active(repo: CommandStore, workspace: string, owner: string, turn: Turn
 }
 
 function isDevice(authority: string) {
-  return authority !== "local-operator" && !authority.startsWith("browser:") && !authority.startsWith("agent:");
+  return (
+    authority !== "local-operator" &&
+    !authority.startsWith("browser:") &&
+    !authority.startsWith("agent:") &&
+    !authority.startsWith("companion:")
+  );
 }
 
 function inputSource(
@@ -49,9 +53,11 @@ function inputSource(
   pairedDispatch = false,
 ): Source | null {
   const authority = repo.receiptBinding(command)?.authorityId;
-  // Companion Main may send a workspace turn. Its turn token is neither
-  // a paired device grant nor an interactive user's plugin authority.
-  if (!authority || authority.startsWith("companion:")) return null;
+  if (!authority) return null;
+  if (authority.startsWith("companion:")) {
+    const parentSession = session?.(authority);
+    return parentSession ? { authority, parentSession } : null;
+  }
   if (isDevice(authority)) return { authority, deviceInput: pairedDispatch ? "dispatch" : "operate" };
   if (!authority.startsWith("agent:")) return { authority };
   const parentId = authority.slice(6);
@@ -192,6 +198,7 @@ interface LiveSources {
   browser: (hash: string) => boolean;
   device: (grant: string, workspace: string, input: DeviceInput) => boolean;
   agent: SessionLookup;
+  companion?: (authority: string, workspace: string) => { readOnly: boolean } | null;
 }
 
 export function agentPluginSource(repo: CommandStore, id: string, requestedWorkspace: string, live: LiveSources) {
@@ -218,6 +225,27 @@ export function agentPluginSource(repo: CommandStore, id: string, requestedWorks
     const row = active(repo, workspace, caller, turn);
     if (!row) return null;
     const actor = row.authority;
+    if (actor.startsWith("companion:")) {
+      // A queued request must still belong to the original Companion turn
+      // when it runs. It does not inherit the workspace Agent's own grants.
+      if (
+        requestedWorkspace !== workspace ||
+        !row.parentSession ||
+        latest.status !== "running" ||
+        live.agent(actor) !== row.parentSession
+      )
+        return null;
+      const source = live.companion?.(actor, workspace);
+      if (!source) return null;
+      readOnly ||= source.readOnly;
+      return {
+        turn: latest.id,
+        readOnly,
+        upstream: [...upstream, actor],
+        channel: "cli" as const,
+        origin: digestOf(JSON.stringify([actor, row.parentSession, path, readOnly])),
+      };
+    }
     if (!actor.startsWith("agent:")) {
       const device = isDevice(actor);
       readOnly ||= device;

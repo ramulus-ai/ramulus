@@ -548,7 +548,15 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     allowComputerLiveReady: hasBuiltin("ramulus-computer-live"),
   };
   const envLine = formatEnvContextLine(options.envContext, readyOptions);
-  const guidance = scenarioGuidanceLine(options, hasBuiltin);
+  const companionPluginHint =
+    options.scenario === "companion" && enabledBuiltinSet?.has("ramulus-plugin")
+      ? options.companionRole === "main"
+        ? '- For trusted plugin requests, read `ramulus-plugin`. Run `workspace list --json` → `"$RAMULUS_CLI_BIN" plugin tools --workspace <id> --json` before reporting missing tools. For creation check `plugin capabilities` even if the list is empty.'
+        : options.companionRole === "worker"
+          ? "- With assigned `workspaceRef` only, inspect via `ramulus-plugin` and `plugin tools --workspace <id> --json`. Never invoke or edit."
+          : null
+      : null;
+  const guidance = [scenarioGuidanceLine(options, hasBuiltin), companionPluginHint].filter(Boolean).join("\n");
   // A Studio ID is a Host resource; searching the filesystem can pick unrelated footage.
   const studioHint =
     enabledBuiltinSet?.has("ramulus-video-studio") &&
@@ -678,7 +686,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const refsLine = hasBuiltin("ramulus-core") ? "- Refs: `[Title](ramulus://<kind>/<id>)` (`ramulus-core`)." : null;
   const cliLine =
     options.scenario === "companion" && options.companionRole === "main" && hasBuiltin("ramulus-companion-main")
-      ? "- Skip help for known flags. On exit 6, check `companion publish receipt --id <opId>` before retrying."
+      ? "- Exit 6 → check `companion publish receipt --id <opId>` for chat or `receipt get <command-id> --json` for Host commands before retry."
       : hasAnyBuiltin
         ? '- CLI `"$RAMULUS_CLI_BIN"` · `--help` · `--json --output-version 2`. Exit 6 → `receipt get <command-id> --json` before retry.'
         : null;
@@ -695,7 +703,9 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const conciseVisualCue =
     visualCue && (options.scenario === "orchestration" || (options.scenario === "default" && worktreeHint))
       ? "- Use `ramulus-genui` for visual evidence in complex reports. Bare refs, no fence."
-      : visualCue;
+      : visualCue && companionPluginHint
+        ? "- Visual replies (GenUI) → use `ramulus-genui` for complex results. Publish bare refs, no fence."
+        : visualCue;
   const compactRoutes = [conciseOrchFastPathLine, conciseAutomationLine, conciseVisualCue];
   const compact = [scenarioLine, ...compactRoutes];
   const compactEnv = formatEnvContextLine(

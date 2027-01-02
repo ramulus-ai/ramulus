@@ -1878,6 +1878,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     hostId,
     dataEpoch,
     watchAgent: (id, check) => agentAccess.watchSession(id, check),
+    companionAccess: (id, workspace) => agentAccess.companionPluginAccess(id, workspace),
     watchBrowser: (hash, stop) => auth.watchBrowserSession(hash, stop),
     watchDevice(id, stop) {
       const grant = devices.liveGrant(id);
@@ -1915,6 +1916,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         };
       }
       if (workspace === PLUGIN_HOME) return null;
+      if (id.startsWith("companion:")) {
+        const source = agentAccess.companionPluginSource(id, workspace);
+        return source && { ...source, kind: "agent", channel: "cli" };
+      }
       if (id.startsWith("agent:")) {
         const agentId = id.slice("agent:".length);
         const principal = agentAccess.principalForAgent(agentId);
@@ -1923,7 +1928,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           return null;
         const source = agentPluginSource(repo, agentId, workspace, {
           browser: (hash) => auth.checkSessionHash(hash),
-          agent: (caller) => agentAccess.liveSessionId(caller),
+          agent: (caller) => agentAccess.pluginSessionId(caller),
+          companion: (authority, target) => agentAccess.companionPluginSource(authority, target),
           device: (grantId, target, input) => {
             const grant = devices.liveGrant(grantId);
             if (!grant?.capabilities.includes("read")) return false;
@@ -2587,7 +2593,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     },
     onFollowUpAdmission: (agentId, itemId, mode, command) => {
       if (pluginPreview)
-        resolvePluginFollowUp(repo, agentId, itemId, mode, command, (id) => agentAccess.liveSessionId(id));
+        resolvePluginFollowUp(repo, agentId, itemId, mode, command, (id) => agentAccess.pluginSessionId(id));
       if (mode !== "remove") repo.afterCommit(() => agentAccess.sessionChanged(agentId));
     },
     onTurnStarted: (agentId) => {

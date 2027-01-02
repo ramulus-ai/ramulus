@@ -199,7 +199,7 @@ export function executeCommand(ctx: CommandContext, cmd: Command): Promise<Recei
   const commands = pending;
   const actorId = ctx.authority?.id ?? "local-operator";
   const authorityId =
-    isPluginCommand(cmd) && actorId.startsWith("agent:") && ctx.pluginService
+    isPluginCommand(cmd) && (actorId.startsWith("agent:") || actorId.startsWith("companion:")) && ctx.pluginService
       ? (ctx.pluginService.agentReceiptAuthority(actorId, cmd.workspaceId) ?? `plugin-disabled:${actorId}`)
       : actorId;
   const binding = { authorityId, digest: createHash("sha256").update(commandReceiptPayload(cmd)).digest("hex") };
@@ -905,7 +905,11 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
         : null;
     const admission = repo.write(() => {
       const actor = ctx.authority?.id;
-      if (actor?.startsWith("agent:") && isPluginCommand(cmd) && ctx.pluginService) {
+      if (
+        (actor?.startsWith("agent:") || actor?.startsWith("companion:")) &&
+        isPluginCommand(cmd) &&
+        ctx.pluginService
+      ) {
         const current = ctx.pluginService.agentReceiptAuthority(actor, cmd.workspaceId);
         if (binding.authorityId !== (current ?? `plugin-disabled:${actor}`)) return conflict(commandId, now());
       }
@@ -932,7 +936,7 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
           repo,
           cmd,
           typeof result === "function" ? null : result,
-          (id) => ctx.agentAccess?.liveSessionId(id) ?? null,
+          (id) => ctx.agentAccess?.pluginSessionId(id) ?? null,
         );
         if (changed) repo.afterCommit(() => ctx.agentAccess?.sessionChanged(changed));
       }

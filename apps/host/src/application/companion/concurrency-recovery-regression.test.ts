@@ -242,6 +242,37 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     main.emit({ type: "turn.done", status: "completed", message: null });
   });
 
+  it("delivers only the selected workspace ID to the Companion on send and steer without rewriting chat", async () => {
+    const { host, cmd, adapter } = await setupHost("workspace-ref");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const workspaceId = host.repo.workspaces().find((w) => w.role === "home")!.id;
+    const root = { kind: "file", workspaceId, path: "" };
+    const refs = [root, { ...root, path: "private.txt" }];
+    await cmd("companion.send", { companionId, text: "Create a plugin", refs });
+    const session = await adapter.waitForSend(1);
+    expect(session.sent[0]?.text).toContain(`--workspace ${workspaceId}`);
+    expect(session.sent[0]?.text).not.toContain("private.txt");
+    const steer = (text: string, selection: typeof refs) =>
+      cmd("companion.send", { companionId, text, refs: selection, mode: "steer" });
+    await steer("Continue", [root, root]);
+    await steer("Which one?", [root, { ...root, workspaceId: "w-another" }]);
+    await steer("Missing", [{ ...root, workspaceId: "w-removed" }]);
+    await steer("Plain", [{ ...root, path: "file.ts" }]);
+    expect(session.steered[0]?.text).toContain(`--workspace ${workspaceId}`);
+    expect(session.steered[1]?.text).toContain("ambiguous or unavailable");
+    expect(session.steered[1]?.text).not.toContain(workspaceId);
+    expect(session.steered[2]?.text).not.toContain("w-removed");
+    expect(session.steered[3]?.text).toBe("Plain");
+    expect(host.repo.companionMessages(companionId).messages.map((m) => m.text)).toEqual([
+      "Create a plugin",
+      "Continue",
+      "Which one?",
+      "Missing",
+      "Plain",
+    ]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
   it("keeps chat and steering responsive through a burst of assignment checkpoints", async () => {
     const { host, cmd, adapter } = await setupHost("background-chat");
     const companionId = host.snapshot().primaryCompanionId!;

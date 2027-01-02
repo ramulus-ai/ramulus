@@ -22,6 +22,8 @@ import type { PluginRecord, PluginUpdate } from "./ports.ts";
 export type DraftCopyScope = { operator: string; original: PluginEditReference };
 
 export type PluginActor = {
+  /** A Companion's turn authority is distinct from its persistent author ID. */
+  authority?: string;
   id: string;
   kind: "operator" | "agent" | "device";
   readOnly: boolean;
@@ -210,6 +212,7 @@ export interface PluginOptions {
   isolateTurnHook?: (task: () => void) => void;
   scheduling?: Pick<import("../scheduling/ports.ts").SchedulingStore, "schedule" | "run">;
   watchAgent: (agentId: string, check: () => void) => () => void;
+  companionAccess?: (id: string, workspace: string) => { readOnly: boolean } | null;
   watchDevice?: (grantId: string, stop: () => void) => () => void;
   watchBrowser?: (sessionHash: string, stop: () => void) => () => void;
   gitStage?: true;
@@ -267,7 +270,7 @@ export class PluginContext {
   }
   watchSource(actor: PluginActor, workspace: string, stop: () => void) {
     const grant = pluginDevice(actor);
-    const active = () => this.options.resolve(actor.id, workspace)?.session === actor.session;
+    const active = () => this.options.resolve(actor.authority ?? actor.id, workspace)?.session === actor.session;
     const checks: Array<() => void> = [];
     const check = () => {
       try {
@@ -278,8 +281,8 @@ export class PluginContext {
       stop();
     };
     if (actor.kind === "agent") {
-      for (const id of [actor.id, ...(actor.upstream ?? [])])
-        checks.push(this.options.watchAgent(id.slice("agent:".length), check));
+      for (const id of [actor.authority ?? actor.id, ...(actor.upstream ?? [])])
+        checks.push(this.options.watchAgent(id.startsWith("agent:") ? id.slice(6) : id, check));
     }
     if (actor.browserSession) checks.push(this.watchBrowser(actor.browserSession, stop));
     if (grant) {
@@ -304,7 +307,7 @@ export class PluginContext {
     const actor = this.options.resolve(id, workspace);
     if (
       !actor ||
-      actor.id !== id ||
+      (actor.authority ?? actor.id) !== id ||
       (workspace === PLUGIN_HOME && (actor.kind !== "operator" || !!pluginDevice(actor))) ||
       !actor.session ||
       (!!actor.upstream && !actor.delegation) ||
@@ -378,8 +381,12 @@ export class PluginContext {
   mayInspect(actor: PluginActor, owner: string) {
     return actor.id === owner || (actor.kind === "operator" && owner.startsWith("agent:"));
   }
+  conversationInWorkspace(id: string, workspace: string) {
+    const agent = this.repo.agent(id);
+    return agent ? agent.workspaceId === workspace : !!this.options.companionAccess?.(id, workspace);
+  }
   conversationOwner(actor: PluginActor, workspace: string, agentId: string) {
-    if (actor.kind !== "operator" || this.repo.agent(agentId)?.workspaceId !== workspace) reject("not_found");
+    if (actor.kind !== "operator" || !this.conversationInWorkspace(agentId, workspace)) reject("not_found");
     return `agent:${agentId}`;
   }
   /** Only the individual draft selected at uninstall may outlive its conversation.
@@ -405,11 +412,15 @@ export class PluginContext {
         if (copy?.operator !== actor.id || !PluginEditReference.safeParse(copy.original).success) return false;
       }
     }
-    const agent = this.repo.agent(owner.slice("agent:".length));
-    if (agent) {
+    const author = owner.slice("agent:".length);
+    const agent = this.repo.agent(author);
+    const companion = !agent && this.options.companionAccess && this.repo.companion(author);
+    if (agent || companion) {
       // A verified build can be tried or proposed at the Host catalog.
       // This does not grant the catalog the conversation's source or index.
-      const allowed = agent.workspaceId === workspace || (workspace === PLUGIN_HOME && options.compiled === true);
+      const allowed =
+        (workspace === PLUGIN_HOME && options.compiled === true) ||
+        (agent ? agent.workspaceId === workspace : !!this.options.companionAccess?.(author, workspace));
       return allowed && this.mayReadDraft(actor, workspace, id, scope);
     }
     if (actor.readOnly || actor.upstream || pluginDevice(actor)) return false;
