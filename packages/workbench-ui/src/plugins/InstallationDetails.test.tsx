@@ -181,9 +181,12 @@ it("keeps a failed change visible and reloads the Host decision without resubmit
   }));
   fireEvent.click(await view.findByText("Share with devices"));
   fireEvent.click(view.getByRole("switch", { name: "Phone" }));
-  expect(await view.findByText(/Approval expired/)).toBeTruthy();
+  await waitFor(() => {
+    expect(details).toHaveBeenCalledTimes(2);
+    expect(view.getByRole("switch", { name: "Phone" }).hasAttribute("disabled")).toBe(false);
+  });
+  expect(view.getByText(/Approval expired/)).toBeTruthy();
   expect(view.getByRole("switch", { name: "Phone" }).getAttribute("aria-checked")).toBe("true");
-  expect(details).toHaveBeenCalledTimes(2);
   expect(command).toHaveBeenCalledOnce();
 });
 

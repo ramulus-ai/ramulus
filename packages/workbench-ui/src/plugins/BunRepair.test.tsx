@@ -122,7 +122,7 @@ it("offers one read-only repair hint for affected actions and leaves portable ac
   expect(invoke).toHaveBeenCalledExactlyOnceWith("inspect", {});
 });
 
-it.each([{ offline: true }, { operator: false }, { remoteName: "Peer" }, { store: true }])(
+it.each([{ offline: true }, { operator: false }, { remoteName: "Peer" }])(
   "keeps the existing fallback outside local operator scope %o",
   (options) => {
     const { view } = setup(desktop, options);
@@ -131,6 +131,14 @@ it.each([{ offline: true }, { operator: false }, { remoteName: "Peer" }, { store
     expect(view.getByText(/Private scripts are paused/)).toBeTruthy();
   },
 );
+
+it("omits private plugins and repair instructions from a store catalog", () => {
+  const { view, command } = setup(desktop, { store: true });
+  expect(view.getByText(/Only built-in plugins are available/)).toBeTruthy();
+  expect(view.queryByText(desktop.title)).toBeNull();
+  expect(view.queryByText(/Bun is unavailable|Show repair steps|Private scripts are paused/)).toBeNull();
+  expect(command).not.toHaveBeenCalled();
+});
 
 it("never infers a Bun problem from generic isolation failure", () => {
   const { view } = setup({ ...item, unavailable: "isolation_unavailable" });
