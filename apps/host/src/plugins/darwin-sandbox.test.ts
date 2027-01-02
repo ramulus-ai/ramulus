@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +19,31 @@ import { darwinPluginProcess } from "./darwin-sandbox.ts";
 import { pluginNode } from "./plugin-node.ts";
 import { qualifyScriptRuntime, supportsScriptRuntime } from "./quickjs-runner.ts";
 import * as launcher from "./script-launcher.ts";
+
+it.runIf(process.platform === "darwin")("only permits the exact Rosetta library for translated children", () => {
+  const library = "/Library/Apple/usr/libexec/oah/libRosettaRuntime";
+  const original = process;
+  try {
+    for (const arch of ["arm64", "x64"]) {
+      vi.stubGlobal("process", Object.create(original, { arch: { value: arch } }));
+      const launches = [
+        darwinPluginProcess(["--version"], []),
+        sandbox.darwinPiReviewProcess({ root: "/tmp/fixture", profile: "/tmp/profile", port: 8080, args: [] }),
+      ];
+      for (const { args } of launches) {
+        const policy = args[args.indexOf("-p") + 1];
+        if (arch === "x64" && existsSync(library)) {
+          expect(policy).toContain(`(allow file-read* file-map-executable (literal "${library}"))`);
+          expect(policy).not.toContain('(subpath "/Library/Apple');
+        } else {
+          expect(policy).not.toContain("/Library/Apple/");
+        }
+      }
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it.runIf(process.platform === "darwin")(
   "uses only the Node inside the running Electron app for sandbox children",
