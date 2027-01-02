@@ -1,5 +1,7 @@
-// Runs in a resource-limited child. Its only file input is the pinned compiler's
-// standard library. Never import a plugin module to discover its metadata.
+import { workerMemory } from "./worker-memory.ts";
+
+// Runs in a resource-limited child. The only source files read from disk are
+// the pinned compiler's libraries. Never import a plugin to discover metadata.
 export const compilerProgram = String.raw`
 const fs=require("node:fs"), path=require("node:path");
 const digest=require("node:crypto").createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");
@@ -11,10 +13,7 @@ const libraries=new Map();
 // next job. This is an admission check, not an OS hard allocation limit.
 const ceiling=Number(process.argv[2]);
 if(!Number.isInteger(ceiling)||ceiling<1||ceiling>512)process.exit(10);
-function checkMemory(){
-  const peak=process.resourceUsage().maxRSS;
-  if(!Number.isFinite(peak)||peak<=0||peak>ceiling*1024)process.exit(10);
-}
+${workerMemory}
 const lines=require("node:readline").createInterface({input:process.stdin,crlfDelay:Infinity})[Symbol.asyncIterator]();
 let hostTypes;
 async function compile(request){

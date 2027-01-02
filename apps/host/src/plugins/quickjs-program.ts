@@ -1,4 +1,5 @@
 import { authorRealm } from "@ramulus/core/plugin-author";
+import { workerMemory } from "./worker-memory.ts";
 
 /** Trusted launcher. Each evaluation gets a distinct process, Wasm memory, runtime
  * and realm. The module resolver knows only the graph validated by the compiler. */
@@ -17,11 +18,13 @@ for(const [file,digest] of [
 const engine=require(process.argv[1]);
 const variant=require(process.argv[2]).default;
 let ticks=0,cpuLimit=2e6;
-const exhausted=()=>process.resourceUsage().maxRSS>192*1024;
+const ceiling=192;
+${workerMemory}
 const started=process.cpuUsage();
 function interrupt(){
+  checkMemory();
   const usage=process.cpuUsage(started);
-  return ++ticks>25000||usage.user+usage.system>cpuLimit||exhausted();
+  return ++ticks>25000||usage.user+usage.system>cpuLimit;
 }
 async function run(){
   // Windows child stdin is an asynchronous pipe, not a regular file.
@@ -84,7 +87,7 @@ async function run(){
     if(vm.typeof(raw)!=="string"){raw.dispose();throw new Error("missing_result");}
     const text=vm.getString(raw);
     raw.dispose();
-    if(exhausted()||Buffer.byteLength(text)>256*1024)process.exit(10);
+    if(Buffer.byteLength(text)>256*1024)process.exit(10);
     if(interrupt())process.exit(8);
     return text;
   }finally{

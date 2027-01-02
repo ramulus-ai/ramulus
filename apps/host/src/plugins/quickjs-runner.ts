@@ -25,6 +25,7 @@ import { compilePlugin, readScriptArtifact, type ScriptArtifact } from "./portab
 import { quickJsProgram, realmSetup, runtimeSdk } from "./quickjs-program.ts";
 import { checkScriptSandbox, scriptProcess } from "./script-launcher.ts";
 import { allowsStagedSource, safePluginText } from "./source-policy.ts";
+import { workerMemoryArgs } from "./worker-memory.ts";
 
 export { supportsScriptRuntime, verifyLauncher } from "./plugin-node.ts";
 
@@ -57,6 +58,7 @@ function launch(request: object, signal: AbortSignal, progress?: (value: PluginR
   const result = new Promise<string>((resolve, reject) => {
     const args = [
       "--max-old-space-size=64",
+      ...workerMemoryArgs(),
       `--allow-fs-read=${dirname(core)}`,
       `--allow-fs-read=${dirname(dirname(variant))}`,
       `--allow-fs-read=${dirname(dirname(ffi))}`,

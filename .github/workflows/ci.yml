@@ -208,6 +208,11 @@ jobs:
         if: matrix.client == 'desktop'
         run: node -e 'import("./apps/desktop/scripts/verify-packaged-host.mjs").then((m) => m.verifySelfContainedElectronEntries("./apps/desktop/out"))'
 
+      - name: Exercise the staged plugin runtimes on Linux
+        if: matrix.client == 'desktop' && contains(github.event.pull_request.labels.*.name, 'test-cross-platform')
+        timeout-minutes: 6
+        run: RAMULUS_STAGE_PLUGIN_BUN=download node --test scripts/ci/desktop-clients.test.mjs
+
       - name: Verify Electron Desktop boot and preload bridge (headless Xvfb)
         if: matrix.client == 'desktop' && fromJSON(needs.plan.outputs.plan).electronSmoke
         run: |

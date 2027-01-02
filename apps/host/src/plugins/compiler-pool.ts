@@ -8,6 +8,7 @@ import { compilerProgram } from "./compile-worker.ts";
 import { independentPluginNode, packageMetadata, verifyLauncher } from "./plugin-node.ts";
 import { scriptProcess } from "./script-launcher.ts";
 import { systemDeclarations } from "./system-declarations.ts";
+import { workerMemoryArgs } from "./worker-memory.ts";
 
 type Scope = NonNullable<Parameters<PluginBuilder>[2]>;
 type Worker = {
@@ -56,6 +57,7 @@ export class CompilerPool {
     const typescript = createRequire(import.meta.url).resolve("typescript");
     const args = [
       "--max-old-space-size=384",
+      ...workerMemoryArgs(),
       `--allow-fs-read=${dirname(typescript)}`,
       "--input-type=commonjs",
       "-e",

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -34,7 +35,7 @@ test("only stamped Nightly builds on supported targets stage the plugin runtime"
 
 test("Nightly stages local TypeScript, declarations and QuickJS inputs without community sources", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "desktop-plugin-inputs-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   const root = join(import.meta.dirname, "../..");
   const from = process.env.RAMULUS_STAGE_PLUGIN_BUN;
   if (from) {
@@ -42,6 +43,12 @@ test("Nightly stages local TypeScript, declarations and QuickJS inputs without c
     await stageNightlyPluginFiles(root, dir, from);
     const checks = verifyNightlyPluginRuntime(join(dir, "host"));
     assert.equal(checks.length, process.platform === "darwin" ? 2 : 0);
+    const node = join(dir, "host/plugin-runtime", process.platform === "win32" ? "node.exe" : "node");
+    execFileSync(node, [join(import.meta.dirname, "smoke-plugin-runtime.mjs"), dir], {
+      timeout: 90000,
+      stdio: "inherit",
+      windowsHide: true,
+    });
   } else {
     await stagePluginFiles(root, dir, { includeSnapshot: false });
   }
