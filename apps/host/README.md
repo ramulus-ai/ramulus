@@ -696,6 +696,12 @@ Browser login handoffs survive navigation in the original session. Agents cannot
 
 ### Worktree creation and selective checkout
 
+Ordinary creation uses the selected local ref without a fetch or a package scan. New and existing branches get a full checkout, even from a sparse source. The Host disables sparse checkout during `git worktree add` so checkout hooks see all tracked files. It clears inherited sparse settings on the destination before carrying edits or running the project’s usual setup. Ordinary operations omit `sparseCheckout`. Listing Worktrees skips per-checkout scope probes.
+
+If a failed or interrupted checkout hook leaves a new Git worktree, the Host records `outcome_unknown` and keeps the destination reserved. A pre-existing checkout does not belong to the failed attempt. Recovery verifies the identity, scope and index, and checks a full checkout for missing tracked files without restoring local deletions.
+
+#### Experimental base refresh and selective checkout
+
 With `refreshBase`, creation requires Git fetch authority. The Host fetches a single literal branch from the configured `origin` and pins its commit before carrying edits or adding a checkout. It preserves local branches, tags and `FETCH_HEAD`. A failed fetch returns `worktree_base_fetch_failed` without exposing the remote URL. A changed sparse commit requires a new review.
 
 The Host registers the same command routes that it checks for Agent and Companion access. A refreshed Worktree request still requires write access to the source. Inline delegation, handoff and graph rollback preserve a Worktree after a move. Automatic cleanup never forces dirty removal, deletes an unmerged branch by force or cascades to children. An explicit cleanup request has its own policy.
@@ -706,9 +712,21 @@ For a repository-root Workspace, `sparse-plan` reads committed package manifests
 
 For a reviewed `worktree.sparse.add`, the Host checks HEAD and the original cone before planning and again before the Git write. Reconciliation verifies the recorded repository, branch, commit and scope. The Host prevents concurrent dependency preparation, managed installation and scope changes in the same checkout.
 
-`sparse-file` checks one literal Git path against HEAD, the cone, the index and the filesystem. An unchanged skipped file or matching collapsed tree qualifies. The Host repeats the check inside the destination fence, adds only its parent and verifies that the file is present. File inspection does not scan manifests or execute pasted output.
+`sparse-file` checks a literal path against HEAD and the filesystem in both full and sparse checkouts. A tracked regular file on disk is `present`, including local edits. A missing tracked file in a full checkout is a `local_change`. Only a cone exclusion with an unchanged skipped entry or matching collapsed tree qualifies for expansion. The Host repeats the check inside the destination fence, adds only the parent directory and verifies the file on disk.
 
-### Worktree dependency preparation
+### Worktree delivery checks
+
+The diff reports Git change types and line counts for committed files. Diff, conflict, sync and merge checks read current local changes, including untracked files. A failed status or merge-tree probe returns an error. A clean merge of committed revisions can still have local changes.
+
+**Experimental readiness assessment**
+
+A scoped `GET /api/workspaces/:id/worktree-readiness` reads one repository root. Pass one `file` or repeated `package` parameters for targeted evidence. The Host streams index and porcelain records, keeps sparse directories collapsed for the inventory and disables Git lazy fetching. It compares the saved base ref with HEAD by commit ID. `checkConflicts=1` also probes a nonempty committed diff with `merge-tree`. Git can write merge objects, leaving refs, index and working files unchanged. The route never queries GitHub. The response is uncached and inconclusive probes return null.
+
+PR status and creation resolve the stored checkout ref to a branch. `origin/main` targets `main`, while a local parent keeps its branch name. For a pinned or ambiguous revision, supply `baseBranch` before pushing. An unavailable or potentially incomplete PR list with no match sets `ghMessage` even when the CLI is authenticated.
+
+Ordinary PR refreshes read the repository list. Only `refresh=1&readiness=1` requests one branch with head, base and fork information. This experimental query leaves the ordinary list cache intact.
+
+### Experimental Worktree dependency preparation
 
 `worktree-dependencies` checks the target commit, pnpm inputs and required local links. Authorized writers, including Agents and writable Companion Main sessions with Workspace access, can call `worktree.deps.prepare` without operator confirmation. The Host revalidates access and the checkout. For a fresh install in an eligible linked Worktree, it runs filtered pnpm offline with a frozen lockfile. It disables lifecycle scripts and pnpm hooks and opens no terminal.
 

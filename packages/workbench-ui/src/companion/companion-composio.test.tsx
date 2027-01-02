@@ -279,6 +279,7 @@ it("withholds actions while loading or when the connector is disabled on this Ho
     .mockResolvedValueOnce({ ...connected, disabled: true });
   const { select } = mount(read);
   expectNoAccount();
+  expect(screen.queryAllByText(connectorDescription)).toHaveLength(0);
   await waitFor(() => expect(screen.getAllByText("Unavailable")).toHaveLength(2));
   expectNoAccount();
   select(other);

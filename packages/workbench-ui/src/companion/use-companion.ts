@@ -13,6 +13,7 @@ import {
   cacheScopeKey,
   HostRequestError,
   type HostSourceSummary,
+  type HostState,
   type HostStore,
   type MediaPriority,
 } from "@ramulus/client";
@@ -1624,50 +1625,74 @@ export function useCompanionDelegations(companionId: string | null | undefined, 
   };
 }
 
+// The SDK owns the rows (including a successfully read empty array). Track
+// request failures separately so a refresh never replaces a usable projection.
+function useCompanionList<T>(
+  companionId: string | null | undefined,
+  select: (state: HostState, id: string) => readonly T[] | undefined,
+  read: (id: string, manual: boolean) => Promise<unknown>,
+  enabled = true,
+) {
+  const hidden = useTabHidden();
+  const t = useT();
+  const rows = useCompanionSlice(
+    hidden && isWorkbenchPerformanceFlagEnabled("inactivePaneDerivedWork") ? null : companionId,
+    (state) => (companionId ? select(state, companionId) : undefined),
+  );
+  const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const request = useRef(0);
+  // The sidebar and detail page share this projection. A successful retry
+  // in either surface resolves the other surface's previous read failure.
+  useEffect(() => {
+    if (rows !== undefined) setFailure(null);
+  }, [rows]);
+
+  const refresh = useCallback(
+    async (manual = true) => {
+      if (!companionId) return;
+      const ticket = ++request.current;
+      setFailure(null);
+      setRefreshing(manual);
+      try {
+        await read(companionId, manual);
+      } catch (err) {
+        if (ticket === request.current) setFailure({ id: companionId, message: formatUserError(err, t) });
+      } finally {
+        if (ticket === request.current) setRefreshing(false);
+      }
+    },
+    [companionId, read, t],
+  );
+  useEffect(() => {
+    if (!enabled || !companionId || hidden) return;
+    void refresh(false);
+    return () => {
+      request.current++;
+    };
+  }, [enabled, companionId, hidden, refresh]);
+
+  const error = failure && failure.id === companionId ? failure.message : null;
+  const loading = Boolean(enabled && companionId && rows === undefined && !error);
+  return { rows, loading, refreshing, error, refresh };
+}
+
 /** Companion Turns hook for L2 Run Inspector & cancellation. */
 export function useCompanionTurns(companionId: string | null | undefined, limit = 40) {
   const hostStore = useHostStore();
-  const tabHidden = useTabHidden();
-  const turns = useSyncExternalStore(
-    useCallback(
-      (l) =>
-        subscribeCompanionOrNoop(
-          hostStore,
-          companionId,
-          l,
-          !tabHidden || !isWorkbenchPerformanceFlagEnabled("inactivePaneDerivedWork"),
-        ),
-      [hostStore, companionId, tabHidden],
-    ),
-    useCallback(
-      () => (companionId ? (hostStore.getState().companionTurns?.[companionId] ?? EMPTY_TURNS) : EMPTY_TURNS),
-      [hostStore, companionId],
-    ),
-    useCallback(
-      () => (companionId ? (hostStore.getState().companionTurns?.[companionId] ?? EMPTY_TURNS) : EMPTY_TURNS),
-      [hostStore, companionId],
-    ),
+  const read = useCallback(
+    (id: string, manual: boolean) =>
+      runDedupedLoad(
+        hostStore,
+        `turns:${id}:${limit}`,
+        hostStore.getState().companionTurns?.[id] ? COMPANION_MESSAGES_TTL_MS : 0,
+        async () => hostStore.loadCompanionTurns?.(id, limit),
+        manual,
+      ),
+    [hostStore, limit],
   );
-
-  const refresh = useCallback(async () => {
-    if (!companionId) return [];
-    return (await hostStore.loadCompanionTurns?.(companionId, limit)) ?? [];
-  }, [hostStore, limit, companionId]);
-
-  useEffect(() => {
-    if (!companionId || tabHidden) return;
-    // Talk and Overview consume the same live projection. Match the short
-    // message freshness window on warm reveals. Manual refresh always reads.
-    const cached = hostStore.getState().companionTurns?.[companionId];
-    void runDedupedLoad(
-      hostStore,
-      `turns:${companionId}:${limit}`,
-      cached ? COMPANION_MESSAGES_TTL_MS : 0,
-      refresh,
-    ).catch(() => {
-      // Keep the projection usable offline. A failed read never stamps freshness.
-    });
-  }, [companionId, hostStore, limit, refresh, tabHidden]);
+  const { rows, loading, error, refresh } = useCompanionList(companionId, (s, id) => s.companionTurns?.[id], read);
+  const turns = rows ?? EMPTY_TURNS;
 
   const activeTurn = useMemo(() => foregroundCompanionTurn(turns), [turns]);
 
@@ -1687,7 +1712,7 @@ export function useCompanionTurns(companionId: string | null | undefined, limit 
     [hostStore, companionId, activeTurn],
   );
 
-  return { turns, activeTurn, refresh, cancelTurn };
+  return { turns, activeTurn, loading, error, refresh, cancelTurn };
 }
 
 /** Pending native permission requests for a Companion (live SSE + initial snapshot/read). */
@@ -1761,49 +1786,13 @@ export function useCompanionPermissions(companionId: string | null | undefined) 
 
 /** Published & shared Companion artifacts index (powers the Files -> Published Artifacts sub-tab). */
 export function useCompanionArtifacts(companionId: string | null | undefined) {
-  const hostStore = useHostStore();
-  const tabHidden = useTabHidden();
-  const [loading, setLoading] = useState(false);
-
-  const artifacts = useSyncExternalStore(
-    useCallback(
-      (l) =>
-        subscribeCompanionOrNoop(
-          hostStore,
-          companionId,
-          l,
-          !tabHidden || !isWorkbenchPerformanceFlagEnabled("inactivePaneDerivedWork"),
-        ),
-      [hostStore, companionId, tabHidden],
-    ),
-    useCallback(
-      () =>
-        companionId ? (hostStore.getState().companionArtifacts?.[companionId] ?? EMPTY_ARTIFACTS) : EMPTY_ARTIFACTS,
-      [hostStore, companionId],
-    ),
-    useCallback(
-      () =>
-        companionId ? (hostStore.getState().companionArtifacts?.[companionId] ?? EMPTY_ARTIFACTS) : EMPTY_ARTIFACTS,
-      [hostStore, companionId],
-    ),
+  const host = useHostStore();
+  const read = useCallback(
+    (id: string) => runDedupedLoad(host, `artifacts:${id}`, 0, async () => host.loadCompanionArtifacts?.(id)),
+    [host],
   );
-
-  const refresh = useCallback(async () => {
-    if (!companionId) return EMPTY_ARTIFACTS;
-    setLoading(true);
-    try {
-      return (await hostStore.loadCompanionArtifacts?.(companionId)) ?? EMPTY_ARTIFACTS;
-    } finally {
-      setLoading(false);
-    }
-  }, [hostStore, companionId]);
-
-  useEffect(() => {
-    if (!companionId || tabHidden) return;
-    void refresh();
-  }, [companionId, refresh, tabHidden]);
-
-  return { artifacts, loading, refresh };
+  const { rows, ...state } = useCompanionList(companionId, (s, id) => s.companionArtifacts?.[id], read);
+  return { artifacts: rows ?? EMPTY_ARTIFACTS, hasData: rows !== undefined, ...state };
 }
 
 /** Live SSE trace entries streamed for a running Companion turn. */
@@ -2122,78 +2111,31 @@ export function useCompanionMemory({ companionId, hostId, dataEpoch, memoryRevis
 }
 
 /** Triggers, TriggerRun anti-storm audit log, dry-run preview, test & public hook rotation. */
-export function useCompanionTriggers(companionId: string | null | undefined, load = true) {
+export function useCompanionTriggers(companionId: string | null | undefined, load: boolean | "rules" = true) {
   const hostStore = useHostStore();
-  const tabHidden = useTabHidden();
-  const subscribe = useCallback(
-    (l: () => void) =>
-      subscribeCompanionOrNoop(
+  const readRules = useCallback(
+    (id: string, manual: boolean) =>
+      runDedupedLoad(hostStore, `triggers:${id}`, 0, async () => hostStore.loadCompanionTriggers?.(id), manual),
+    [hostStore],
+  );
+  const readRuns = useCallback(
+    (id: string, manual: boolean) =>
+      runDedupedLoad(
         hostStore,
-        companionId,
-        l,
-        !tabHidden || !isWorkbenchPerformanceFlagEnabled("inactivePaneDerivedWork"),
+        `trigger-runs:${id}`,
+        0,
+        async () => hostStore.loadCompanionTriggerRuns?.(id, { limit: 100 }),
+        manual,
       ),
-    [hostStore, companionId, tabHidden],
+    [hostStore],
   );
-
-  const triggers = useSyncExternalStore(
-    subscribe,
-    useCallback(
-      () => (companionId ? (hostStore.getState().companionTriggers?.[companionId] ?? EMPTY_TRIGGERS) : EMPTY_TRIGGERS),
-      [hostStore, companionId],
-    ),
-    useCallback(
-      () => (companionId ? (hostStore.getState().companionTriggers?.[companionId] ?? EMPTY_TRIGGERS) : EMPTY_TRIGGERS),
-      [hostStore, companionId],
-    ),
-  );
-
-  const runs = useSyncExternalStore(
-    subscribe,
-    useCallback(
-      () =>
-        companionId
-          ? (hostStore.getState().companionTriggerRuns?.[companionId] ?? EMPTY_TRIGGER_RUNS)
-          : EMPTY_TRIGGER_RUNS,
-      [hostStore, companionId],
-    ),
-    useCallback(
-      () =>
-        companionId
-          ? (hostStore.getState().companionTriggerRuns?.[companionId] ?? EMPTY_TRIGGER_RUNS)
-          : EMPTY_TRIGGER_RUNS,
-      [hostStore, companionId],
-    ),
-  );
-
-  const [readError, setReadError] = useState<string | null>(null);
+  const rules = useCompanionList(companionId, (s, id) => s.companionTriggers?.[id], readRules, !!load);
+  const history = useCompanionList(companionId, (s, id) => s.companionTriggerRuns?.[id], readRuns, load === true);
+  const { refresh: refreshRules } = rules;
+  const { refresh: refreshRuns } = history;
   const refresh = useCallback(async () => {
-    if (!companionId) return;
-    setReadError(null);
-    try {
-      await Promise.all([
-        hostStore.loadCompanionTriggers?.(companionId),
-        hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 }),
-      ]);
-    } catch (err) {
-      setReadError(formatUserError(err));
-    }
-  }, [hostStore, companionId]);
-
-  const refreshRuns = useCallback(async () => {
-    if (!companionId) return;
-    try {
-      // The projection is keyed by Companion, never replace it with just one rule's history.
-      await hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 });
-    } catch (err) {
-      setReadError(formatUserError(err));
-    }
-  }, [hostStore, companionId]);
-
-  useEffect(() => {
-    if (!load || !companionId || tabHidden) return;
-    void refresh();
-  }, [companionId, refresh, tabHidden, load]);
+    await Promise.all([refreshRules(), load === true ? refreshRuns() : null]);
+  }, [load, refreshRules, refreshRuns]);
 
   const upsertTrigger = useCallback(
     async (trigger: CompanionTriggerRuleInput) => {
@@ -2292,9 +2234,13 @@ export function useCompanionTriggers(companionId: string | null | undefined, loa
   );
 
   return {
-    triggers,
-    runs,
-    readError,
+    triggers: rules.rows ?? EMPTY_TRIGGERS,
+    runs: history.rows ?? EMPTY_TRIGGER_RUNS,
+    loading: rules.loading,
+    readError: rules.error,
+    runsLoading: history.loading,
+    runsError: history.error,
+    refreshing: rules.refreshing || history.refreshing,
     refresh,
     refreshRuns,
     upsertTrigger,
@@ -2337,31 +2283,52 @@ export function useCompanionNotifications(companionId: string | null | undefined
     ),
   );
 
-  const [read, setRead] = useState<{ owner: string; rules?: CompanionNotificationRule[]; error?: string }>({
+  const [read, setRead] = useState<{
+    owner: string;
+    rules?: CompanionNotificationRule[];
+    error?: string;
+    refreshing?: boolean;
+  }>({
     owner: "",
   });
   const seq = useRef(0);
   const owner = useRef(companionId);
   owner.current = companionId;
-  const refresh = useCallback(async () => {
-    if (!companionId || owner.current !== companionId) return;
-    const ticket = ++seq.current;
-    setRead({ owner: companionId });
-    try {
-      if (!hostStore.client.companion) throw new Error(companionLocalMsg("err.hostResourceMissing"));
-      const [rules] = await Promise.all([
-        hostStore.client.companion.notificationRules(companionId),
-        includeDeliveries ? hostStore.loadCompanionNotificationDeliveries?.(companionId, 100) : null,
-      ]);
-      if (ticket === seq.current) setRead({ owner: companionId, rules });
-    } catch (err) {
-      if (ticket === seq.current) setRead({ owner: companionId, error: formatUserError(err) });
-    }
-  }, [hostStore, companionId, includeDeliveries]);
+  const refresh = useCallback(
+    async (manual = true) => {
+      if (!companionId || owner.current !== companionId) return;
+      const ticket = ++seq.current;
+      setRead((previous) =>
+        previous.owner === companionId && previous.rules
+          ? { owner: companionId, rules: previous.rules, refreshing: true }
+          : { owner: companionId },
+      );
+      try {
+        const rules = await runDedupedLoad(
+          hostStore,
+          `notifications:${companionId}:${includeDeliveries}`,
+          0,
+          async () => {
+            if (!hostStore.client.companion) throw new Error(companionLocalMsg("err.hostResourceMissing"));
+            const [current] = await Promise.all([
+              hostStore.client.companion.notificationRules(companionId),
+              includeDeliveries ? hostStore.loadCompanionNotificationDeliveries?.(companionId, 100) : null,
+            ]);
+            return current;
+          },
+          manual,
+        );
+        if (ticket === seq.current && rules) setRead({ owner: companionId, rules });
+      } catch (err) {
+        if (ticket === seq.current) setRead({ owner: companionId, error: formatUserError(err) });
+      }
+    },
+    [hostStore, companionId, includeDeliveries],
+  );
 
   useEffect(() => {
     if (tabHidden) return;
-    void refresh();
+    void refresh(false);
     return () => {
       seq.current++;
     };
@@ -2389,7 +2356,16 @@ export function useCompanionNotifications(companionId: string | null | undefined
 
   const current = read.owner === companionId ? read : null;
   const loading = !!companionId && !current?.rules && !current?.error;
-  return { rules: current?.rules ?? [], deliveries, loading, error: current?.error, refresh, updateRule, testWebhook };
+  return {
+    rules: current?.rules ?? [],
+    deliveries,
+    loading,
+    refreshing: current?.refreshing,
+    error: current?.error,
+    refresh,
+    updateRule,
+    testWebhook,
+  };
 }
 
 /** Companion directory file & content inspection hook (`GET /api/companions/:companionId/files`). */

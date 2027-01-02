@@ -19,7 +19,7 @@ import { formatWorkspacePath, indexAgents, isRemote, sortProjects, workspaceSign
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext, useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import type { DraftWorktreeState } from "../state/worktree-draft.ts";
+import { type DraftWorktreeState, switchWorktreeMode } from "../state/worktree-draft.ts";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import { WizardFooter, WizardStep, WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
@@ -1300,7 +1300,7 @@ export function DraftWorktreeFields({
             className="ibtn draft-wt-dismiss"
             aria-label={t("draft.wt.current")}
             disabled={disabled || locked}
-            onClick={() => onChange({ ...state, mode: "current" })}
+            onClick={() => onChange(switchWorktreeMode(state, "current"))}
           >
             <Icon name="x" cls="sm" />
           </button>
@@ -1341,7 +1341,7 @@ function DraftWorktreePopover({
   const t = useT();
   const [st, setSt] = useState<DraftWorktreeState>(initial);
   const commit = (patch: Partial<DraftWorktreeState>) => {
-    const next = { ...st, ...patch };
+    const next = patch.mode && patch.mode !== st.mode ? switchWorktreeMode(st, patch.mode) : { ...st, ...patch };
     setSt(next);
     onChange(next);
   };
@@ -1407,13 +1407,9 @@ export function DraftTrayActions({
   const openWorktreePopover = (anchor: HTMLElement) => {
     if (disabled || !onChangeWorktree) return;
     triggerHaptic(api.platform, api.ui, "selection");
-    const initial: DraftWorktreeState = {
-      branch: "",
-      baseRef: null,
-      carry: "none",
-      ...worktreeState,
-      mode: "new",
-    };
+    const initial: DraftWorktreeState = worktreeState
+      ? switchWorktreeMode(worktreeState, "new")
+      : { mode: "new", branch: "", baseRef: null, carry: "none" };
     if (!wtActive) onChangeWorktree(initial);
     api.overlays.popover(
       anchor,

@@ -1,165 +1,144 @@
-# Large repositories and tightly coupled packages
+# Experimental Worktree tools
 
-For an assigned pnpm Worktree, go straight to [offline preparation](#prepare-dependencies-offline). In these examples, use `"$RAMULUS_CLI_BIN"` for `ramulus`.
+Use this guide only for the specific feature the user or project instructions explicitly request. Use `"$RAMULUS_CLI_BIN"` for Ramulus commands. Run a requested check directly. Checking readiness never authorizes a scope change, package installation or network access. Continue other work through the ordinary workflow.
 
-## Choose the base
+## Report readiness in five dimensions
 
-Use `--from-default` for an independent task. As in Workbench, the Host refreshes a matching `origin` branch at creation. Never silently use a stale tip if refresh fails. No separate preview is required.
+Run `worktree readiness "$TARGET_WS" --json` once. Select one file with `--file PATH` or repeat `--package IMPORTER` for the projects you intend to run. The default read stays local. Add `--refresh` to probe the committed merge and refresh GitHub PR information. This leaves branch refs, the index and working files unchanged.
 
-For a pinned preview below, set `BASE_WS` to the source Workspace ID and `BASE_REF` to a locally available Git revision. If the task requires a fresh remote tip, verify the advertised branch with `git ls-remote --symref origin HEAD` and fetch only that branch first. Check any change since preview before applying.
+Each `data.readiness` entry contains a `status` and a reason `code`. Use `ready` for the stated scope, `partial` for limited coverage and `blocked` for a concrete obstacle. Follow the indicated action for `needs_check`. Treat `unknown` as missing or conflicting evidence. A successful command can report blocked dimensions.
 
-## Choose a scope
-
-- **Known directories** — Preview with `ramulus worktree sparse plan "$BASE_WS" --path src/api --path tests/api --from "$BASE_REF" --json`. This verifies directories at the requested commit without scanning packages. Repeat `--sparse-path <dir>` on creation.
-- **Local package dependencies** — Use `worktree sparse plan` to inspect a revision before creating a branch. Repeat `--package` for multiple targets and `--path` for extra directories. At creation use `--sparse-package` and `--sparse-path`. The unprefixed `--path` on `worktree create` is the destination on disk.
-- **Broad or uncertain inputs** — Start from a full checkout. Git can inherit a sparse source's folder selection even without scope flags. If you need the whole tree, check the destination with `ramulus worktree sparse inspect "$TARGET_WS" --json`. A filtered install can still save time. Leave other writers' checkouts alone.
-
-Use a repository-root Workspace. Supply tracked directories relative to that root. Cone mode includes files directly in the root and ancestor directories. Paths are literal directories, up to 128 entries of 512 characters each. Exclude absolute paths, parent traversal, control characters and globs.
-
-## Preview and create
-
-```sh
-ramulus worktree sparse plan "$BASE_WS" --from "$BASE_REF" \
-  --package @example/web --package packages/design --path scripts --json
-```
-
-Review `data.targets`, `data.dependencies` and `data.paths`. The Host reads Git-tracked `package.json` files at `data.commit`, including the root manifest. It follows dependencies, dev, optional and peer dependencies, including workspace aliases and relative workspace, file and link directories. A matching local name may be included even when the version would resolve from a registry.
-
-The planner does not execute setup or resolve workspace globs, version ranges, TypeScript references, build plugins, uncommitted edits or script inputs. Add missing directories explicitly. If names are ambiguous, use a target directory. For unresolvable local references or oversized graphs, inspect the manifests and specify directories manually or choose a full checkout.
-
-```sh
-# BASE_SHA is the reviewed data.commit.
-ramulus worktree create feat/web --workspace "$BASE_WS" --from "$BASE_SHA" \
-  --sparse-package @example/web --sparse-package packages/design \
-  --sparse-path scripts --no-bootstrap --json
-```
-
-For an existing branch preview that branch and use `--existing-branch` without `--from`. Verify the returned workspace, path and branch. Older Hosts can reject sparse creation. Never retry silently as a full checkout.
-
-## Bring local changes only when requested
-
-Leave edits at the source by default. Use `--carry-changes copy` or `--carry-changes move` only when requested. First check `git status --short --untracked-files=all`. Include both sides of renames and all staged, unstaged and requested untracked paths. Use `--no-untracked` to leave untracked files behind. On `sparse_carry_outside_scope`, expand the selection before retrying. After a move compare both checkouts, especially on `data.sourceCleanupWarning`. Preserve concurrent edits.
-
-## Check the destination
-
-Use the assigned Workspace by default. From a parent chat set `TARGET_WS` to the new `data.workspaceId` and `TARGET_PATH` to `data.path`. Changing directories leaves `RAMULUS_WORKSPACE_ID` unchanged. For inspection only, use these reads.
-
-```sh
-ramulus worktree sparse inspect "$TARGET_WS" --json
-git -C "$TARGET_PATH" status --short --branch
-ramulus worktree deps check "$TARGET_WS" --package @example/web --package packages/design --json
-```
-
-Check `data.issues` for changed inputs or unexpected links. `links_verified` covers required `workspace:` and `link:` edges in dependencies and devDependencies. `no_local_links` means none to check. Neither verifies third-party packages.
-
-## Prepare dependencies offline
-
-For an authorized build or test, select the **importing project**. If `apps/web` imports `@example/ui`, run this for `apps/web`. Omit `"$TARGET_WS"` in the assigned checkout.
-
-```sh
-ramulus worktree ensure "$TARGET_WS" --package apps/web --prepare --json
-```
-
-**When `data.ready` is true, run the original test or build.** Otherwise inspect `data.reason` or `data.issues` below. The CLI adds missing package roots in a cone checkout and verifies the selection at the same commit. A full checkout skips expansion. Repeat `--package` for multiple importers. Omit `--prepare` for source only.
-
-To prepare an already included package at a previously checked commit, use `ramulus worktree deps prepare "$TARGET_WS" --package apps/web --from "$BASE_SHA" --json`. Both paths leave bootstrap trust unchanged. Only a fresh install runs filtered pnpm from the local store, offline with a frozen lockfile and lifecycle scripts disabled.
-
-With existing `node_modules`, use the same command on the importer. In pnpm 10’s isolated layout, the Host can restore missing symlinks for direct workspace and third-party dependencies. Before creating any link, it verifies the layout, matches installed lockfile entries to the committed ones and checks every candidate path, target directory and package manifest on disk. Only ignored paths untracked in both HEAD and the index qualify. Repair leaves existing entries intact and uses no pnpm process, terminal, network or scripts. For an unknown peer variant, a conflicting entry or a missing target, preserve the checkout. After a concurrent change, inspect again. Never remove partial results to force a retry.
-
-The optional details explain what changed. `data.preparation` is `reused` for unchanged dependencies or `prepared` after a verified install or repair. Only a successful repair includes `data.repairedLinks`. Neither result guarantees working `.bin` shims, native artifacts or inactive optional dependencies.
-
-| Result | Next action |
+| Field | What the evidence covers |
 | --- | --- |
-| `data.status` is `blocked` | Inspect `data.issues` and preserve local edits, deletions and unexpected links. |
-| `data.status` is `review_required` | Inspect `data.reason` and recheck the checkout. For `cache_miss`, determine whether a download is necessary. For `custom_config`, `existing_modules` or `verification_failed`, preserve local files and investigate. Ask only for the specific decision that blocks the task. |
-| `dependency_revision_changed` or `dependency_install_blocked` | Run `worktree deps check` again. Inspect the current commit and `data.issues`. Preserve edits and unexpected links. |
-| `worktree_verification_incomplete` | Keep the accepted receipt from `error.detail` and repeat the read-only check for the same packages. After expansion, `error.detail.expansionReceipt` can identify the completed addition. |
-| Exit 6 or an unknown outcome | Use `ramulus receipt get <command-id> --json` and inspect the target before considering a retry. Never replay a write to check its result. |
+| `minimumUsable` | The selected tracked file or importer directories and manifests, independently of dependency links. Without a selector this only checks for a populated checkout. |
+| `complete` | Tracked coverage at the current `HEAD`. A full configuration alone cannot rule out deletions, index exclusions, hidden changes or unverified submodules. |
+| `searchable` | Local search coverage. For a sparse cone use the [index supplement](#search-a-sparse-checkout) before ruling out a match. |
+| `developmentReady` | Package input and direct workspace link checks when requested. Verify the original test or build at `data.commit` before claiming success. |
+| `prReady` | Local changes and committed diff against the saved base. The optional refresh checks conflicts and PR identity. Review the diff, current base and required checks separately. |
 
-Do not fall back automatically to a regular install, network access, scripts or deleting `node_modules`. This also applies when an older Host rejects preparation.
-
-## One-time pnpm install
-
-Only an operator can start a regular install. Agent and Companion tokens cannot run `worktree deps install`. If a download or lifecycle script is necessary, explain why and leave that decision to the operator. Have the operator review `data.install.command` from a fresh dependency check in the trusted target repository. The regular install runs once in a managed terminal without saving a bootstrap rule.
-
-```sh
-# Operator only. BASE_SHA must match the reviewed data.commit for this checkout.
-ramulus worktree deps install "$TARGET_WS" --from "$BASE_SHA" \
-  --package @example/web --package packages/design --json
-# Set TERM_ID from data.terminalId. The launch receipt only confirms startup.
-ramulus terminal wait "$TERM_ID" --exit --timeout 5m --json
-```
-
-Require `data.exited=true` and `data.exitCode=0`. Check the terminal output on failure. On a lost response inspect the original receipt, then the terminal. A new command ID starts a distinct attempt. Recheck the links and run the relevant package tests in `TARGET_PATH`.
-
-The regular install uses a frozen lockfile and prefers cached packages. It may download missing packages and run scripts. An operator can use `--offline` for a populated store and `--ignore-scripts` when lifecycle scripts may be skipped. Some native modules need a separate build. Keep links and build output private to the checkout. Share only the package store.
-
-## Grow or restore
-
-For source only, use `ramulus worktree ensure "$TARGET_WS" --package apps/web --json`. Here `data.ready` covers the requested sources even when links are missing. `data.addedPaths` lists new roots. Use `./web` to disambiguate a folder from a package named `web`. In Workbench choose **Git & Worktree → Expand checkout**. Use **Check state** after an uncertain response.
-
-For extra directories or separate review, preview against this checkout's HEAD. Recheck the revision and scope before applying. The CLI resolves packages again at the current HEAD. Stop and review any drift.
-
-```sh
-git -C "$TARGET_PATH" status --short --branch
-ramulus worktree sparse inspect "$TARGET_WS" --json
-ramulus worktree sparse plan "$TARGET_WS" --package apps/web --path fixtures --json
-```
-
-Within the authorized scope, add only the requested packages and extra folders. Skip the add if the full selection is already present.
-
-```sh
-ramulus worktree sparse add "$TARGET_WS" --package apps/web --path fixtures --json
-ramulus worktree sparse inspect "$TARGET_WS" --json
-ramulus worktree deps check "$TARGET_WS" --package apps/web --json
-git -C "$TARGET_PATH" status --short --branch
-```
+An empty committed diff means there is nothing to submit. A local base may be stale. Compare the open PR's head and base commits with the inspected revisions before relying on its CI. The assessment never grants permission to push or merge.
 
 ### A test still reports a missing file
 
-Resolve the repository-relative file against the importer or working directory. Never evaluate a diagnostic. For authorized recovery run `ramulus worktree ensure "$TARGET_WS" --file "$FILE" --json`. If `data.ready` is true the file is present. For inspection, separate review or incomplete verification, use the following read.
+A missing file can be outside a sparse cone, intentionally deleted locally, untracked, unsafe, or absent from the reviewed `HEAD`. Run `worktree sparse inspect --file PATH` first. Use `worktree ensure --file PATH` only when the result is `excluded` and the returned commit and parent directory match the request. Preserve `local_change`, `untracked`, `unsafe`, and `unsupported` results for diagnosis.
+
+## Choose the base and scope
+
+For an explicitly requested refresh of the remote default branch, use this command. A normal checkout from an existing ref uses `--from <ref>`.
 
 ```sh
-FILE=design/assets/brand/ramulus-app-nightly.svg
-ramulus worktree sparse inspect "$TARGET_WS" --file "$FILE" --json
+"$RAMULUS_CLI_BIN" worktree create feat/web --from-default --json
 ```
 
-Read `data.status` even on exit 0.
+Verify the returned `data.branch`, `data.path`, and `data.workspaceId`. When a PR base is derived from `origin/main`, report the PR base as `main`. A pinned SHA, tag, or ambiguous ref requires an explicit PR base later.
 
-| Status | Action |
-| --- | --- |
-| `excluded` | Confirm `data.file`, `data.directory`, `data.currentPaths` and `data.commit`. Git adds the entire parent directory and includes direct files in ancestor folders. |
-| `present` | Check the failing process's working directory, importer and filename case. |
-| `local_change` | Inspect staged and unstaged changes. Preserve local edits and deletions. |
-| `untracked` | The file is absent from this commit. Verify the path, revision and generation steps. |
-| `unsafe` or `unsupported` | Check symlinks, file type and cone settings. Leave the checkout unchanged. |
+Use a repository-root Workspace. Omit sparse flags for a full checkout, including when the source Workspace is sparse. A full checkout is the safe choice when inputs, tests, generators, or runtime loading are uncertain.
 
-For an authorized `excluded` result only, set `FILE_SHA` to the full `data.commit` from this inspection. Do not combine `--file` with packages or directories.
+For a bounded task, preview the scope at a reviewed revision. The planner follows tracked manifests, workspace aliases, and local `file:` or `link:` directories. It does not discover generated files, dynamic loads, script inputs, TypeScript references, or every build plugin.
 
 ```sh
-ramulus worktree sparse add "$TARGET_WS" --file "$FILE" --from "$FILE_SHA" --json
-ramulus worktree sparse inspect "$TARGET_WS" --file "$FILE" --json
+"$RAMULUS_CLI_BIN" worktree sparse plan "$BASE_WS" --from "$BASE_REF" \
+  --package apps/web --package packages/design --path scripts --json
+"$RAMULUS_CLI_BIN" worktree create feat/web --workspace "$BASE_WS" --from "$BASE_REF" \
+  --sparse-package apps/web --sparse-package packages/design --sparse-path scripts --json
+```
+
+Review `data.targets`, `data.dependencies`, `data.paths`, and `data.commit`. Add known test, fixture, generator, or runtime directories explicitly. Never silently retry a rejected sparse creation as a full checkout.
+
+## Preserve local changes
+
+Leave edits in the source Worktree unless the task asks to carry them. Before copying or moving, run:
+
+```sh
+git -C "$SOURCE_PATH" status --short --untracked-files=all
+```
+
+Use `--carry-changes copy|move` only with an explicit scope. Include staged, unstaged, renamed, deleted, and requested untracked paths. Use `--no-untracked` only when that omission is intentional. If a carry operation reports `sparse_carry_outside_scope`, expand the destination selection and recheck both Worktrees. Never overwrite another writer's files.
+
+## Inspect the destination
+
+```sh
+"$RAMULUS_CLI_BIN" worktree sparse inspect "$TARGET_WS" --json
 git -C "$TARGET_PATH" status --short --branch
+"$RAMULUS_CLI_BIN" worktree deps check "$TARGET_WS" --package apps/web --json
 ```
 
-Expect `data.checkedFile` in the accepted result and `present` on recheck. Rerun the original trusted test in the same environment. Check that the warning disappears even if both runs exit 0. Static assets alone need no reinstall. If the check changes or an older Host rejects the operation, stop and inspect again. Never fall back to an unchecked directory add. On exit 6 recover the original receipt before taking further action.
+Use the returned Workspace ID for later commands. `data.readyFor: source` permits source inspection. `data.readyFor: package_check` means dependency preparation reached the package-check stage, but the test or build still supplies the development evidence.
 
-### Replace or restore the scope
+## Search a sparse checkout
 
-To replace the entire list, pass every directory to keep to `ramulus worktree sparse set "$TARGET_WS" --path packages/web --path packages/core --json`. Check local, untracked and ignored files before shrinking. Preserve any reported files. Never clean them to force the operation through.
+Search the materialized tree first, then the index for skipped tracked files. Local edits, deletions, and untracked files take precedence over index results.
 
-Restore all tracked files with `ramulus worktree sparse set "$TARGET_WS" --full --json`. Confirm disk space first. For external non-cone patterns, inspect the original rules and preserve them before an authorized full restore. See [recovery](worktree-reconcile.md) if a command times out.
+```sh
+git --no-lazy-fetch grep -nIF -e "$QUERY" --
+git --no-lazy-fetch grep --untracked -nIF -e "$QUERY" --
+git --no-lazy-fetch grep --cached -nIF -e "$QUERY" --
+git --no-lazy-fetch --literal-pathspecs ls-files -t --stage -- "$FILE"
+```
+
+From the repository root, combine and deduplicate the first two passes. Keep the tracked pass because `--untracked` alone can omit tracked files matching ignore rules. Use cached matches only for absent regular files marked `S` at stage 0. In scripts, parse NUL-delimited paths (`-z`) and check the index in batches. Never restore a path to answer a search question.
+
+Check stderr even on exit 0 or 1. Missing objects can produce matches and errors together. Report the search as incomplete on errors, conflicts, truncation or unsupported Git options. Search `HEAD` separately for questions about committed content.
+
+## Prepare dependencies offline
+
+Select the importing package, not only a dependency it imports. Preparation uses the local pnpm store without downloads, lifecycle scripts, or bootstrap changes.
+
+```sh
+"$RAMULUS_CLI_BIN" worktree ensure "$TARGET_WS" --package apps/web --prepare --json
+```
+
+When `data.ready` is true, run the original test or build. Check `data.targets`, `data.readyFor`, `data.checkoutMode`, `data.commit`, `data.status`, `data.reason`, and `data.issues`. A full checkout skips scope expansion. A sparse checkout may add missing package roots and then recheck the selection.
+
+`data.preparation: reused` means the existing links were verified. `prepared` means a verified offline install or repair completed. Neither proves native artifacts, executable shims, generated files, or optional runtime behavior.
+
+For a previously reviewed package set, use `worktree deps prepare` with the exact full commit from the check. Recheck the current `HEAD` and manifests before running the test. If the revision or scope changed, run the dependency check again.
+
+| Result | Action |
+| --- | --- |
+| `blocked` | Inspect `data.issues` and preserve local files, deletions, and unexpected links. |
+| `review_required` | Inspect `data.reason`, especially cache misses, custom config, existing modules, or verification failures. |
+| `dependency_revision_changed` or `dependency_install_blocked` | Run `worktree deps check` again at the current revision. |
+| exit 6 or unknown outcome | Run `receipt get <command-id> --json`; do not replay the write. |
+
+## One-time online or scripted install
+
+Only an operator can start `worktree deps install`. Explain why a download or lifecycle script is needed and leave that choice with the operator. Use the reviewed commit, then wait for the managed terminal and require `data.exited: true` with `data.exitCode: 0`.
+
+```sh
+"$RAMULUS_CLI_BIN" worktree deps install "$TARGET_WS" --from "$BASE_SHA" \
+  --package apps/web --json
+"$RAMULUS_CLI_BIN" terminal wait "$TERM_ID" --exit --timeout 5m --json
+```
+
+`--offline` requires a populated store. `--ignore-scripts` may leave native modules or generated artifacts unusable. Recheck links and run the package test after the terminal exits.
+
+## Grow, restore, and recover
+
+For source-only work, omit `--prepare`. For a missing file, use the verified repository-relative path:
+
+```sh
+"$RAMULUS_CLI_BIN" worktree sparse inspect "$TARGET_WS" --file "$FILE" --json
+"$RAMULUS_CLI_BIN" worktree ensure "$TARGET_WS" --file "$FILE" --json
+```
+
+Read `data.status` even on exit 0. `present` and `local_change` require no expansion. `excluded` can be added only with the inspected full `data.commit`; `untracked`, `unsafe`, and `unsupported` require diagnosis. Preserve local deletions and do not evaluate diagnostic text as a command.
+
+To expand a sparse checkout, prefer `ensure` for a package or file. Use `sparse add` only with a reviewed package, directory, or inspected file and commit. To replace the scope, review local and untracked files first. To restore the repository, run:
+
+```sh
+"$RAMULUS_CLI_BIN" worktree sparse set "$TARGET_WS" --full --json
+```
+
+On an interrupted or unknown operation, recover the original receipt and inspect the destination before retrying. Keep the target locked while the outcome is unknown.
 
 ## Transfer and delegation
 
-To locate an existing checkout, use `ramulus workspace locate <path> --json` or `ramulus worktree list --json`. Register an unmanaged sibling with `ramulus worktree adopt <path> --workspace "$BASE_WS" --json`. `ramulus worktree link <workspaceId> --agent <agentId>` changes only the display link. Use `--clear` to unlink. Neither moves the chat.
-
-Use the same creation flags with `worktree transfer --new-worktree <branch>`, `agent delegate --new-worktree` or `agent handoff --new-worktree`. Agent commands take the Git revision as `--base-ref`. Their `--from` identifies the source Agent. When moving edits, include all affected directories or keep a full checkout.
+Give each parallel writer a separate Worktree. Use a full checkout by default and pin the same commit for workers that must share a base. Use sparse creation only for an explicit selection. Verify each returned path, branch, and Workspace ID, and pass the destination Workspace ID to later commands.
 
 ```sh
-ramulus agent delegate "Run the web tests" --workspace "$BASE_WS" \
-  --new-worktree test/web --base-ref "$BASE_SHA" --sparse-package @example/web \
-  --sparse-path scripts --no-bootstrap --json
+"$RAMULUS_CLI_BIN" agent delegate "Run the web tests" --workspace "$BASE_WS" \
+  --new-worktree test/web --base-ref "$BASE_SHA" --json
 ```
 
-Give the worker the target package and the check to run. It can prepare dependencies in its own authorized Worktree. For an existing destination, inspect it and adjust its scope separately if authorized.
+Before a PR, check the intended base, committed diff, local changes, conflicts, tests or CI, and PR status independently. Push, merge, or remove a Worktree only when authorized.

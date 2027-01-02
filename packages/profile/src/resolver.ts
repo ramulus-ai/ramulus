@@ -416,8 +416,6 @@ function formatEnvContextLine(
 const liveOptIn =
   "Start `ramulus-computer-live` only for explicit “Go Live” or Live mode by name. “Show me the button in real time”, demos and recording never start Live.";
 const actionGuidance = "For actions, inspect, act and verify to completion.";
-const worktreeSetup = "worktree ensure --package IMPORTER --prepare --json";
-
 function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: string) => boolean): string | null {
   const { scenario, companionRole, usesSpecSkill, envContext, isReadOnly: readOnly } = options;
   const action = readOnly ? "Observe only." : `${actionGuidance} Recover stale controls yourself.`;
@@ -439,11 +437,7 @@ function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: st
       ];
       if (guides.length) lines.push(`Load ${guides.join(" and ")} directly.`);
       if (hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
-        lines.push(
-          envContext?.isWorktree && !usesSpecSkill
-            ? `\`ramulus-worktree\` → \`${worktreeSetup}\` or \`--file PATH\`. Check \`data.ready\`.`
-            : "Parallel edits → `ramulus-worktree`.",
-        );
+        lines.push("Parallel edits → `ramulus-worktree`.");
       }
       if (usesSpecSkill && hasBuiltin("ramulus-spec") && !readOnly)
         lines.push("After verification → `ramulus spec task check`.");
@@ -569,23 +563,15 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     options.scenario === "default" && !options.isReadOnly && enabledBuiltinSet?.has("ramulus-orchestration")
       ? "- Compact or start fresh → `agent compact` or `agent handoff`."
       : null;
-  const worktreeGuidance = () => {
-    if (
-      !hasBuiltin("ramulus-worktree") ||
-      !options.envContext?.isGit ||
-      !["default", "browser", "computer"].includes(options.scenario)
-    )
-      return null;
-    if (options.isReadOnly)
-      return "- Inspect with `ramulus-worktree` (sparse inspect, deps check, diff, check-conflicts).";
-    if (!options.envContext.isWorktree)
-      return "- `ramulus-worktree` → `worktree create --from-default`, `worktree ensure`, chat → `worktree transfer`.";
-    // A linked checkout can be sparse. A raw restore can undo a local deletion,
-    // and writing a blob outside the cone leaves the checkout inconsistent.
-    return `- \`ramulus-worktree\` · pnpm → \`"$RAMULUS_CLI_BIN" ${worktreeSetup}\`. ENOENT → \`--file PATH\` alone. Check \`data.ready\`.`;
-  };
-  const worktreeHint = worktreeGuidance();
-  const scenarioLine = [worktreeHint, guidance, sessionHint, studioHint].filter(Boolean).join("\n");
+  const worktreeHint =
+    hasBuiltin("ramulus-worktree") &&
+    options.envContext?.isGit &&
+    (options.scenario === "default" || options.scenario === "browser" || options.scenario === "computer")
+      ? options.isReadOnly
+        ? "- Inspect worktrees with `ramulus-worktree` (list, diff, check-conflicts)."
+        : "- Parallel → `ramulus-worktree`. Checkout → `worktree create`. Move chat → `worktree transfer`."
+      : null;
+  const scenarioLine = [guidance, worktreeHint, sessionHint, studioHint].filter(Boolean).join("\n");
   const readOnlyLine = options.isReadOnly
     ? "- Read-only role: inspect, analyze, and report without mutating repository files or Host state."
     : null;

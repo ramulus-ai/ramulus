@@ -14,7 +14,7 @@ import { ShellContext } from "../shell/context.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { activeKey, createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
-import { type DraftWorktreeState, restoreWorktreeTarget } from "../state/worktree-draft.ts";
+import { type DraftWorktreeState, restoreWorktreeTarget, switchWorktreeMode } from "../state/worktree-draft.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { DraftTargetBar, DraftTrayActions } from "./DraftTargetPickers.tsx";
@@ -643,6 +643,24 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
     expect(restoreWorktreeTarget({ ...saved, state: { ...state, mode: "current" } })).toBeUndefined();
   });
 
+  it("drops scope, setup and carry when the user leaves New Worktree", () => {
+    const target: DraftWorktreeState = {
+      mode: "new",
+      branch: "feat/demo",
+      baseRef: "origin/main",
+      carry: "move",
+      scope: { selected: [{ path: "apps/web", name: null, pkg: true }], commit: "b".repeat(40), count: 1 },
+      install: { command: "pnpm install", targets: ["apps/web"] },
+    };
+    const current = switchWorktreeMode(target, "current");
+    expect(switchWorktreeMode(current, "new")).toEqual({
+      mode: "new",
+      branch: "feat/demo",
+      baseRef: "origin/main",
+      carry: "none",
+    });
+  });
+
   const worktreeCases = [
     { baseRef: "main", scenario: "text only" },
     { baseRef: "origin/main", scenario: "attachments" },
@@ -705,7 +723,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
       const needsReview = scenario === "install retry" || scenario === "install cancel";
       const willPrepare = installing && !stale;
       const scoped = scenario === "scoped" || stale || installing;
-      const setupLabel = "Install dependencies before starting the Agent";
+      const setupLabel = "Install dependencies before starting the Agent (Experimental)";
       const recipe = { manager: "pnpm" as const, command: "pnpm --filter web install", lockfileBlob: "lock" };
       const reviewCommand = 'pnpm --filter "{apps/web}..." install';
       const firstCommit = "a".repeat(40);
@@ -931,7 +949,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           expect(options.getByRole("button", { name: `From ${baseRef}` })).toBeTruthy();
           expect(choices).not.toHaveBeenCalled();
           if (scoped) {
-            fireEvent.click(options.getByRole("switch", { name: "Selective checkout" }));
+            fireEvent.click(options.getByRole("switch", { name: "Selective checkout (Experimental)" }));
             const apply = options.getByRole("button", { name: "Save" }) as HTMLButtonElement;
             expect(apply.disabled).toBe(true);
             fireEvent.click(await options.findByRole("checkbox", { name: /@test\/web/ }));
@@ -959,7 +977,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
             );
             if (installing)
               expect((await edit.findByRole("switch", { name: setupLabel })).getAttribute("aria-checked")).toBe("true");
-            fireEvent.click(edit.getByRole("switch", { name: "Selective checkout" }));
+            fireEvent.click(edit.getByRole("switch", { name: "Selective checkout (Experimental)" }));
             fireEvent.click(edit.getByRole("button", { name: "Cancel" }));
           }
         } else fireEvent.click(pop.getByRole("button", { name: "Done" }));
@@ -982,6 +1000,13 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           reload();
           expect(await screen.findByRole("button", { name: /New Worktree.*feat\/check.*2 folders/ })).toBeTruthy();
           expect(choices).toHaveBeenCalledTimes(1);
+          expect(await screen.findByText("Review the saved folders before using selective checkout.")).toBeTruthy();
+          expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+          fireEvent.click(screen.getByRole("button", { name: "Advanced options" }));
+          const restored = within(document.querySelector<HTMLElement>(".wt-draft-options")!);
+          await restored.findByText("2 folders to check out");
+          fireEvent.click(restored.getByRole("button", { name: "Save" }));
+          expect(ui.getState().comp[tabKey]?.draftWorktree?.state.scope?.needsReview).toBeUndefined();
         }
         expect(command.mock.calls.some(([type]) => type === "worktree.create")).toBe(false);
         if (stale) {
@@ -1055,7 +1080,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
             commandId: expect.any(String),
           });
           expect(setupCommands()).toEqual([["worktree.deps.prepare", target, request.commandId]]);
-          expect(screen.queryByRole("dialog", { name: "Install dependencies" })).toBeNull();
+          expect(screen.queryByRole("dialog", { name: "Install dependencies (Experimental)" })).toBeNull();
           expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
           expect(checkLinks).not.toHaveBeenCalled();
           expect(client.streamTerminal).not.toHaveBeenCalled();
@@ -1070,10 +1095,10 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
             await waitFor(() => expect(host.recoverReceipt).toHaveBeenCalledWith(request, expect.anything()));
           } else if (needsReview) {
             await screen.findByText("Some packages need to be downloaded.");
-            expect(screen.queryByRole("dialog", { name: "Install dependencies" })).toBeNull();
+            expect(screen.queryByRole("dialog", { name: "Install dependencies (Experimental)" })).toBeNull();
             expect(checkLinks).not.toHaveBeenCalled();
-            fireEvent.click(screen.getByRole("button", { name: "Install dependencies" }));
-            const confirm = within(await screen.findByRole("dialog", { name: "Install dependencies" }));
+            fireEvent.click(screen.getByRole("button", { name: "Install dependencies (Experimental)" }));
+            const confirm = within(await screen.findByRole("dialog", { name: "Install dependencies (Experimental)" }));
             expect(confirm.getByText(reviewCommand)).toBeTruthy();
             expect(checkLinks).toHaveBeenCalledExactlyOnceWith(target.workspaceId, target.packages);
             expect(setupCommands()).toHaveLength(1);
@@ -1090,10 +1115,10 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
               expect(client.streamTerminal).not.toHaveBeenCalled();
               return;
             }
-            fireEvent.click(confirm.getByRole("button", { name: "Install dependencies" }));
+            fireEvent.click(confirm.getByRole("button", { name: "Install dependencies (Experimental)" }));
           } else if (scenario === "install wrong links") {
             await screen.findByText("Check dependency links and project files.");
-            expect(screen.queryByRole("button", { name: "Install dependencies" })).toBeNull();
+            expect(screen.queryByRole("button", { name: "Install dependencies (Experimental)" })).toBeNull();
             expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
             fireEvent.click(screen.getByRole("button", { name: "Continue without installing" }));
           }
@@ -1128,8 +1153,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           }),
         );
         const first = command.mock.calls.find(([type]) => type === "worktree.create")![1];
-        if (baseRef === "main") expect(first).not.toHaveProperty("refreshBase");
-        else expect(first).toMatchObject({ refreshBase: true });
+        expect(first).not.toHaveProperty("refreshBase");
         if (scenario === "authority changed") {
           await screen.findByText(/Reconnect to the original Host/);
           expect(ui.getState().drafts[tabKey]).toBe("Check branch");
@@ -1146,6 +1170,8 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           });
         else {
           expect(first).toMatchObject({ runBootstrap: true });
+          expect(first).not.toHaveProperty("sparsePaths");
+          expect(first).not.toHaveProperty("sparsePackages");
           expect(first).not.toHaveProperty("expectedSparseCommit");
           expect(choices).not.toHaveBeenCalled();
         }

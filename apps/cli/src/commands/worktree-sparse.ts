@@ -4,6 +4,7 @@ import {
   type CommandOf,
   type Receipt,
   type WorktreeDependencyCheck,
+  type WorktreeSparseCheckoutMode,
   type WorktreeSparseFile,
   WorktreeSparseFilePath,
 } from "@ramulus/core";
@@ -20,6 +21,7 @@ import {
 import type { CommandRegistry, FlagDoc } from "../framework/registry.ts";
 import { cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
+import { assessWorktree } from "./worktree-readiness.ts";
 
 const workspaceFlag: FlagDoc = { name: "workspace", type: "string", description: "Repository root Workspace ID" };
 const fileFlag: FlagDoc = { name: "file", type: "string", description: "One repository-relative file to check" };
@@ -30,9 +32,13 @@ const packageFlag: FlagDoc = {
   description: "Package name or directory and its local dependencies (repeatable)",
 };
 export const sparseCreationFlags: FlagDoc[] = [
-  { ...pathFlag, name: "sparse-path" },
-  { ...packageFlag, name: "sparse-package" },
+  { ...pathFlag, name: "sparse-path", description: "Experimental · Directory to check out (repeatable)" },
+  { ...packageFlag, name: "sparse-package", description: "Experimental · Package and local dependencies (repeatable)" },
 ];
+export const sparseCreationHelpZh: Record<string, string> = {
+  "sparse-path": "实验性 · 限定检出的仓库目录，可重复指定",
+  "sparse-package": "实验性 · 包名或目录及其本地依赖，可重复指定",
+};
 
 function values(parsed: ParsedArgs, name: string, env: NodeJS.ProcessEnv): string[] {
   return (parsed.flags.get(name) ?? []).map((value) => {
@@ -162,9 +168,10 @@ function ensured(
   addedPaths: string[],
   receipt: Receipt | null,
   env: NodeJS.ProcessEnv,
+  checkoutMode?: WorktreeSparseCheckoutMode,
 ) {
   const ready = "file" in check.data ? check.data.status === "present" : check.data.status !== "blocked";
-  const data = { workspaceId, ready, ...check.data, addedPaths };
+  const data = { workspaceId, ready, readyFor: ready ? "source" : null, checkoutMode, ...check.data, addedPaths };
   return {
     data,
     receipt,
@@ -203,7 +210,7 @@ async function prepareDependencies(
     });
   if (!result || result.workspaceId !== workspaceId || result.commit !== commit) throw incomplete();
   if (result.status === "review_required") {
-    const data = { workspaceId, commit, status: result.status, reason: result.reason };
+    const data = { workspaceId, commit, status: result.status, reason: result.reason } as const;
     return {
       data,
       receipt,
@@ -280,7 +287,8 @@ async function ensureInputs(
     const links = requireHostMethod(client, "worktreeDependencies");
     const inspectScope = requireHostMethod(client, "workspaceSparseCheckout");
     const scope = await inspectScope(id);
-    if (scope.mode === "full") return ensured(id, dependencyResult(await links(id, packages), env), [], null, env);
+    if (scope.mode === "full")
+      return ensured(id, dependencyResult(await links(id, packages), env), [], null, env, scope.mode);
     if (!scope.coneMode) {
       throw new CliError({
         exitCode: EXIT_CONFLICT,
@@ -295,7 +303,7 @@ async function ensureInputs(
     // Reuse the graph already read for dependency checks. Older Hosts can
     // still supply the plan separately at the inspected revision.
     const before = await links(id, packages);
-    const inspection = () => ensured(id, dependencyResult(before, env), [], null, env);
+    const inspection = () => ensured(id, dependencyResult(before, env), [], null, env, scope.mode);
     if (
       before.status === "blocked" &&
       (!before.issues.length ||
@@ -342,7 +350,7 @@ async function ensureInputs(
     ) {
       throw new Error("package_unverified");
     }
-    return ensured(id, dependencyResult(after, env), additions, receipt, env);
+    return ensured(id, dependencyResult(after, env), additions, receipt, env, actual.mode);
   } catch (error) {
     // Never report an accepted mutation as failed, or replay it when a
     // follow-up read fails. Preserve the original command ID for recovery.
@@ -364,11 +372,52 @@ async function ensureInputs(
 export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
+    subcommand: "readiness",
+    summary:
+      "Experimental · Check source, checkout, search, development and PR readiness without changing the Worktree",
+    usage: "ramulus worktree readiness [workspaceId] [--file <path> | --package <importer> ...] [--refresh] [--json]",
+    flags: [
+      workspaceFlag,
+      fileFlag,
+      packageFlag,
+      { name: "refresh", type: "boolean", description: "Look up the PR on GitHub and check the local merge" },
+    ],
+    helpZh: {
+      summary: "实验性 · 只读检查源码、检出范围、搜索、开发和 PR 准备情况",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        file: "相对仓库根目录的文件路径",
+        package: "引用依赖的包名或目录，可重复指定",
+        refresh: "查询 GitHub 上的 PR 并检查本地合并冲突",
+      },
+    },
+    requiredCapabilities: ["workspace.read"],
+    handler: async ({ parsed, args, env }) => {
+      const id = workspace(args, parsed, env);
+      const file = sparseFile(parsed, env);
+      const packages = values(parsed, "package", env);
+      if (file && packages.length)
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_sparse_selection",
+          message: cliText("Choose either --file or --package.", "请在 --file 和 --package 中选择一项。", env),
+        });
+      const target = await resolveSingleTarget(parsed, env);
+      try {
+        return await assessWorktree(target.client, id, file, packages, flagBool(parsed, "refresh"), env);
+      } finally {
+        target.close();
+      }
+    },
+  });
+  registry.register({
+    family: "worktree",
     subcommand: "ensure",
     view: "summary",
-    summary: "Ensure a file or package is in scope. Add --prepare for offline pnpm setup. Check data.ready.",
+    summary:
+      "Experimental · Ensure a file or package is in scope. Add --prepare for offline pnpm setup. Check data.ready.",
     helpZh: {
-      summary: "补齐文件或包。加 --prepare 可离线准备 pnpm 依赖。查看 data.ready 判断能否继续。",
+      summary: "实验性 · 补齐文件或包。加 --prepare 可离线准备 pnpm 依赖。data.ready 为真后，再运行目标检查。",
       flags: {
         workspace: "仓库根工作区 ID",
         file: "相对仓库根目录的文件路径",
@@ -463,6 +512,9 @@ export function registerSparseCommands(registry: CommandRegistry): void {
           workspaceId: id,
           commit: check.commit,
           ready,
+          readyFor: ready ? "package_check" : null,
+          checkoutMode: check.checkoutMode,
+          targets: check.targets,
           addedPaths: check.addedPaths,
           ...(expansionReceipt ? { expansionCommandId: expansionReceipt.commandId } : {}),
           status: result.status,
@@ -486,9 +538,16 @@ export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "deps check",
-    summary: "Check committed pnpm inputs and direct workspace links in a checkout",
+    summary: "Experimental · Check committed pnpm inputs and direct workspace links in a checkout",
     usage: "ramulus worktree deps check [workspaceId] --package <name-or-dir> ... [--json]",
     flags: [workspaceFlag, packageFlag],
+    helpZh: {
+      summary: "实验性 · 检查工作树中已提交的 pnpm 输入和直接工作区链接",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        package: "包名或目录，可重复指定",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, args, env }) => {
       const id = workspace(args, parsed, env);
@@ -511,13 +570,21 @@ export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "deps prepare",
-    summary: "Prepare selected Worktree packages from the local pnpm store without scripts or downloads",
+    summary: "Experimental · Prepare selected Worktree packages from the local pnpm store without scripts or downloads",
     usage: "ramulus worktree deps prepare [workspaceId] --package <name-or-dir> ... [--from <commit>] [--json]",
     flags: [
       workspaceFlag,
       packageFlag,
       { name: "from", type: "string", description: "Expected full commit from the package check" },
     ],
+    helpZh: {
+      summary: "实验性 · 使用本地 pnpm store 准备选定工作树包，不运行脚本或下载",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        package: "包名或目录，可重复指定",
+        from: "包检查返回的完整提交哈希",
+      },
+    },
     requiredCapabilities: ["workspace.read", "worktree.manage"],
     mutating: true,
     handler: async ({ parsed, args, env }) => {
@@ -552,7 +619,7 @@ export function registerSparseCommands(registry: CommandRegistry): void {
     family: "worktree",
     subcommand: "deps install",
     operatorOnly: true,
-    summary: "Start one reviewed pnpm install in a Host terminal without changing bootstrap trust",
+    summary: "Experimental · Start one reviewed pnpm install in a Host terminal without changing bootstrap trust",
     usage:
       "ramulus worktree deps install <workspaceId> --package <name-or-dir> ... --from <commit> [--offline] [--ignore-scripts] [--json]",
     flags: [
@@ -562,6 +629,16 @@ export function registerSparseCommands(registry: CommandRegistry): void {
       { name: "offline", type: "boolean", description: "Require packages to be present in the local store" },
       { name: "ignore-scripts", type: "boolean", description: "Skip lifecycle scripts for this install" },
     ],
+    helpZh: {
+      summary: "实验性 · 在 Host 终端启动一次经复核的 pnpm 安装，不改变 bootstrap 信任设置",
+      flags: {
+        workspace: "目标工作区 ID",
+        package: "包名或目录，可重复指定",
+        from: "依赖检查或稀疏计划返回的完整复核提交哈希",
+        offline: "要求所需包已存在于本地 store",
+        "ignore-scripts": "跳过本次安装的生命周期脚本",
+      },
+    },
     requiredCapabilities: ["worktree.manage"],
     mutating: true,
     handler: async ({ parsed, args, env }) => {
@@ -631,7 +708,8 @@ export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "sparse plan",
-    summary: "Preview tracked directories or a local package dependency graph without creating a Worktree",
+    summary:
+      "Experimental · Preview tracked directories or a local package dependency graph without creating a Worktree",
     usage:
       "ramulus worktree sparse plan [workspaceId] [--package <name-or-dir>] [--path <dir>] [--from <ref>] [--json]",
     flags: [
@@ -640,6 +718,15 @@ export function registerSparseCommands(registry: CommandRegistry): void {
       pathFlag,
       { name: "from", type: "string", description: "Git revision to inspect (default HEAD)" },
     ],
+    helpZh: {
+      summary: "实验性 · 预览已跟踪目录或本地包依赖图，不创建工作树",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        package: "包名或目录及其本地依赖，可重复指定",
+        path: "相对仓库根目录的目录，可重复指定",
+        from: "要检查的 Git 修订，默认使用 HEAD",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, args, env }) => {
       const workspaceId = workspace(args, parsed, env);
@@ -690,9 +777,16 @@ export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "sparse inspect",
-    summary: "Inspect the current Git checkout scope for a Workspace",
+    summary: "Experimental · Inspect the current Git checkout scope for a Workspace",
     usage: "ramulus worktree sparse inspect [workspaceId] [--file <path>] [--json]",
     flags: [workspaceFlag, fileFlag],
+    helpZh: {
+      summary: "实验性 · 检查工作区当前 Git 检出范围",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        file: "要检查的相对仓库根目录文件",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, args, env }) => {
       const workspaceId = workspace(args, parsed, env);
@@ -725,7 +819,7 @@ export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "sparse add",
-    summary: "Expand a sparse checkout with directories or packages and their local dependencies",
+    summary: "Experimental · Expand a sparse checkout with directories or packages and their local dependencies",
     usage:
       "ramulus worktree sparse add [workspaceId] ([--package <name-or-dir>] [--path <dir>] ... | --file <path> --from <commit>) [--json]",
     flags: [
@@ -735,6 +829,16 @@ export function registerSparseCommands(registry: CommandRegistry): void {
       fileFlag,
       { name: "from", type: "string", description: "Full commit from sparse inspect --file" },
     ],
+    helpZh: {
+      summary: "实验性 · 扩展稀疏检出，加入目录或包及其本地依赖",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        path: "相对仓库根目录的目录，可重复指定",
+        package: "包名或目录及其本地依赖，可重复指定",
+        file: "要按复核提交加入的相对仓库根目录文件",
+        from: "sparse inspect --file 返回的完整提交哈希",
+      },
+    },
     requiredCapabilities: ["worktree.manage"],
     mutating: true,
     handler: async ({ parsed, args, env }) => {
@@ -812,9 +916,17 @@ export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "sparse set",
-    summary: "Replace the sparse checkout directories or restore a full checkout",
+    summary: "Experimental · Replace the sparse checkout directories or restore a full checkout",
     usage: "ramulus worktree sparse set [workspaceId] (--path <dir> ... | --full)",
     flags: [workspaceFlag, pathFlag, { name: "full", type: "boolean", description: "Restore the complete checkout" }],
+    helpZh: {
+      summary: "实验性 · 替换稀疏检出目录，或恢复完整检出",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        path: "相对仓库根目录的目录，可重复指定",
+        full: "恢复完整检出",
+      },
+    },
     requiredCapabilities: ["worktree.manage"],
     mutating: true,
     handler: async ({ parsed, args, env }) => {

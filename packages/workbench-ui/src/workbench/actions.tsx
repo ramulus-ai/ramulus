@@ -257,7 +257,9 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
           Boolean(uiState.submissions[key]));
       const matchesTargetDraft = (k: string) => {
         if (!k.startsWith(DRAFT_PREFIX)) return false;
-        const effectiveWs = uiState.comp[k]?.workspaceId ?? wsAndRest(k).ws;
+        const comp = uiState.comp[k];
+        if (comp?.pendingWorktree || comp?.draftWorktree?.state.mode === "new") return false;
+        const effectiveWs = comp?.workspaceId ?? wsAndRest(k).ws;
         return effectiveWs === target;
       };
       // Only reuse an existing draft tab that already belongs to the target pane — never jump focus back
@@ -833,6 +835,7 @@ export function findReusableOpenDraftKey(
     if (!k.startsWith(DRAFT_PREFIX)) return false;
     if (uiState.submissions[k]) return false;
     const comp = uiState.comp[k];
+    if (comp?.pendingWorktree || comp?.draftWorktree?.state.mode === "new") return false;
     const effectiveWs = comp?.workspaceId ?? wsAndRest(k).ws;
     if (effectiveWs !== workspaceId) return false;
     if (

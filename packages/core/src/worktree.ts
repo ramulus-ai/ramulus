@@ -145,6 +145,57 @@ export const WorktreeSparseCheckout = z.object({
 });
 export type WorktreeSparseCheckout = z.infer<typeof WorktreeSparseCheckout>;
 
+export interface WorktreeReadinessOptions {
+  file?: string;
+  packages?: string[];
+  checkConflicts?: boolean;
+}
+
+/** Local Git evidence for one checkout. Null means that probe was inconclusive or skipped. */
+export const WorktreeReadiness = z.object({
+  commit: z.string(),
+  branch: z.string().nullable(),
+  checkoutMode: WorktreeSparseCheckoutMode.nullable(),
+  coneMode: z.boolean().nullable(),
+  index: z
+    .object({
+      populated: z.boolean(),
+      skipped: z.boolean(),
+      assumedUnchanged: z.boolean(),
+      submodules: z.boolean(),
+    })
+    .nullable(),
+  file: WorktreeSparseFile.nullable(),
+  dependencies: WorktreeDependencyCheck.pick({
+    commit: true,
+    targets: true,
+    status: true,
+    checkedLinks: true,
+    issues: true,
+  })
+    .extend({ targetsPresent: z.boolean().nullable() })
+    .nullable(),
+  changes: z
+    .object({
+      staged: z.number().int().nonnegative(),
+      unstaged: z.number().int().nonnegative(),
+      untracked: z.number().int().nonnegative(),
+      deleted: z.boolean(),
+      unmerged: z.boolean(),
+    })
+    .nullable(),
+  base: z
+    .object({
+      ref: z.string(),
+      branch: z.string(),
+      commit: z.string(),
+      hasDiff: z.boolean().nullable(),
+      cleanMerge: z.boolean().nullable(),
+    })
+    .nullable(),
+});
+export type WorktreeReadiness = z.infer<typeof WorktreeReadiness>;
+
 /** Git cone directories include their descendants, but not siblings with a
  * common name prefix. Fold nested selections even when the parent comes last. */
 export function additionalSparsePaths(current: readonly string[], requested: readonly string[]): string[] {
@@ -206,11 +257,13 @@ export const WorktreeOperation = z.object({
   /** Workspaces covered by a cascade removal or merge with source cleanup. */
   additionalWorkspaceIds: z.array(Id).optional(),
   branch: z.string().nullable(),
+  /** Original create base for PR and diff defaults after recovery. Older records omit this. */
+  baseRef: z.string().nullable().optional(),
   status: WorktreeOperationStatus,
   workspaceId: Id.nullable(),
   projectId: Id.nullable(),
   error: z.string().nullable(),
-  /** Desired sparse checkout state for a durable `worktree.sparse.*` operation. */
+  /** Intended scope for creation or a durable `worktree.sparse.*` operation. */
   sparseCheckout: WorktreeSparseCheckout.nullable().optional(),
   /** Revision checked before creating a new sparse checkout. */
   sparseCommit: z.string().optional(),
@@ -232,6 +285,9 @@ export const GitPullRequestSummary = z.object({
   url: z.string(),
   headRefName: z.string(),
   baseRefName: z.string(),
+  headRefOid: z.string().optional(),
+  baseRefOid: z.string().optional(),
+  isCrossRepository: z.boolean().optional(),
   updatedAt: z.string().nullable().optional(),
 });
 export type GitPullRequestSummary = z.infer<typeof GitPullRequestSummary>;

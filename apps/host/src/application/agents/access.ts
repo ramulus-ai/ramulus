@@ -1848,6 +1848,7 @@ export class AgentAccessService {
     )
       return fence === null;
     if (path === Routes.workspaceLocate && method === "GET") return true;
+    if (/^\/api\/workspaces\/[^/]+\/worktree-readiness$/.test(path)) return method === "GET" && fence === null;
     if (path === Routes.worktreeDiscovery) {
       return method === "GET";
     }

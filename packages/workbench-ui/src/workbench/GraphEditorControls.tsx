@@ -415,11 +415,16 @@ export function GraphNodeInlineEditor({
         ? undefined
         : wtMode === "new"
           ? {
-              sourceWorkspaceId: rootWorkspaceId ?? asgn?.targetWorkspaceId ?? item.node.workspaceId,
+              // A replacement branch does not inherit invisible checkout selections or a move of local edits.
+              sourceWorkspaceId:
+                initialWorktree?.sourceWorkspaceId ??
+                rootWorkspaceId ??
+                asgn?.targetWorkspaceId ??
+                item.node.workspaceId,
               carryChanges: "none",
               includeUntracked: true,
-              runBootstrap: true,
-              ...initialWorktree,
+              runBootstrap: initialWorktree?.runBootstrap ?? true,
+              ...(initialWorktree?.baseRef ? { baseRef: initialWorktree.baseRef } : {}),
               branch:
                 cleanBranch ||
                 `feat/${cleanTitle

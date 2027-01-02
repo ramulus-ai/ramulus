@@ -145,6 +145,80 @@ describe("Ramulus CLI framework, 4-level help, Pinned Agent Mode & anti-corrupti
     expect(parsedSchema.data.inputSchema).toBeTruthy();
   });
 
+  it("renders Worktree command help in Simplified Chinese", async () => {
+    const cases = [
+      [["worktree", "create", "--help"], "原子创建并登记一个兄弟 Git 工作树"],
+      [["worktree", "deps", "check", "--help"], "检查工作树中已提交的 pnpm 输入和直接工作区链接"],
+      [["worktree", "deps", "prepare", "--help"], "使用本地 pnpm store 准备选定工作树包，不运行脚本或下载"],
+      [["worktree", "deps", "install", "--help"], "在 Host 终端启动一次经复核的 pnpm 安装，不改变 bootstrap 信任设置"],
+      [["worktree", "sparse", "plan", "--help"], "预览已跟踪目录或本地包依赖图，不创建工作树"],
+      [["worktree", "sparse", "inspect", "--help"], "检查工作区当前 Git 检出范围"],
+      [["worktree", "sparse", "add", "--help"], "扩展稀疏检出，加入目录或包及其本地依赖"],
+      [["worktree", "sparse", "set", "--help"], "替换稀疏检出目录，或恢复完整检出"],
+      [["worktree", "list", "--help"], "列出仓库族中的所有 Git 工作树"],
+      [["worktree", "status", "--help"], "worktree list 的别名，显示每个工作树的改动数量和活跃 Agent"],
+      [["worktree", "readiness", "--help"], "只读检查源码、检出范围、搜索、开发和 PR 准备情况"],
+      [["worktree", "transfer", "--help"], "将 Agent 会话迁移并继续运行在新的或现有兄弟工作树中，可携带未提交改动"],
+      [["worktree", "link", "--help"], "将现有 Agent 关联到工作树，不移动会话"],
+      [["worktree", "adopt", "--help"], "将现有的未登记 Git 工作树接管到 Ramulus"],
+      [["worktree", "discover", "--help"], "快速扫描各项目中的未登记 Git 工作树，不启动子进程"],
+      [["worktree", "discovery-config", "--help"], "查看或更新 Host 级统一工作树自动发现设置"],
+      [["worktree", "adopt-batch", "--help"], "将多个已发现的未登记 Git 工作树原子接管到项目中"],
+      [["worktree", "diff", "--help"], "比较两个兄弟工作树，不修改任一工作树"],
+      [["worktree", "check-conflicts", "--help"], "使用 git merge-tree --write-tree 做零副作用的合并冲突检查"],
+      [["worktree", "sync", "--help"], "通过 rebase 或 merge 将工作树同步到基线或指定 Git 引用"],
+      [["worktree", "merge", "--help"], "将源工作树分支合并到目标工作树"],
+      [["worktree", "remove", "--help"], "立即移除派生工作树，可停止任务、删除检出和分支，并处理子工作树"],
+      [["worktree", "ops", "--help"], "列出持久化的工作树操作，检查未解决或被锁定的操作"],
+      [["worktree", "reconcile", "--help"], "恢复一个中断或被隔离锁定的工作树操作"],
+    ] as const;
+    for (const [args, summary] of cases) {
+      const result = await runCli(args, { RAMULUS_LOCALE: "zh-CN" });
+      expect(result.exitCode, `${args.join(" ")} stderr=${result.stderr}`).toBe(EXIT_OK);
+      expect(result.stdout).toContain(summary);
+    }
+
+    for (const pair of [
+      ["worktree", "create"],
+      ["worktree", "transfer"],
+      ["agent", "delegate"],
+      ["agent", "handoff"],
+    ]) {
+      const brief = await runCli([...pair, "--help"], { RAMULUS_LOCALE: "zh-CN" });
+      expect(brief.stdout).not.toMatch(/--sparse-|--from-default/);
+      const detailed = await runCli([...pair, "--help", "--full"], { RAMULUS_LOCALE: "zh-CN" });
+      expect(detailed.stdout).toContain("实验性 · 限定检出的仓库目录");
+      expect(detailed.stdout).toContain("实验性 · 包名或目录");
+    }
+    const create = await runCli(["worktree", "create", "--help", "--full"], { RAMULUS_LOCALE: "zh-CN" });
+    expect(create.stdout).toContain("--from-default");
+    expect(create.stdout).toContain("源工作区 ID");
+    expect(create.stdout).toContain("实验性 · 限定检出的仓库目录");
+    const install = await runCli(["worktree", "deps", "install", "--help", "--full"], { RAMULUS_LOCALE: "zh-CN" });
+    expect(install.stdout).toContain("跳过本次安装的生命周期脚本");
+    for (const op of [["readiness"], ["ensure"], ["sparse", "plan"], ["deps", "prepare"]]) {
+      for (const [locale, label] of [
+        ["zh-CN", "实验性"],
+        ["en", "Experimental"],
+      ] as const) {
+        const result = await runCli(["worktree", ...op, "--help"], { RAMULUS_LOCALE: locale });
+        expect(result.stdout).toContain(label);
+      }
+    }
+    const transfer = await runCli(["worktree", "transfer", "--help", "--full"], { RAMULUS_LOCALE: "zh-CN" });
+    expect(transfer.stdout).toContain("新工作树");
+    expect(transfer.stdout).toContain("携带未提交改动");
+    expect(transfer.stdout).toContain("限定检出的仓库目录");
+    const discovery = await runCli(["worktree", "discovery-config", "--help", "--full"], {
+      RAMULUS_LOCALE: "zh-CN",
+    });
+    expect(discovery.stdout).toContain("不接管当前已发现的工作树");
+    const removal = await runCli(["worktree", "remove", "--help", "--full"], { RAMULUS_LOCALE: "zh-CN" });
+    expect(removal.stdout).toContain("未提交改动");
+    expect(removal.stdout).toContain("未合并的分支");
+    expect(removal.stdout).toContain("子工作树策略");
+  });
+
   it("enforces Pinned Agent Mode: forbids --host/--all-hosts/--hosts and operator commands with exit code 3", async () => {
     const agentEnv: NodeJS.ProcessEnv = {
       RAMULUS_HOST_URL: "http://127.0.0.1:4317",
@@ -497,7 +571,207 @@ describe("Agent Worktree automation", () => {
     expect((await run("create", "child")).exitCode).toBe(EXIT_OK);
     expect(writes[2]).toMatchObject({ sourceWorkspaceId: "w-1", baseRef: null });
     expect(writes[2]).not.toHaveProperty("refreshBase");
+    for (const request of writes.slice(1)) {
+      expect(request).not.toHaveProperty("sparsePaths");
+      expect(request).not.toHaveProperty("sparsePackages");
+    }
     expect(requests).toEqual(["/api/commands"]);
+    requests.length = 0;
+    expect((await run("create", "child", "--from", "origin/trunk")).exitCode).toBe(EXIT_OK);
+    expect(writes[3]).toMatchObject({ baseRef: "origin/trunk", runBootstrap: true });
+    expect(writes[3]).not.toHaveProperty("refreshBase");
+    expect(requests).toEqual(["/api/commands"]);
+  });
+
+  const evidence = {
+    commit,
+    branch: "feature",
+    checkoutMode: "full",
+    coneMode: null,
+    file: null,
+    dependencies: null,
+    index: { populated: true, skipped: false, assumedUnchanged: false, submodules: false },
+    changes: { staged: 0, unstaged: 0, untracked: 0, deleted: false, unmerged: false },
+    base: { ref: "origin/main", branch: "main", commit: "b".repeat(40), hasDiff: true, cleanMerge: null },
+  };
+  const links = {
+    commit,
+    targets: selected,
+    targetsPresent: true,
+    status: "links_verified",
+    checkedLinks: 1,
+    issues: [],
+  };
+
+  it("uses one local read for the selected Worktree and keeps setup separate from development", async () => {
+    const requests: string[] = [];
+    let body: unknown = evidence;
+    const run = await create((req, path, query) => {
+      requests.push(`${req.method} ${path}?${query}`);
+      return { body };
+    });
+    const assess = async () => {
+      const result = await run("readiness", "w-2", "--package", "@example/web", "--package", "packages/ui");
+      expect(result.exitCode, result.stderr).toBe(EXIT_OK);
+      return JSON.parse(result.stdout).data;
+    };
+    body = { ...evidence, dependencies: { ...links, targets: ["apps/web", "packages/ui"] } };
+    const result = await assess();
+    expect(requests).toEqual([
+      "GET /api/workspaces/w-2/worktree-readiness?package=%40example%2Fweb&package=packages%2Fui",
+    ]);
+    expect(result).toMatchObject({
+      workspaceId: "w-2",
+      commit,
+      checkoutMode: "full",
+      readiness: {
+        minimumUsable: { status: "ready", code: "package_present" },
+        complete: { status: "ready", code: "full_checkout" },
+        searchable: { status: "ready", code: "local_files" },
+        developmentReady: { status: "needs_check", code: "run_check" },
+        prReady: { status: "needs_check", code: "refresh_pr" },
+      },
+      evidence: { pr: null, dependencies: { checkedLinks: 1 } },
+    });
+    body = {
+      ...evidence,
+      dependencies: { ...links, status: "blocked", issues: [{ kind: "wrong_link", path: "apps/web/node_modules/ui" }] },
+    };
+    expect((await assess()).readiness).toMatchObject({
+      minimumUsable: { status: "ready" },
+      developmentReady: { status: "blocked", code: "dependency_blocked" },
+    });
+    body = { ...evidence, dependencies: { ...links, targetsPresent: false, status: "blocked" } };
+    expect((await assess()).readiness.minimumUsable).toEqual({ status: "blocked", code: "package_unavailable" });
+    body = { ...evidence, dependencies: { ...links, commit: "c".repeat(40) } };
+    expect(await assess()).toMatchObject({
+      readiness: { minimumUsable: { status: "unknown" }, developmentReady: { status: "unknown" } },
+      evidence: { dependencies: null },
+    });
+  });
+
+  it("does not claim full search, restore deleted files or discard uncertainty", async () => {
+    let body: unknown = evidence;
+    const requests: string[] = [];
+    const run = await create((req, path, query) => {
+      requests.push(`${req.method} ${path}?${query}`);
+      return { body };
+    });
+    const read = async () => JSON.parse((await run("readiness", "--file", file)).stdout).data.readiness;
+    body = {
+      ...evidence,
+      checkoutMode: "sparse",
+      coneMode: true,
+      index: { ...evidence.index, skipped: true },
+      file: { file, commit, status: "excluded", currentPaths: selected, directory: "fixtures/data" },
+    };
+    expect(await read()).toMatchObject({
+      minimumUsable: { status: "blocked", code: "file_excluded" },
+      complete: { status: "partial" },
+      searchable: { status: "needs_check", code: "local_files_plus_git_index" },
+      developmentReady: { status: "blocked" },
+    });
+    expect(requests).toEqual(["GET /api/workspaces/w-1/worktree-readiness?file=fixtures%2Fdata%2Fone.json"]);
+    body = {
+      ...evidence,
+      file: { file, commit, status: "local_change" },
+      changes: { ...evidence.changes, deleted: true, staged: 1 },
+    };
+    expect(await read()).toMatchObject({
+      minimumUsable: { status: "blocked", code: "file_unavailable" },
+      complete: { status: "partial" },
+      searchable: { status: "unknown" },
+      prReady: { code: "uncommitted_changes" },
+    });
+    body = { ...evidence, changes: null, file: { file, commit: "b".repeat(40), status: "present" } };
+    expect(await read()).toMatchObject({
+      minimumUsable: { status: "unknown" },
+      complete: { status: "unknown" },
+      prReady: { status: "unknown" },
+    });
+    body = { ...evidence, index: { ...evidence.index, assumedUnchanged: true } };
+    expect(await read()).toMatchObject({ complete: { status: "unknown" }, searchable: { status: "unknown" } });
+    body = { ...evidence, index: { ...evidence.index, skipped: true } };
+    expect((await read()).complete.status).toBe("partial");
+    body = { ...evidence, index: { ...evidence.index, submodules: true } };
+    expect((await read()).searchable.code).toBe("check_submodules");
+    const calls = requests.length;
+    expect((await run("readiness", "w-1", "--workspace", "w-2")).exitCode).toBe(EXIT_USAGE);
+    expect((await run("readiness", "--file", file, "--package", "apps/web")).exitCode).toBe(EXIT_USAGE);
+    expect(requests).toHaveLength(calls);
+  });
+
+  it("refreshes PR evidence only on request and checks both commits before reporting a matching PR", async () => {
+    const requests: string[] = [];
+    const pr = {
+      number: 42,
+      title: "Test",
+      state: "OPEN",
+      headRefName: "feature",
+      baseRefName: "main",
+      url: "https://example.invalid/pull/42",
+      headRefOid: commit,
+      baseRefOid: evidence.base.commit,
+      isCrossRepository: false,
+    };
+    let lookup: unknown = null;
+    let failure = 0;
+    let local: unknown = { ...evidence, base: { ...evidence.base, cleanMerge: true } };
+    const run = await create((req, path, query) => {
+      requests.push(`${req.method} ${path}?${query}`);
+      if (path.endsWith("/worktree-readiness")) return { body: local };
+      if (failure) return { status: failure, body: { error: "failed" } };
+      return {
+        body: {
+          ghStatus: "ready",
+          ghMessage: null,
+          repoSlug: "org/repo",
+          branch: "feature",
+          defaultBaseBranch: "main",
+          upstream: "origin/feature",
+          upstreamAhead: 0,
+          upstreamBehind: 0,
+          pr: lookup,
+          compareUrl: null,
+          fetchedAt: 1,
+        },
+      };
+    });
+    const read = async () => JSON.parse((await run("readiness", "--refresh")).stdout).data.readiness.prReady;
+    expect(await read()).toEqual({ status: "needs_check", code: "review_checks" });
+    expect(requests.sort()).toEqual([
+      "GET /api/workspaces/w-1/git/pr-status?refresh=1&readiness=1",
+      "GET /api/workspaces/w-1/worktree-readiness?checkConflicts=1",
+    ]);
+    lookup = pr;
+    expect((await read()).code).toBe("existing_pr");
+    lookup = { ...pr, baseRefName: "other" };
+    expect((await read()).code).toBe("pr_base_unknown");
+    for (const mismatch of [{ headRefOid: "old" }, { baseRefOid: "old" }, { isCrossRepository: true }]) {
+      lookup = { ...pr, ...mismatch };
+      expect((await read()).code).toBe("pr_revision_changed");
+    }
+    lookup = null;
+    local = { ...evidence, base: { ...evidence.base, hasDiff: false } };
+    expect((await read()).code).toBe("no_committed_diff");
+    local = { ...evidence, base: { ...evidence.base, cleanMerge: false } };
+    expect((await read()).code).toBe("merge_conflicts");
+    local = { ...evidence, branch: null };
+    expect((await read()).code).toBe("detached_head");
+    local = evidence;
+    failure = 503;
+    expect(await read()).toEqual({ status: "unknown", code: "pr_lookup_unknown" });
+    failure = 403;
+    expect((await run("readiness", "--refresh")).exitCode).toBe(EXIT_AUTH);
+  });
+
+  it("distinguishes an unsupported readiness route from a missing Workspace", async () => {
+    let message = "Endpoint not found";
+    const run = await create(() => ({ status: 404, body: { error: { code: "not_found", message } } }));
+    const read = async () => JSON.parse((await run("readiness")).stdout).error.code;
+    expect(await read()).toBe("unsupported");
+    message = "Workspace not found";
+    expect(await read()).toBe("not_found");
   });
 
   it("checks a missing file in place once, preserves v2 evidence and makes repeat runs read-only", async () => {
@@ -525,7 +799,15 @@ describe("Agent Worktree automation", () => {
       ok: true,
       viewVersion: 2,
       receipt: { status: "accepted" },
-      data: { workspaceId: "w-1", commit, file, ready: true, status: "present", addedPaths: ["fixtures/data"] },
+      data: {
+        workspaceId: "w-1",
+        commit,
+        file,
+        ready: true,
+        readyFor: "source",
+        status: "present",
+        addedPaths: ["fixtures/data"],
+      },
     });
     expect(writes).toEqual([
       expect.objectContaining({
@@ -554,6 +836,7 @@ describe("Agent Worktree automation", () => {
       expect(JSON.parse(result.stdout).data).toMatchObject({
         workspaceId: "w-2",
         ready: false,
+        readyFor: null,
         status: state,
         addedPaths: [],
       });
@@ -640,6 +923,9 @@ describe("Agent Worktree automation", () => {
     const result = await run(...args);
     expect(JSON.parse(result.stdout).data).toMatchObject({
       ready: true,
+      readyFor: "source",
+      checkoutMode: "sparse",
+      targets: selected,
       status: "missing_links",
       addedPaths: ["lib/utils"],
     });
@@ -705,6 +991,9 @@ describe("Agent Worktree automation", () => {
       receipt: { commandId: "c-one-pass" },
       data: {
         ready: true,
+        readyFor: "package_check",
+        checkoutMode: "sparse",
+        targets: selected,
         workspaceId: "w-2",
         commit,
         addedPaths: ["lib/ui"],
@@ -730,7 +1019,7 @@ describe("Agent Worktree automation", () => {
     const replay = await run(...args);
     expect(JSON.parse(replay.stdout)).toMatchObject({
       receipt: { commandId: "c-one-pass" },
-      data: { ready: true, addedPaths: [] },
+      data: { ready: true, readyFor: "package_check", checkoutMode: "sparse", targets: selected, addedPaths: [] },
     });
     expect(writes.slice(2)).toEqual([writes[1]]);
     expect(reads).toBe(5);
@@ -761,6 +1050,9 @@ describe("Agent Worktree automation", () => {
       const result = await run("ensure", "--package", "web", "--prepare");
       expect(JSON.parse(result.stdout).data).toMatchObject({
         ready: state === "reused",
+        readyFor: state === "reused" ? "package_check" : null,
+        checkoutMode: "full",
+        targets: selected,
         addedPaths: [],
         ...(state === "review_required" ? { reason: "existing_modules" } : {}),
       });
@@ -3018,6 +3310,7 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
 
   it("supports Phase 2 git CLI commands (branches, push, pr status/create --quiet) and worktree remove --children", async () => {
     const receivedCmds: Record<string, unknown>[] = [];
+    let lookupFailed = false;
     const mock = await startMockComputerHost((_req, pathname, search, body) => {
       if (pathname === "/api/workspaces/w-wt1/git/branches") {
         return {
@@ -3044,22 +3337,24 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
         return {
           body: {
             ghStatus: "ready",
-            ghMessage: null,
+            ghMessage: lookupFailed ? "Could not read pull requests for this repository." : null,
             repoSlug: "org/repo",
             branch: "feat/x",
             defaultBaseBranch: "main",
             upstream: "origin/feat/x",
             upstreamAhead: 0,
             upstreamBehind: 0,
-            pr: {
-              number: 77,
-              title: "Feat X",
-              state: "OPEN",
-              isDraft: false,
-              url: "https://github.com/org/repo/pull/77",
-              headRefName: "feat/x",
-              baseRefName: "main",
-            },
+            pr: lookupFailed
+              ? null
+              : {
+                  number: 77,
+                  title: "Feat X",
+                  state: "OPEN",
+                  isDraft: false,
+                  url: "https://github.com/org/repo/pull/77",
+                  headRefName: "feat/x",
+                  baseRefName: "main",
+                },
             compareUrl: "https://github.com/org/repo/compare/main...feat%2Fx?expand=1",
             fetchedAt: search.get("refresh") === "1" ? 200 : 100,
           },
@@ -3185,6 +3480,11 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     const prStat = await runCli(["git", "pr", "status", "w-wt1", "--refresh", "--json"], env);
     expect(prStat.exitCode, prStat.stderr).toBe(EXIT_OK);
     expect(JSON.parse(prStat.stdout).data.fetchedAt).toBe(200);
+    const statusArgs = ["git", "pr", "status", "w-wt1"];
+    expect((await runCli(statusArgs, env)).stdout).toContain("PR #77");
+    lookupFailed = true;
+    expect((await runCli(statusArgs, { ...env, RAMULUS_LOCALE: "en" })).stdout).toContain("PR status unknown");
+    expect((await runCli(statusArgs, { ...env, RAMULUS_LOCALE: "zh-CN" })).stdout).toContain("无法确认");
 
     const prCreate = await runCli(
       ["git", "pr", "create", "w-wt1", "--title", "Add X", "--base", "feat/base", "--draft", "--quiet"],

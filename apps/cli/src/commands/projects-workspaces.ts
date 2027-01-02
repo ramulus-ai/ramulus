@@ -17,7 +17,12 @@ import type { CommandRegistry } from "../framework/registry.ts";
 import { cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 import { worktreePs } from "./worktree-ps.ts";
-import { registerSparseCommands, sparseCreationFlags, sparseCreationOptions } from "./worktree-sparse.ts";
+import {
+  registerSparseCommands,
+  sparseCreationFlags,
+  sparseCreationHelpZh,
+  sparseCreationOptions,
+} from "./worktree-sparse.ts";
 
 /** A paired Host can use a different path syntax from the machine running the CLI. */
 function hostPath(target: TargetConnection, raw: string): string {
@@ -775,6 +780,10 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
     summary: "List all Git Worktrees in a Workspace's repository family",
     usage: "ramulus worktree list [workspaceId] [--json]",
     flags: [{ name: "workspace", type: "string", description: "Workspace ID (defaults to RAMULUS_WORKSPACE_ID)" }],
+    helpZh: {
+      summary: "列出仓库族中的所有 Git 工作树",
+      flags: { workspace: "工作区 ID，默认使用 RAMULUS_WORKSPACE_ID" },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, args, env }) => {
       const wsId = args[0] ?? flagStr(parsed, "workspace") ?? env.RAMULUS_WORKSPACE_ID;
@@ -800,7 +809,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
             list
               .map(
                 (e) =>
-                  `${(e.workspaceId ?? "(unregistered)").padEnd(18)} ${(e.branch ?? "detached").padEnd(22)} ${e.primary ? "PRIMARY" : "WORKTREE"} dirty=${e.dirtyCount} agents=${e.activeAgents.length} sparse=${e.sparseCheckout?.mode ?? "unknown"} ${e.path}`,
+                  `${(e.workspaceId ?? "(unregistered)").padEnd(18)} ${(e.branch ?? "detached").padEnd(22)} ${e.primary ? "PRIMARY" : "WORKTREE"} dirty=${e.dirtyCount} agents=${e.activeAgents.length} ${e.path}`,
               )
               .join("\n"),
         };
@@ -816,6 +825,10 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
     flags: [{ name: "workspace", type: "string", description: "Workspace ID" }],
     summary: "Alias for `worktree list` showing dirty counts and active agents per worktree",
     usage: "ramulus worktree status [workspaceId] [--json]",
+    helpZh: {
+      summary: "worktree list 的别名，显示每个工作树的改动数量和活跃 Agent",
+      flags: { workspace: "工作区 ID" },
+    },
     handler: async (ctx) => {
       const cmd = registry.findCommand("worktree", "list");
       if (!cmd) {
@@ -849,7 +862,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       {
         name: "from-default",
         type: "boolean",
-        description: "Use the repository default and refresh its origin branch when available",
+        description: "Experimental · Use the repository default and refresh its origin branch when available",
       },
       {
         name: "from",
@@ -873,6 +886,23 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       },
       ...sparseCreationFlags,
     ],
+    helpZh: {
+      summary: "原子创建并登记一个兄弟 Git 工作树",
+      flags: {
+        workspace: "源工作区 ID，默认使用 RAMULUS_WORKSPACE_ID",
+        branch: "要创建或检出的分支，也可作为第一个参数传入",
+        "existing-branch": "检出现有分支，不创建新分支",
+        "from-default": "实验性 · 使用仓库默认分支，并在可用时刷新对应的 origin 分支",
+        from: "创建分支所依据的 Git 基线，别名为 --base-ref",
+        path: "工作树的自定义目录",
+        name: "登记后的工作区显示名称",
+        project: "要关联的项目 ID",
+        "carry-changes": "携带源工作区的未提交改动：none（默认）、copy 或 move",
+        "no-untracked": "携带改动时排除未跟踪文件",
+        "no-bootstrap": "跳过自动工作树 bootstrap（复制 .env 和可信设置）",
+        ...sparseCreationHelpZh,
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1004,6 +1034,31 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         description: "Optional immediate first prompt to run in the transferred session",
       },
     ],
+    helpZh: {
+      summary: "将 Agent 会话迁移并继续运行在新的或现有兄弟工作树中，可携带未提交改动",
+      flags: {
+        agent: "源 Agent ID，默认使用 RAMULUS_AGENT_ID",
+        "to-workspace": "现有目标工作树工作区 ID",
+        "new-worktree": "在此分支创建工作树并迁移到其中",
+        workspace: "创建新工作树时使用的源工作区 ID",
+        "existing-branch": "创建时检出现有分支，不新建分支",
+        from: "创建新工作树所依据的 Git 基线",
+        path: "新工作树的自定义目录",
+        name: "新工作树工作区的显示名称",
+        "carry-changes": "未提交改动处理方式：none（默认）、copy 或 move",
+        "no-untracked": "携带改动时排除未跟踪文件",
+        "no-bootstrap": "创建时跳过工作树 bootstrap",
+        ...sparseCreationHelpZh,
+        turn: "要迁移的源 Turn ID",
+        mode: "迁移分叉模式：auto（默认）、native 或 context_carry",
+        preset: "上下文携带预算：compact、standard 或 full",
+        executor: "可选的目标 Executor ID",
+        model: "可选的目标模型 ID",
+        title: "迁移后 Agent 的可选标题",
+        summary: "可选的简短迁移摘要",
+        prompt: "迁移会话启动后立即运行的可选首条提示",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["agent.spawn", "worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1096,6 +1151,10 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "agent", type: "string", description: "Existing Agent ID" },
       { name: "clear", type: "boolean", description: "Remove the link" },
     ],
+    helpZh: {
+      summary: "将现有 Agent 关联到工作树，不移动会话",
+      flags: { agent: "现有 Agent ID", clear: "移除关联" },
+    },
     requiredCapabilities: ["worktree.manage"],
     mutating: true,
     handler: async ({ parsed, args, env }) => {
@@ -1138,6 +1197,15 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "name", type: "string", description: "Display name for the adopted Workspace" },
       { name: "project", type: "string", description: "Target Project ID" },
     ],
+    helpZh: {
+      summary: "将现有的未登记 Git 工作树接管到 Ramulus",
+      flags: {
+        path: "现有 Git 工作树目录的路径",
+        workspace: "源仓库工作区 ID，默认使用 RAMULUS_WORKSPACE_ID",
+        name: "接管后工作区的显示名称",
+        project: "目标项目 ID",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1185,6 +1253,13 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         description: "Bypass hot cache and trigger auto-adopt for auto-mode projects",
       },
     ],
+    helpZh: {
+      summary: "快速扫描各项目中的未登记 Git 工作树，不启动子进程",
+      flags: {
+        project: "限定到指定项目 ID",
+        refresh: "跳过热缓存，并对 auto 模式项目触发自动接管",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, env }) => {
       const target = await resolveSingleTarget(parsed, env);
@@ -1243,6 +1318,18 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       },
       { name: "reset", type: "boolean", description: "Reset unified Worktree discovery settings to defaults" },
     ],
+    helpZh: {
+      summary: "查看或更新 Host 级统一工作树自动发现设置",
+      flags: {
+        mode: "发现模式：off、suggest 或 auto",
+        watch: "实时监视：on 或 off",
+        detached: "是否包含 detached HEAD 工作树：on 或 off",
+        ignore: "加入忽略列表的工作树路径，可重复指定",
+        unignore: "从忽略列表恢复的工作树路径，可重复指定",
+        "no-adopt-existing": "切换到 auto 时不接管当前已发现的工作树，只自动加入之后发现的工作树",
+        reset: "将统一工作树发现设置恢复为默认值",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, env }) => {
@@ -1350,6 +1437,14 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         description: "Adopt all currently discovered candidates for this Project",
       },
     ],
+    helpZh: {
+      summary: "将多个已发现的未登记 Git 工作树原子接管到项目中",
+      flags: {
+        project: "目标项目 ID",
+        path: "要接管的工作树目录，可重复指定",
+        "all-discovered": "接管该项目当前发现的所有候选工作树",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, env }) => {
@@ -1429,6 +1524,16 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "stat", type: "boolean", description: "Show diffstat summary instead of full patch" },
       { name: "path", type: "string", description: "Limit diff to a specific file path" },
     ],
+    helpZh: {
+      summary: "比较两个兄弟工作树，不修改任一工作树",
+      flags: {
+        base: "基准工作区 ID",
+        target: "目标工作区 ID",
+        mode: "比较模式：three-dot（默认）或 two-dot",
+        stat: "只显示 diffstat 摘要，不显示完整补丁",
+        path: "只比较指定文件路径",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, args, env }) => {
       const baseWs = args[0] ?? flagStr(parsed, "base");
@@ -1488,6 +1593,13 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         description: "Target Worktree Workspace ID (alias --target)",
       },
     ],
+    helpZh: {
+      summary: "使用 git merge-tree --write-tree 做零副作用的合并冲突检查",
+      flags: {
+        source: "源工作树工作区 ID",
+        into: "目标工作树工作区 ID，别名为 --target",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, args, env }) => {
       const sourceWs = args[0] ?? flagStr(parsed, "source");
@@ -1543,6 +1655,16 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "dry-run", type: "boolean", description: "Probe conflicts without modifying the working tree" },
       { name: "leave-conflicts", type: "boolean", description: "Leave conflict markers in place for resolution" },
     ],
+    helpZh: {
+      summary: "通过 rebase 或 merge 将工作树同步到基线或指定 Git 引用",
+      flags: {
+        workspace: "目标工作树工作区 ID，默认使用 RAMULUS_WORKSPACE_ID",
+        from: "源 Git 引用，默认使用工作树 baseRef 或主分支",
+        strategy: "同步策略：rebase（默认）或 merge",
+        "dry-run": "只检查冲突，不修改工作树",
+        "leave-conflicts": "保留冲突标记，交给后续处理",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1618,6 +1740,18 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         description: "Child worktree policy when removing source: reparent (default) | block",
       },
     ],
+    helpZh: {
+      summary: "将源工作树分支合并到目标工作树",
+      flags: {
+        source: "源工作树工作区 ID",
+        into: "目标工作树工作区 ID，别名为 --target",
+        strategy: "合并策略：ff、merge（默认）或 squash",
+        message: "自定义 merge 或 squash 提交信息",
+        "delete-source": "合并成功后移除源工作树",
+        "delete-branch": "合并成功后删除源分支",
+        children: "移除源工作树时的子工作树策略：reparent（默认）或 block",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1693,6 +1827,19 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "no-force-unmerged", type: "boolean", description: "Refuse deleting an unmerged branch" },
       { name: "children", type: "string", description: "Child worktree policy: cascade (default) | reparent | block" },
     ],
+    helpZh: {
+      summary: "立即移除派生工作树，可停止任务、删除检出和分支，并处理子工作树",
+      flags: {
+        workspace: "要移除的工作树工作区 ID",
+        "delete-branch": "同时删除工作树的 Git 分支，默认开启",
+        "keep-branch": "保留工作树的本地 Git 分支",
+        "force-dirty": "允许移除有未提交改动的工作树，默认开启",
+        "no-force-dirty": "拒绝移除有未提交改动的工作树",
+        "force-unmerged": "允许删除尚未合并的分支，默认开启",
+        "no-force-unmerged": "拒绝删除尚未合并的分支",
+        children: "子工作树策略：cascade（默认）、reparent 或 block",
+      },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1758,6 +1905,13 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "pending", type: "boolean", description: "Show only unresolved pending or unknown operations" },
       { name: "workspace", type: "string", description: "Filter operations by source or target Workspace ID" },
     ],
+    helpZh: {
+      summary: "列出持久化的工作树操作，检查未解决或被锁定的操作",
+      flags: {
+        pending: "只显示未解决的 pending 或 unknown 操作",
+        workspace: "按源或目标工作区 ID 过滤",
+      },
+    },
     requiredCapabilities: ["workspace.read"],
     handler: async ({ parsed, env }) => {
       const onlyPending = flagBool(parsed, "pending");
@@ -1794,6 +1948,10 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
     summary: "Reconcile an interrupted/fenced Worktree operation",
     usage: "ramulus worktree reconcile <operationId>",
     flags: [{ name: "id", type: "string", description: "Worktree operation ID (wtop-...)" }],
+    helpZh: {
+      summary: "恢复一个中断或被隔离锁定的工作树操作",
+      flags: { id: "工作树操作 ID（wtop-...）" },
+    },
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -1972,10 +2130,22 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         return {
           data: res,
           quietValue: res.pr?.url ?? res.compareUrl ?? null,
-          renderText: () =>
-            res.pr
-              ? `PR #${res.pr.number} [${res.pr.state}${res.pr.isDraft ? " draft" : ""}] ${res.pr.title}\n${res.pr.url}`
-              : `No PR for ${res.branch ?? "HEAD"} (gh: ${res.ghStatus})${res.compareUrl ? `\nCompare: ${res.compareUrl}` : ""}`,
+          renderText: () => {
+            if (res.pr) {
+              const draft = res.pr.isDraft ? cliText(" draft", " 草稿", env) : "";
+              return `PR #${res.pr.number} [${res.pr.state}${draft}] ${terminalText(res.pr.title)}\n${terminalText(res.pr.url)}`;
+            }
+            const branch = terminalText(res.branch ?? "HEAD");
+            const summary =
+              res.ghStatus === "ready" && !res.ghMessage && res.branch
+                ? cliText(`No matching PR returned for ${branch}`, `未查到与 ${branch} 匹配的 PR`, env)
+                : cliText(`PR status unknown for ${branch}`, `无法确认 ${branch} 的 PR 状态`, env);
+            const compare = res.compareUrl
+              ? `\n${cliText("Compare", "比较", env)}  ${terminalText(res.compareUrl)}`
+              : "";
+            const issue = res.ghStatus === "ready" ? "" : ` (gh: ${res.ghStatus})`;
+            return `${summary}${issue}${compare}`;
+          },
         };
       } finally {
         target.close();

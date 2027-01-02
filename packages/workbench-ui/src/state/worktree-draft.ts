@@ -10,6 +10,8 @@ export interface ReviewedWorktreeScope {
   selected: { path: string; name: string | null; pkg: boolean }[];
   commit: string;
   count: number;
+  /** Stored folders are suggestions until the user saves them in this session. */
+  needsReview?: true;
 }
 
 export interface DraftWorktreeState {
@@ -20,6 +22,12 @@ export interface DraftWorktreeState {
   scope?: ReviewedWorktreeScope | undefined;
   /** One send only. Never restore an installation choice as execution consent. */
   install?: { command: string; targets: string[] } | undefined;
+}
+
+/** Keep the branch editor intact. Scope, install and carry belong to one choice of destination. */
+export function switchWorktreeMode(state: DraftWorktreeState, mode: DraftWorktreeState["mode"]): DraftWorktreeState {
+  if (mode === state.mode) return state;
+  return { mode, branch: state.branch, baseRef: state.baseRef, carry: "none" };
 }
 
 export interface DraftWorktreeTarget {
@@ -56,6 +64,6 @@ export function restoreWorktreeTarget(saved: DraftWorktreeTarget | undefined): D
   }
   return {
     authority: saved.authority,
-    state: { mode: "new", branch, baseRef, carry: "none", scope },
+    state: { mode: "new", branch, baseRef, carry: "none", scope: scope ? { ...scope, needsReview: true } : undefined },
   };
 }

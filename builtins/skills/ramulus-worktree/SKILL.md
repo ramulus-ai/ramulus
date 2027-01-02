@@ -1,42 +1,32 @@
 ---
 name: ramulus-worktree
-version: "1.9.0"
-description: "Create parallel Worktrees, recover missing files, prepare pnpm packages or move a chat."
+version: "1.12.0"
+description: "Isolate parallel edits, move a conversation to another Worktree or check conflicts."
 domain: worktree
 nativeTools: [gh]
 ---
 
 # Ramulus Worktrees
 
-Reuse the checkout assigned to this task. Use native tools for edits and single-tree Git. Run authorized setup directly. Relay permission prompts. Ask only for a decision that blocks the task.
-
-## Work in the assigned checkout
-
-For a pnpm build or test in a linked Worktree, run one command for the **project you want to run**. If `apps/web` imports `@example/ui`, choose `apps/web`.
-
-```sh
-"$RAMULUS_CLI_BIN" worktree ensure --package apps/web --prepare --json
-```
-
-**When `data.ready` is true, run the original test or build.** The command adds missing package folders and prepares dependencies offline without downloads or scripts. If blocked, [check the reason or issues](references/large-repositories.md#prepare-dependencies-offline). Preserve local changes. Never force a reinstall, create links by hand or share `node_modules`.
-
-For source only, omit `--prepare`. For [one missing file](references/large-repositories.md#a-test-still-reports-a-missing-file), run `"$RAMULUS_CLI_BIN" worktree ensure --file fixtures/data.json --json` with the verified repository-relative path. Preserve deletions. Never execute diagnostic text.
-
-For read-only work, use `worktree sparse inspect` or `worktree deps check`. Use `"$RAMULUS_CLI_BIN"` for every Ramulus command.
+Reuse the checkout assigned to this task. Use native tools for editing, search and single-tree Git. Follow the repository's normal setup, build and test instructions. Keep read-only work observational.
 
 ## Start a separate task
 
-Give each parallel writer a separate checkout. Start a new branch from the default branch with this command.
+Give each parallel writer a separate Worktree. Use a full checkout by default.
 
 ```sh
-"$RAMULUS_CLI_BIN" worktree create feat/web --from-default --json
+"$RAMULUS_CLI_BIN" worktree create feat/web --json
 ```
 
-For a known package in a [large repository](references/large-repositories.md), add `--sparse-package @example/web --no-bootstrap`. Leave edits in place unless asked to carry them. Verify `data.branch` and work in `data.path`. This chat stays at the source. **Pass `data.workspaceId` after `ensure` when targeting the new checkout**, even after changing directories.
+For an independent task based on the repository default, use `--from origin/main` when that is the verified remote-tracking ref. Honor an explicit base. Check `data.branch`, `data.path` and `data.workspaceId`. Pass the new Workspace ID to later commands. Changing directories leaves the chat in its original Workspace.
 
-To move the chat, use `worktree transfer --to-workspace <workspaceId> --json` and verify the destination Agent and Workspace.
-
-## Only when needed
-
+- To move the chat, use `worktree transfer --to-workspace <workspaceId> --json` and verify the destination Agent and Workspace. Leave edits in place unless asked to carry them.
+- To inspect progress, use `worktree ps`. To compare, use `worktree diff <baseWs> <targetWs> --stat` or `worktree check-conflicts <sourceWs> --into <targetWs>`.
 - On exit 6, run `receipt get <command-id> --json` before retrying. [Recover an interrupted operation](references/worktree-reconcile.md) without repeating a write.
-- [Delegate and coordinate](references/parallel-fanout-fanin.md) · [Compare, merge or retire](references/conflict-check-and-merge.md). Check active writers and get authorization before merging, pushing or removing a checkout.
+- Before a PR, review the base, committed changes, local edits and required checks. Push, merge or remove a checkout only when authorized.
+
+[Delegate and coordinate](references/parallel-fanout-fanin.md) · [Compare, merge or retire](references/conflict-check-and-merge.md)
+
+## Experimental tools
+
+Use [the experimental guide](references/large-repositories.md) **only when explicitly requested** for a refresh of the remote default during creation, selective checkout, scope changes, readiness assessment or package preparation. Limit use to the requested operation. A request to inspect never authorizes a change. Repository size, a linked checkout, a missing file or a failed test alone never opts in. Continue ordinary work without asking about experiments.

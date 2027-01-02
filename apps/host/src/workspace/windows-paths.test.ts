@@ -196,7 +196,8 @@ it("keeps Unicode paths in worktree status, rename stats, patches and conflict r
   };
   const diff = await diffGitRefs(params);
   expect(diff.files.map((f) => f.path).sort()).toEqual([file, renamed].sort());
-  expect(diff.files.find((f) => f.path === file)).toMatchObject({ additions: 1, deletions: 1 });
+  expect(diff.files.find((f) => f.path === file)).toMatchObject({ status: "M", additions: 1, deletions: 1 });
+  expect(diff.files.find((f) => f.path === renamed)).toMatchObject({ status: "R", additions: 0, deletions: 0 });
   expect((await diffGitRefs({ ...params, path: file.replace("/", "\\") })).patch).toContain("+topic");
   const conflict = await checkConflictsMergeTree({
     ...params,

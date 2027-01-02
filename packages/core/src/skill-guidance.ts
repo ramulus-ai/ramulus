@@ -44,7 +44,7 @@ export function builtinSkillRoutingSteps(skills: readonly { name: string }[]): s
   }
   if (names.has("ramulus-worktree")) {
     steps.push(
-      "Read `ramulus-worktree` for parallel edits or missing inputs. For pnpm setup in a writable linked Worktree use `worktree ensure --package IMPORTER --prepare --json`. For one file use `worktree ensure --file PATH --json`. Check `data.ready`. Use `worktree create` for a separate checkout or `worktree transfer` to move the chat.",
+      "Use `ramulus-worktree` to isolate parallel writes. In a writable Git workspace, use `worktree create` for a new checkout or `worktree transfer` to continue the conversation there. Inspect with `list`, `diff` or `check-conflicts`.",
     );
   }
   if (names.has("ramulus-native-cli")) {

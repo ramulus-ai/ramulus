@@ -1426,7 +1426,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(document.querySelector(".wt-draft-options")).toBeNull();
       fireEvent.click(advanced as HTMLButtonElement);
       const options = await screen.findByRole("dialog", { name: "高级选项" });
-      expect(within(options).getByRole("switch", { name: "按需检出" }).getAttribute("aria-checked")).toBe("false");
+      const selectiveCheckout = within(options).getByRole("switch", { name: "按需检出（实验性）" });
+      expect(selectiveCheckout.getAttribute("aria-checked")).toBe("false");
       fireEvent.click(within(options).getByRole("button", { name: "取消" }));
       await waitFor(() => expect(document.querySelector(".wt-draft-options")).toBeNull());
       expect(wtBtn?.getAttribute("aria-pressed")).toBe("true");

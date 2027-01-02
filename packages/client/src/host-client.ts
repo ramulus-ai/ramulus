@@ -419,6 +419,8 @@ import {
   WorktreeDiscoverySnapshot,
   WorktreeDiscoveryStreamEvent,
   WorktreeEntry,
+  WorktreeReadiness,
+  type WorktreeReadinessOptions,
   WorktreeSparseCheckout,
   WorktreeSparseChoices,
   WorktreeSparseFile,
@@ -1677,6 +1679,10 @@ export interface HostClient {
     signal?: AbortSignal,
   ): Promise<{ cancelled: boolean }>;
   workspaceWorktrees?(workspaceId: string, signal?: AbortSignal): Promise<WorktreeEntry[]>;
+  worktreeReadiness?(
+    workspaceId: string,
+    options?: WorktreeReadinessOptions & { signal?: AbortSignal },
+  ): Promise<WorktreeReadiness>;
   workspaceSparseCheckout?(workspaceId: string, signal?: AbortSignal): Promise<WorktreeSparseCheckout>;
   workspaceSparseFile?(workspaceId: string, file: string, signal?: AbortSignal): Promise<WorktreeSparseFile>;
   workspaceSparseChoices?(workspaceId: string, ref: string, signal?: AbortSignal): Promise<WorktreeSparseChoices>;
@@ -1698,7 +1704,10 @@ export interface HostClient {
   }): Promise<WorktreeDiscoverySnapshot>;
   worktreeBootstrap?(workspaceId: string, signal?: AbortSignal): Promise<WorktreeBootstrapDiscovery>;
   gitBranches?(workspaceId: string, signal?: AbortSignal): Promise<GitBranchListResult>;
-  gitPrStatus?(workspaceId: string, options?: { refresh?: boolean; signal?: AbortSignal }): Promise<GitPrStatusResult>;
+  gitPrStatus?(
+    workspaceId: string,
+    options?: { refresh?: boolean; readiness?: boolean; signal?: AbortSignal },
+  ): Promise<GitPrStatusResult>;
   worktreeDiff?(
     baseWorkspaceId: string,
     targetWorkspaceId: string,
@@ -5584,6 +5593,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     workspaceWorktrees: (ws, signal) =>
       json(z.array(WorktreeEntry), Routes.workspaceWorktrees(ws), { signal: signal ?? null }),
+    worktreeReadiness: (ws, opts) => {
+      const query = new URLSearchParams();
+      if (opts?.file !== undefined) query.set("file", opts.file);
+      for (const name of opts?.packages ?? []) query.append("package", name);
+      if (opts?.checkConflicts) query.set("checkConflicts", "1");
+      return json(WorktreeReadiness, Routes.worktreeReadiness(ws) + (query.size ? `?${query}` : ""), {
+        signal: opts?.signal ?? null,
+        cache: "no-store",
+        timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+      });
+    },
     workspaceSparseCheckout: (ws, signal) =>
       json(WorktreeSparseCheckout, Routes.workspaceSparseCheckout(ws), { signal: signal ?? null }),
     workspaceSparseFile: (ws, file, signal) =>
@@ -5628,7 +5648,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       json(WorktreeBootstrapDiscovery, Routes.workspaceBootstrap(ws), { signal: signal ?? null }),
     gitBranches: (ws, signal) => json(GitBranchListResult, Routes.workspaceGitBranches(ws), { signal: signal ?? null }),
     gitPrStatus: (ws, opts) => {
-      const url = opts?.refresh ? `${Routes.workspaceGitPrStatus(ws)}?refresh=1` : Routes.workspaceGitPrStatus(ws);
+      const url =
+        Routes.workspaceGitPrStatus(ws) +
+        (opts?.refresh ? (opts.readiness ? "?refresh=1&readiness=1" : "?refresh=1") : "");
       return json(GitPrStatusResult, url, { signal: opts?.signal ?? null });
     },
     worktreeDiff: (baseWs, targetWs, opts) => {

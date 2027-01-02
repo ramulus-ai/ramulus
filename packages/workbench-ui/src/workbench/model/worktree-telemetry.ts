@@ -5,7 +5,6 @@ import {
   type GitBranchListResult,
   type GitPrStatusResult,
   type ProjectWorktreeDiscovery,
-  shouldRefreshWorktreeBase,
   type Workspace,
   type WorktreeDiscoverySnapshot,
   type WorktreeEntry,
@@ -228,8 +227,8 @@ export function useWorktreeBase(ws: Workspace | null | undefined, explicit: stri
   const pending = enabled && explicit === null && (loading || refreshing);
   const unavailable = enabled && explicit === null && !pending && (!data || !!error);
   const ref = explicit?.trim() ?? (data && !pending && !unavailable ? defaultWorktreeBaseRef(data, data.current) : "");
-  const refresh = shouldRefreshWorktreeBase(ref, data, ws?.branch);
-  return { branches, ref, pending, unavailable, input: { baseRef: ref, ...(refresh ? { refreshBase: true } : {}) } };
+  // Selecting a remote-tracking ref is a local operation. Fetch only on an explicit refresh request.
+  return { branches, ref, pending, unavailable };
 }
 
 /**
