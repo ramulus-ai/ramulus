@@ -2,7 +2,7 @@
 // - Direct Executors (AgentAdapter) execution with zero agents/turns/items SQLite pollution
 // - 5-level P0-P4 priority queue with >= 1 reserved P0 foreground slot
 // - Warm native session reuse within idleCloseMs + workspaceRevision change reset + token revocation
-// - Raw user prompt pass-through (zero prompt assembly)
+// - Preserve chat text and resolve explicit workspace references for the native turn
 // - 16ms delta coalescing, CompanionStreamPhase ephemeral SSE events, trace .jsonl + ToolOutputSpill (> 8 KiB)
 // - Deterministic turns/out-<turnId>/ & attachments/<turnId>/ cleanup
 // - Dual-plane publicDelivery ("published" | "silenced" | "missing") with zero raw stdout leak
@@ -45,6 +45,7 @@ import {
   type CompanionWorkerSession,
   clampText,
   classifyApprovalRisk,
+  classifyPrefixedEntityId,
   companionFsWorkspaceId,
   defaultCompanionComputerScope,
   type ExecutorId,
@@ -788,6 +789,29 @@ export class CompanionDispatcher {
 
   // ── Public Command Entry Points ──
 
+  // The composer stores a selected workspace as a root reference outside the
+  // message text. Native sessions run in private storage and cannot infer it
+  // from cwd. Supply only the authorized local ID, never a label or path.
+  private userPrompt(companionId: string, text: string, refs?: CompanionPublicMessage["refs"]) {
+    const roots = new Set<string>();
+    for (const ref of refs ?? []) {
+      if (ref.kind === "file" && ref.path === "" && ref.workspaceId) roots.add(ref.workspaceId);
+    }
+    if (!roots.size) return text;
+    const [id] = roots;
+    const target = id && classifyPrefixedEntityId(id);
+    if (
+      roots.size !== 1 ||
+      !target ||
+      target.kind !== "workspace" ||
+      target.rawId !== id ||
+      !this.agentAccess.companionPluginAccess(companionId, id)
+    ) {
+      return `[The workspace selection is ambiguous or unavailable. Ask the user before choosing a workspace.]\n\n${text}`;
+    }
+    return `[User-selected workspace ${id}. Use --workspace ${id} for workspace-scoped CLI commands. Do not substitute another workspace.]\n\n${text}`;
+  }
+
   private prepareUserMessage(cmd: CommandOf<"companion.send">) {
     if (this.closed) throw new CommandError("invalid_state", "Companion dispatcher is closed");
     // Once even the extended receipt window expires, the original authority
@@ -884,7 +908,7 @@ export class CompanionDispatcher {
       try {
         await untilCancelled(
           warm.session.steer({
-            text: cmd.text,
+            text: this.userPrompt(cmd.companionId, cmd.text, cmd.refs),
             mentions: [],
             ...(resolvedAtts.length ? { attachments: resolvedAtts } : {}),
           }),
@@ -2638,7 +2662,7 @@ export class CompanionDispatcher {
 
       const startTs = this.now();
       lastEventAt = startTs;
-      this.repo.write(() => {
+      const originMessageId = this.repo.write(() => {
         const existingTurn = this.repo.companionTurn(turnId);
         if (existingTurn) {
           this.repo.saveCompanionTurn({
@@ -2661,13 +2685,20 @@ export class CompanionDispatcher {
             this.repo.saveCompanionWorker({ ...w, status: "running", updatedAt: startTs });
           }
         }
+        return existingTurn?.originMessageId;
       });
 
       turnSignal.throwIfAborted();
       this.emitPhase(companionId, turnId, "thinking", { startedAt: startTs, lastEventAt: startTs });
 
-      // Raw prompt pass-through + lightweight 1-line external memory delta hint on warm session reuse
+      // Resolve again at delivery so queued and retried messages reflect live access.
       let effectivePromptText = input.promptText;
+      if (originMessageId && role === "main" && (input.sourceKind === "chat" || input.sourceKind === "cli")) {
+        const message = this.repo.companionMessage(originMessageId);
+        if (message?.role === "user" && message.companionId === companionId) {
+          effectivePromptText = this.userPrompt(companionId, input.promptText, message.refs);
+        }
+      }
       if (input.workerReports) {
         const busy = this.repo.runningCompanionWorkers(companionId).length;
         effectivePromptText = workerWakePrompt(

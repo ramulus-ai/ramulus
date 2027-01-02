@@ -9,7 +9,7 @@ domain: library
 
 Use `"$RAMULUS_CLI_BIN" plugin` on the selected Host. Confirm the workspace and permissions for every workspace action. Keep source, drafts, samples and credentials private. Community sharing uses the separate repository and requires operator approval.
 
-In a trusted Companion Main turn, find the requested project with `"$RAMULUS_CLI_BIN" workspace list --json`. Start with `plugin tools --workspace <id> --json`. Keep that ID on draft edits, previews, proposals and invocations. Ask if the target is unclear. Never use private Companion files or memory as the project. Leave trust, installation and approvals to the operator.
+In a trusted Companion Main turn, use the user-selected workspace ID. If needed, resolve it with `"$RAMULUS_CLI_BIN" workspace list --json`. Ask if unclear. Start with `plugin tools --workspace <id> --json`. Keep `--workspace <id>` on every scoped command, including checks and proposals. Never use private Companion files or memory as the project. Leave trust, installation and approvals to the operator.
 
 Read-only turns may inspect only. Workers must use the assigned `workspaceRef.workspaceId` from `companion worker status <workerId> --json` for inspection only. Report missing scope to Main. Delegates, memory reviews and untrusted triage must skip plugin access. Agents acting for a Companion inherit the parent turn's limits.
 
@@ -35,7 +35,12 @@ Check `plugin inspect <runId> --json` for completion. A successful run can have 
 
 Check `workbench-extensions` before authoring a tab, theme or provider. Leave endpoint approval and account creation to the operator. Create a draft before writing source, save an early working revision, and use synthetic samples. A read-only Host cannot save drafts. Keep pure text actions permission-free and side-effect free.
 
-```ts
+Set `workspace` to the selected ID. Run each step separately. Set `draft` to the returned draft ID. With `--file -`, pass the source on stdin in the same command. In a POSIX shell use a quoted heredoc.
+
+```sh
+"$RAMULUS_CLI_BIN" plugin draft create --workspace "$workspace" --title "Remove duplicate lines" --json
+
+"$RAMULUS_CLI_BIN" plugin draft checkpoint "$draft" --workspace "$workspace" --base-revision 0 --file - --path dedupe.ts --json <<'TS'
 import { defineAction, schema } from "ramulus";
 
 export const meta = { title: "Remove duplicate lines", uses: [] };
@@ -43,13 +48,10 @@ export const dedupe = defineAction({
   id: "dedupe", input: schema.string(), output: schema.string(), uses: [],
   run(_ctx, text) { return [...new Set(text.split(/\r?\n/))].join("\n"); }
 });
-```
+TS
 
-```sh
-"$RAMULUS_CLI_BIN" plugin draft create --title "Remove duplicate lines" --json
-"$RAMULUS_CLI_BIN" plugin draft checkpoint <draft> --base-revision 0 --file - --path dedupe.ts --json
-"$RAMULUS_CLI_BIN" plugin check <draft> --revision 1 --json
-"$RAMULUS_CLI_BIN" plugin propose <draft> --revision 1 --action dedupe --json
+"$RAMULUS_CLI_BIN" plugin check "$draft" --workspace "$workspace" --revision 1 --json
+"$RAMULUS_CLI_BIN" plugin propose "$draft" --workspace "$workspace" --revision 1 --action dedupe --json
 ```
 
 Propose only after the requested revision is ready. Omit `--digest` to bind review to that exact ready build. On older CLIs use the full `previewDigest` from `plugin check` for the matching `previewRevision`. The `sourceDigest` only identifies source files. If the Host reports `scope_changed`, check the current revision, build digest and action IDs before making a fresh proposal.
